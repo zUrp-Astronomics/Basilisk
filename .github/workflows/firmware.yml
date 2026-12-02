@@ -25,8 +25,8 @@
 #      that carries manifest.json; with two *_bench.html in a release it publishes none, so this one is the only one;
 #   4. creates the tag's release, under its name, with these four files and only them;
 #   5. wakes the org's site (dispatch zurp-catalog, org secret ZURP_SITE_DISPATCH): a release created with the
-#      GITHUB_TOKEN does not trigger zurp-site.yml. The site then copies manifest.json and the image of the latest
-#      release and serves the install button of the product page; it copies the bench as well once it publishes it.
+#      GITHUB_TOKEN does not trigger zurp-site.yml. The site then copies manifest.json, the image and the bench of the
+#      release that carries manifest.json, and serves the install button and the bench on the product page.
 # The flash procedure, on these files, is in README.md § Flash.
 # A failed run is rerun from GitHub.
 name: Firmware

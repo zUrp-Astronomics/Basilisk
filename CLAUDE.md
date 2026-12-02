@@ -291,7 +291,7 @@ index and reading order in its `README.md`), `7_Docs/MANUAL.md`, `6_Driver/indi/
   (secret `ZURP_SITE_DISPATCH`). The site copies the `manifest.json` and the image of the latest release and shows the
   install button (ESP Web Tools) on the product page, https://zurp-astronomics.github.io/basilisk/. This
   button writes the image at 0x0 and therefore resets the mark to zero (accepted by the human). The bench of the same release, the
-  site will publish it as is on the product page (site ticket #105; until then it ignores the file): it recognises it
+  site publishes it as is on the product page: it recognises it
   by the exact suffix `_bench.html`, and publishes none if the release carries two. The flash procedure, product
   page first, manual routes next, is in `README.md` § Flash; it refers to the product page, never to
   the URL of a manifest, which changes at every release. The published version is the tag without its "v": the tag
