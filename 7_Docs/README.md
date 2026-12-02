@@ -1,18 +1,19 @@
-# Documentation Basilisk
+# Basilisk documentation
 
-## Construire et utiliser / Build and use
+[Français](README.fr.md)
 
-- [Manuel français](MANUEL.md) · [English manual](MANUAL.md) : pièces, assemblage, installation, utilisation hors ligne, conception et compilation.
-- [Contrat USB](PROTOCOL.md) : référence exacte des commandes, réponses et erreurs (FR).
-- [Doctrine](DOCTRINE.md) · [Design doctrine](DOCTRINE.en.md) : principes d'ingénierie.
+## Build and use
 
-## Comprendre et vérifier / Understand and verify
+- [French manual](MANUAL.fr.md) · [English manual](MANUAL.md): parts, assembly, setup, offline use, design and building.
+- [USB contract](PROTOCOL.md): exact reference of the commands, replies and errors.
+- [The lens recording file](RECORDING.md): the format of the file that the bench page's "Record a lens" assistant downloads, and how to read it.
+- [French doctrine](DOCTRINE.fr.md) · [Design doctrine](DOCTRINE.md): engineering principles.
 
-- [Référence E-mount / E-mount reference](E-Mount/README.md) : protocole, particularités des objectifs, captures et provenance (EN ; guide de lecture FR dans l'index).
-- [Suites](SUITES.md) : périmètre et prérequis des vérifications (FR).
-- [Rapport de confiance](CONFIANCE.md) · [Confidence report](TRUST.md) : évaluation datée, liée à la révision indiquée dans le document. Ce n'est pas un bulletin de conformité du code courant. These reports apply to their stated revision, not automatically to current code.
-- [Pilote INDI / INDI driver](../6_Driver/indi/README.md) : propriétés, construction et séries de correctifs (FR).
+## Understand and verify
 
-Les pages du site sont dans `9_Assets/manual/`. Ce dossier reste lisible et utilisable sans récupérer le projet Astro. Les contrats internes du firmware vivent dans ses commentaires.
+- [E-mount reference](E-Mount/README.md): protocol, lens specifics, captures and provenance.
+- [Suites](SUITES.md): scope and prerequisites of the checks.
+- [French confidence report](TRUST.fr.md) · [English confidence report](TRUST.md): dated evaluation, tied to the revision stated in the document. These reports apply to their stated revision, not automatically to current code.
+- [INDI driver](../6_Driver/indi/README.md): properties, build and patch series.
 
 The site's pages live in `9_Assets/manual/`. This folder is usable without the Astro project. Internal firmware contracts live in code comments.

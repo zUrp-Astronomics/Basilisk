@@ -1,10 +1,10 @@
 # Basilisk — build and use
 
-[Français](MANUEL.md)
+[Français](MANUAL.fr.md)
 
 ## Project
 
-### Eighteen millimetres. Make it fit.
+### Eighteen millimetres. Deal with it.
 
 Sony E gives you 18 mm between the mount and the sensor. Basilisk puts the barrel, contacts, controller and USB port into that space, with room left for the astro camera. A questionable idea. A very satisfying object.
 
@@ -24,7 +24,41 @@ The bench work in this repository uses a Samyang AF 135 F1.8 FE and a Sony FE 24
 
 The following sections also cover the design and offline workflow. The files are yours to build, inspect and adapt. The finished object is the point; the workshop is the price of admission.
 
+### Words used here
+
+- **Ekos**: the imaging suite of KStars. It drives equipment through INDI.
+- **INDI**: the open protocol and driver system for astronomy equipment, mostly on Linux.
+- **ASCOM**: the driver standard for astronomy equipment on Windows.
+- **Pinefeat**: the maker of a Canon EF lens controller. Basilisk starts from that design and answers its USB commands, so drivers written for it can talk to this board.
+- **Moonlite**: a telescope focuser whose serial protocol many astronomy programs speak. Basilisk answers it too.
+- **Focuser**: what astronomy software calls anything that moves focus on command, usually a motor on a telescope. Here no motor is added: the lens's own does the work.
+- **Web Serial**: the browser feature that lets a page open a serial port.
+- **Homing**: the run a lens makes at start-up to find its mechanical references.
+- **Register**: the distance from the mount to the sensor, 18 mm on E-mount.
+- **NVS**: non-volatile storage, the ESP32's key-value area in flash. The focus mark lives there.
+- **VD**: the frame sync, a short pulse the body sends the lens once per frame, 60 Hz on this board.
+- **Pogo pin**: a spring-loaded contact. Ten of them press on the lens's contacts.
+- **M1/M2**: the two positions of the Custom switch on the Samyang AF 135.
+- **HASL**: hot-air solder levelling, a board finish.
+- **QFN**: a chip package with no legs, its pads under its edges. **0402**: a passive part of 1.0 × 0.5 mm. Neither is a beginner's first solder joint.
+- **PC-CF**: polycarbonate loaded with carbon fibre, a printing filament.
+
 ## Assembly
+
+### Before you start
+
+What it takes:
+
+- ordering an assembled PCB from the Gerber, BoM and placement files; or, if you assemble it yourself, soldering a QFN and 0402 parts by hand;
+- printing PC-CF: 285 °C at the nozzle, 115 °C on the bed;
+- flashing a board over USB;
+- for the extended INDI driver only: Linux, CMake and libindi 2.
+
+What can stop you, each explained where it bites:
+
+- parts low or out of stock: [Order the board](#order-the-board);
+- pogo contact, and an assembly nobody has verified from these files: [Assembly status](#assembly-status);
+- a USB-C connector that works one way round: [Firmware and first connection](#firmware-and-first-connection).
 
 ### Parts on the bench
 
@@ -35,7 +69,7 @@ The following sections also cover the design and offline workflow. The files are
 | USB surround | [USB 3MF](../3_3D-Models/Basilisk_v1.0_USB.3mf) |
 | Male metal barrel, screws and latch | One half of a Meike MK-S-AF3A 10/16 mm extension-tube kit |
 | Camera fasteners | Three M2.5×12 screws |
-| Camera | A body listed in [The beast](#project) |
+| Camera | A body listed in [What you build](#what-you-build) |
 
 The [mechanical bill of materials](../2_Hardware/Basilisk_v1.0_BoM.csv) is separate from the PCB BoM. The [STEP assembly](../2_Hardware/Basilisk_v1.0_enclosure.step) contains the enclosure parts for adaptation.
 
@@ -45,31 +79,75 @@ Use the Gerber, BoM and pick-and-place files in the board package. The fabricati
 
 JLCPCB assembly is the documented route. Hand assembly means a QFN microcontroller, 0402 passives and small exposed-pad power components.
 
+**Check stock first.** `P70-6000045R` (the pogo pin, ten per board) was at 0 at LCSC on 2026-11-05. `SHT40-AD1F-R2`, `GT-USB-7101A` and `T527I476M010ATE200` are low in the JLCPCB stock column of the BoM, a file from October 2026 (299, 613 and 822 units). Check all four before ordering. No substitute has been established.
+
 ### Print and fit
 
 For the structural upper and lower halves, **PC-CF is the material used and validated on the project's parts**. PETG is an expected alternative; ABS and ASA have not been tried. Do not use PLA for these structural parts. The USB surround uses clear PETG so the LED remains visible.
+
+The 3MF files carry their slicer settings (PrusaSlicer 2.9.6, profile Prusa CORE One, HF 0.4 mm nozzle). Here they are, so you can tell before printing whether your machine reaches them. On another printer, they say what the author's profile asks for, not what yours needs.
+
+| Setting | Enclosure | USB surround |
+|---|---|---|
+| Filament profile | Prusament PC Blend Carbon Fiber | Prusament PETG |
+| Nozzle | 285 °C | 255 °C |
+| Bed | 115 °C, first layer 110 °C | 85 °C |
+| Layer height | 0.2 mm | 0.1 mm |
+| Perimeters | 2 | 2 |
+| Infill | 15 %, grid | 15 %, grid |
+| Supports | Automatic, from the build plate only | Automatic off, no enforcer in the file |
 
 Check the latch fit with your own material and printer: a correction of a few tenths of a millimetre may be needed. The three M2.5×12 screws replace the camera front plate's M2.5×8 screws, compensating for the added height while keeping the threads engaged.
 
 ### Assembly status
 
-The final v1.0 assembly from the supplied 3MF files has not yet been checked, and there is no verified step-by-step assembly sequence. The files and material guidance above are available; a complete reproduction guide still needs that final fit check and its photographs. No torque, spacer thickness or fastening order is specified without that evidence.
+The final v1.0 assembly from the supplied 3MF files has not yet been checked, and there is no verified step-by-step assembly sequence. One point is already known: on the author's board, the pogo pins only made contact after a tolerance adjustment ([confidence report § 1](TRUST.md#1-what-the-firmware-promises)). Whether the published 3MF files include that adjustment is not known yet. The files and material guidance above are available; a complete reproduction guide still needs that final fit check and its photographs. No torque, spacer thickness or fastening order is specified without that evidence.
 
 ![Basilisk enclosure, previous v1.0b CAD revision](../9_Assets/basilisk-enclosure.webp)
 
 The illustration is **v1.0b**, the previous revision; use the v1.0 fabrication files linked above.
 
-Continue with [Setup](#setup) once assembly is checked.
+Do not close the enclosure yet: [Setup](#setup) puts the firmware on, then gives the check to run first.
 
 ## Setup
 
 ### Firmware and first connection
 
-The [product page](https://zurp-astronomics.github.io/basilisk/) provides the web installer. It uses the merged release image: **installing this way erases the board's saved focus mark**. For an update that keeps it, use the release's `_flash.zip` package and its `flash.sh` or `flash.cmd` script; see [Offline kit](#offline-kit).
+**Board v1.0 has one right way round.** Its USB-C connector works in one orientation only: flipped, the cable powers the board without reaching the PC. No serial port? Flip the cable before blaming anything else. A blank board has no firmware to tell you with its LED.
+
+The [product page](https://zurp-astronomics.github.io/basilisk/) provides the web installer. It needs a browser with Web Serial: Firefox 151 or later, Chrome or Edge, on a computer. Firefox is listed because it has Web Serial; it has not been tried with the installer or the bench. A blank board takes the other route: [First programming of a blank board](#first-programming-of-a-blank-board). The installer uses the merged release image: **installing this way erases the board's saved focus mark**. For an update that keeps it, use the release's `_flash.zip` package and its `flash.sh` or `flash.cmd` script; see [Offline kit](#offline-kit).
 
 Open **Bench** on the product page, or the standalone HTML from the release, select the board's USB port and connect. The bench and firmware come from the same release. Mount a lens and wait for the ready state. Its identity, focus limits and aperture range should appear before you ask it to move. Only one application can hold the serial port: disconnect the bench before opening your astronomy software.
 
-For a night without internet, download the release's `_bench.html` file in advance. It is the standalone bench. If local-file access is refused, serve its folder with `python3 -m http.server` and open it through `http://localhost:8000/`. The browser must provide Web Serial.
+For a night without internet, download the release's `_bench.html` file in advance. It is the standalone bench. If local-file access is refused, serve its folder with `python3 -m http.server` and open it through `http://localhost:8000/`. The browser must provide Web Serial, as above.
+
+#### First programming of a blank board
+
+**Take esptool.** All five prototypes were programmed this way, sometimes on the second attempt. The web installer has also flashed a board from the product page, but nothing records that the board was blank.
+
+Download the `_flash.zip` of the latest [release](https://github.com/zUrp-Astronomics/basilisk/releases), extract it and, from its folder, with the board's actual port:
+
+```sh
+pip install esptool
+bash flash.sh /dev/ttyACM0   # Linux
+flash.cmd COM3               # Windows
+```
+
+Run it again if the first attempt fails to connect. [Offline kit](#offline-kit) says what these scripts write.
+
+Before its first flashing, the board may appear and disappear in a loop in Windows: the ESP32-C3 tries to boot from an empty flash, restarts automatically and resets its USB interface. This behaviour is [documented by Espressif in its FAQ](https://documentation.espressif.com/api/resource/path/docs%2Fprojects%2Fesp-faq%2Fen%2Flatest%2Fesp-faq-en-master.pdf). After a complete, successful flashing, the USB connection became stable.
+
+### Check before you close the enclosure
+
+Firmware on, enclosure still open. Nothing new to install: the LED and the bench say enough.
+
+1. **Board alone.** Plug in the USB-C, right way round. Steady for 1 s, then a gentle swell every 10 s: powered, no lens. The bench connects.
+2. **With a lens.** Mount one. One long flash, faint slow blinking, then a quick rise and slow breathing: ready. The bench shows its identity, focus limits and aperture range.
+3. **It moves.** Ask for a small focus move and an aperture change. The bench shows the new values.
+
+Still swelling with a lens on, or a double flash every 2 s: the board does not see the lens, or cannot start it. Pogo contact is the known suspect on this build; a suspect, not a diagnosis. [Read the LED](#read-the-led) lists the other patterns.
+
+Run it again once closed: closing is what can part the pins from the lens. If you cannot seat a lens with the enclosure open, steps 2 and 3 wait until then. Passing says the board talks to this lens, and nothing more about the mechanics.
 
 ### Ekos / INDI
 
@@ -83,13 +161,13 @@ cmake --build build/indi
 sudo cmake --install build/indi
 ```
 
-Install the C/C++ build tools, CMake, pkg-config and libindi development package first. The default installation goes to `/usr/local`; retain that prefix to keep the distribution's driver intact. `command -v indi_pinefeat_cef_focus` shows which binary will be found. The INDI device retains its upstream name, **Pinefeat EF Lens Controller**. The serial baud setting has no effect on native USB.
+Install the C/C++ build tools, CMake, pkg-config and libindi development package first. On Ubuntu, that package comes from [INDI's PPA](https://launchpad.net/~mutlaqja/+archive/ubuntu/ppa) (`sudo add-apt-repository ppa:mutlaqja/ppa`): it is there to provide libindi 2, because `cmake` refuses to build this driver against libindi 1.9.9. In October 2026 it published libindi 2 for Ubuntu 26.04 only. The default installation goes to `/usr/local`; retain that prefix to keep the distribution's driver intact. `command -v indi_pinefeat_cef_focus` shows which binary will be found. The INDI device retains its upstream name, **Pinefeat EF Lens Controller**. The serial baud setting has no effect on native USB.
 
 The [driver reference](../6_Driver/indi/README.md) records its properties, provenance and patch series.
 
 ### ASCOM and other clients
 
-Use the [Pinefeat ASCOM driver](https://github.com/pinefeat/cef135) and choose the board's COM port. Basilisk implements its USB command contract.
+Use the [Pinefeat ASCOM driver](https://github.com/pinefeat/cef135) and choose the board's COM port. Basilisk implements its USB command contract. State: the commands this driver sends are played against the simulator ([USB contract § 2.1](PROTOCOL.md#21-pinefeats-ascom-driver)). No trial on a board is published.
 
 Moonlite clients can drive focus and read temperature. That protocol reports **0 °C when the temperature is unknown**; the bench and Basilisk INDI extension can represent the missing value explicitly. Custom clients should follow the [USB contract](../7_Docs/PROTOCOL.md).
 
@@ -132,6 +210,7 @@ When the lens reports aperture control for its ring, Basilisk translates ring mo
 | Pattern | Meaning |
 |---|---|
 | Steady for 1 s at power-up | Board powered |
+| Three bursts of four quick flashes, from 2 s after power-up | Board powered, but no USB link 2 s after power-up: USB-C cable the wrong way round on board v1.0, power supply only, or a PC port that does not respond. The lens stays controllable with its ring |
 | Gentle swell every 10 s | No lens |
 | One long flash, then faint slow blinking | Lens detected, starting |
 | Quick rise, then slow breathing | Ready |
@@ -156,7 +235,7 @@ The firmware reports these values; it does not compensate focus or control a hea
 
 If neither status stream arrives for two seconds, the board tries to restart the lens. After four consecutive failed attempts it stops. Restart the lens from the bench or the supplied INDI driver, or remove and remount it.
 
-For a useful problem report, open the bench log, enable `LOG ON` (`LOG ALL` for all frames), reproduce the event and export the text. Include `DEBUG`, the board firmware version and lens identity. A power-rail fault is counted in diagnostics; a silent board alone does not identify its cause. The board sends journal events only after you enable them.
+For a useful problem report, open the bench log, enable `LOG ON` (`LOG ALL` for all frames), reproduce the event and export the text. Include `DEBUG`, the board firmware version and lens identity, and send it to the [repository's issues](https://github.com/zUrp-Astronomics/basilisk/issues). A lens not yet supported has its own form, [`new-lens.yml`](../.github/ISSUE_TEMPLATE/new-lens.yml). A power-rail fault is counted in diagnostics; a silent board alone does not identify its cause. The board sends journal events only after you enable them.
 
 The [USB contract](../7_Docs/PROTOCOL.md) defines every command, response and error. The following sections add the offline workflow and design notes.
 
@@ -217,7 +296,7 @@ The board mark resides in NVS. Warm-recovery state is separate and does not surv
 
 ### Where implementation knowledge lives
 
-The [doctrine](DOCTRINE.en.md) records design principles. Contracts, ownership and hardware-specific constraints belong in the headers and nearby comments of [the firmware](../4_Firmware/). The manual describes interfaces and construction; it is not a second implementation specification. Measurements, simulations and static analysis have different evidential scope, recorded in the [confidence report](TRUST.md) and [E-mount provenance](E-Mount/provenance.md).
+The [doctrine](DOCTRINE.md) records design principles. Contracts, ownership and hardware-specific constraints belong in the headers and nearby comments of [the firmware](../4_Firmware/). The manual describes interfaces and construction; it is not a second implementation specification. Measurements, simulations and static analysis have different evidential scope, recorded in the [confidence report](TRUST.md) and [E-mount provenance](E-Mount/provenance.md).
 
 ## Build from source
 

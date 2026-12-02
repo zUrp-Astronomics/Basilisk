@@ -1,0 +1,32 @@
+Basilisk Focuser - Main board v1.0
+English : Basilisk-v1.0_0-README.txt
+zUrp Astronomics - lordzurp.dev@gmail.com
+Projet : https://github.com/zUrp-Astronomics/basilisk
+
+FICHIERS (chaque nom commence par Basilisk-v1.0_ ; détails dans README.fr.md)
+  1-Schematics.pdf     schéma
+  1-Schematics.png     schéma, en image
+  2-view_top.png       vue de dessus (rendue en bleu ; le vernis à commander est noir)
+  2-view_bot.png       vue de dessous (idem)
+  2-view_3D.png        vue 3D (idem)
+  2-view_3D.step.zip   modèle 3D de la carte assemblée, STEP
+  3-Gerber.zip         Gerbers RS-274X + perçages Excellon
+  4-BoM.xlsx           nomenclature, références LCSC
+  5-PnP.xlsx           placement, coordonnées en mm
+
+PCB
+  Couches      : 2
+  Dimensions   : 50.87 x 36.3 mm, contour en anneau (voir GKO)
+  Épaisseur    : 1.0 mm
+  Cuivre       : 1 oz
+  Vernis       : noir      Sérigraphie : blanc
+  Finition     : HASL ROHS
+
+ASSEMBLAGE
+  Face         : dessus uniquement
+  Composants   : 23 lignes BoM, 70 placements
+  Non monté    : CN2 (voir plus bas)
+
+POINT D'ATTENTION
+CN2 est dans le fichier de placement seulement : il n'est pas monté comme connecteur séparé.
+Ses 10 contacts sont P1-P10 (pogo-pin unitaire), qui sont montés et dans la BoM.

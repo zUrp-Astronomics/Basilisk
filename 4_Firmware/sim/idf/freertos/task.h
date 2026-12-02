@@ -1,4 +1,4 @@
-/* L'ESP-IDF simulé de test_store (sim/test/test_store.c) : la création d'une tâche, celle du faux de test_store. */
+/* The simulated ESP-IDF of test_store (sim/test/test_store.c): task creation, that of test_store's fake. */
 #ifndef SIM_IDF_TASK_H
 #define SIM_IDF_TASK_H
 

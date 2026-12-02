@@ -1,8 +1,5 @@
-# SOURCE: the INDI focuser driver pinefeat_cef of indilib/indi, built on its own (6_Driver/indi/README.md)
-# AUTHOR: engineer
-# DATE: 2026-10-02
-# STATUS: active — built and linked by 6_Driver/indi/build.sh, job `indi` of .gitea/workflows/ci.yml (revised
-#         2026-10-19, ticket #645: upstream's name, INDI 2, nothing installed beside the binary)
+# The INDI focuser driver pinefeat_cef of indilib/indi, built on its own (6_Driver/indi/README.md). Built and linked by
+# 6_Driver/indi/build.sh, in the `indi` job of .gitea/workflows/ci.yml; only the binary is installed.
 cmake_minimum_required(VERSION 3.13)
 project(indi_pinefeat_cef_focus CXX)
 

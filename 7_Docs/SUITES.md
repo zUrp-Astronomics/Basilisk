@@ -1,252 +1,285 @@
-# Les suites hôte — ce qu'elles jouent, ce qu'elles imposent à qui y écrit
+# The host suites — what they play, what they impose on whoever writes in them
+
+[Français](SUITES.fr.md)
 
 **Date** : 2026-10-10
-**Dernière révision** : 2026-10-25
-**Statut** : actif — l'ancienne section `## Suites` de `CLAUDE.md`, déplacée telle quelle par le ticket #584 (hygiène du `CLAUDE.md`) ; les commandes elles-mêmes restent dans `CLAUDE.md` § Test
+**Dernière révision** : 2026-11-09
+**Statut** : active — the former `## Suites` section of `CLAUDE.md`, moved as is (hygiene of `CLAUDE.md`); the commands themselves stay in `CLAUDE.md` § Test
 **Référencé par** : `CLAUDE.md` (§ Conventions, § Doc)
 **Dérivé de** : `CLAUDE.md` § Suites, commit `0a0a5b8`
 
-À lire avant d'écrire dans `4_Firmware/` (code ou tests) ou dans les tests de `5_App/`. Les commandes sont
-celles de `CLAUDE.md` § Test ; ce document dit ce qu'elles jouent et les règles qu'elles font tenir.
+To read before writing in `4_Firmware/` (code or tests) or in the tests of `5_App/`. The commands are
+those of `CLAUDE.md` § Test; this document says what they play and the rules they enforce.
 
-Trois suites, deux jobs CI ; aucune n'est toute la suite.
+Three suites, two CI jobs; none of them is the whole suite.
 
-`bash 4_Firmware/run.sh` (gcc, et python3 pour l'étape 7 ; rien d'écrit dans le dépôt ; `4_Firmware/traces`, les
-traces de l'objectif, `4_Firmware/CMakeLists.txt` et `5_App/emount-bench.html` lus en place) joue, dans l'ordre :
+`bash 4_Firmware/run.sh` (gcc, and python3 for steps 7 and 8; nothing written in the repository; `4_Firmware/traces`, the
+lens traces, `4_Firmware/CMakeLists.txt`, `5_App/emount-bench.html`, `7_Docs/PROTOCOL.md`, `7_Docs/MANUAL.md`, `7_Docs/MANUAL.fr.md` and
+`1_Board/Basilisk-v1.0_3-Gerber.zip` read in place) plays, in order:
 
-1. chaque en-tête de `4_Firmware/include` compilé seul (inclus deux fois) ; la table de broches compilée
-   (`-fsyntax-only`) pour le C3, puis refusée, avec son message, pour une cible sans table ;
-2. le faux 135 et ses tests compilés avec `-Werror` (comme tout programme de la suite) ;
-3. `test_lens135` (le faux 135 : les comportements de la référence Samyang, les pannes reçues et
-   émises), `test_lens_std` (le faux Tamron F051 piloté directement, sans PHY simulée), `test_phy` (le
-   code commun aux deux PHY, `phy_common.c` : le flux, E_FRAMING et ses octets, E_BUS injecté, la fenêtre d'écoute, la présence,
-   le verrou et l'anti-rebond de D2, la trame perdue, la lecture des FAULT des rails, `fault_edge`, la prise de la carte
-   relue tant qu'un front arrive pendant elle, `fault_settle`, contre une broche écrite à la main qui a son statut, la mise
-   en événements, `fault_events`), `test_bench_core` (la liste blanche de `bench_core`),
-   puis `garde_emission.sh` (seul `bench_core` appelle l'émission de PHY), sur le dépôt et sur une copie
-   où un appel fautif est posé ;
-4. `replay` (le faux 135 contre `4_Firmware/traces` : chaque paire requête -> réponse tracée, 100 % attendu),
-   `test_journal` (le journal seul : forme des lignes, périodiques tus sous `LOG ON`, plafond, les transitions hors
-   de lui sous leur propre compte, anneau de 8 Ko, `dropped`, la génération qui tient 512 `LOG OFF`), `test_led` (le vrai `led.c` seul : des suites
-   d'instantanés rejouées à la cadence de 10 ms, l'intensité lue à des instants donnés), `test_sht40` (le capteur de la carte v1.0 : le vrai
-   `components/sensor/sht40.c` contre le faux SHT40 bit par bit, `sim/sht40_sim.c` : une lecture et ses conversions,
-   l'humidité bornée, le capteur absent, un CRC faux sur chaque mot, le bus bloqué par le capteur au milieu d'un octet
-   puis libéré, le bus bloqué hors de lui puis libéré, la valeur périmée, la chauffe jamais demandée), `test_store` (le
-   magasin de la carte, le vrai `components/store/store.c`, compilé contre un ESP-IDF simulé, `sim/idf/` : les en-têtes
-   qu'il lit, ses codes d'erreur ceux d'ESP-IDF v5.3.2, comparés à ceux que le test écrit à la main ; la NVS, les files et
-   la tâche sont des faux du test, la tâche servant les dépôts dans l'appel : la lecture rangée, absente — l'espace `mark`
-   pas encore créé, la clé absente — ou en erreur, tout autre code ; l'écriture et l'effacement faits ou ratés, l'effacement
-   d'une clé absente fait ; l'état de la NVS à l'init, saine, effacée sur ses deux codes, en panne ; l'ordre des dépôts, la
-   file pleine), `test_session_script` (SESSION, TRANSACTION et HOTE
-   contre un répondeur minimal, `sim/test/phy_script.c` ; des FAULT de rails levés dans un démarrage qui fait sur le
-   fil exactement ce qu'il fait sans eux ; la position de reprise après une perte, une perte pendant le retour vers elle, et à travers un redémarrage de la
-   carte : sa mémoire donnée par le test, `p->keep`, gardée d'un `bsk_session_init` à l'autre comme la mémoire RTC de la
-   carte, sa somme recalculée à part d'après la définition de FNV-1a ; des pas de session retenus, la PHY scriptée
-   datant ce qui arrive pendant, et chaque délai minimal qui suit une action de la carte tenu en temps réel entre les
-   appels, chaque attente de l'objectif jugée sur la date de ses événements, et chacune des cinq
-   attentes de l'heure historique (`wait_for` de `session.c`) échue depuis la date de l'événement qui la pose, lu par un pas
-   en retard ; les deux fenêtres de la poignée de main comptées
-   depuis le mouvement réel de BODY_CS, et `p1` après `p0` et `b` déposés entre deux pas, à travers HOTE, à l'instant réel
-   que le test donne comme `main.c`, `bsk_session_real` ; les valeurs reçues hors du domaine ou invalides — l'ouverture
-   relue et celle de la bague, la plage du 0x08 inversée, les bornes du 0x06 vides après la marge — publiées inconnues, lues
-   à travers HOTE et par le vrai `led.c` ; `q` déposé entre le 0x03 et le 0x04, son accusé final et sa réponse à travers
-   HOTE au départ du 0x1C retenu, datés par la PHY scriptée, servis comme le transport de la carte ; le bit AF d'un goto
-   sur 30 paires depuis son dépôt, hors de l'intervalle, entre le 0x03 et le 0x04, ou reporté derrière une émission
-   retenue ; la marque annoncée une fois rangée : `js`, `jx`, CMD_SET_MARK et l'appui long, l'écriture retenue ou ratée par le magasin en mémoire, la
-   réponse différée jusqu'à son résultat, la marque d'avant publiée et rien de compté pendant l'attente, l'échéance de 2 s
-   écrite à la main, l'écriture rendue la session quittée ou la clé quittée ; le geste de la bague clos à sa borne sous un flux
-   sans fin à +127, la consigne inchangée, et le reste de sa somme jeté à la pause quand le flux s'arrête sur la borne ;
-   l'échelle des tiers de diaphragme, en codes dans la bague et en f/ dans HOTE, confrontée cran par cran à une seule liste écrite à la main, chaque nom usuel lu aussi
-   à une sonde, un code à moins d'un demi-tiers du cran que l'arrondi seul ne nomme pas ; une trame qui n'est pas la
-   réponse de la requête en cours, injectée pendant elle — les notifications `0x40` du 135 et la réponse à une autre
-   sous-commande pendant CUSTOM, un `0x0B` et un `0x0A` qui ne répondent pas à ceux de l'init du Sony — ; CUSTOM refusé
-   après son échéance, la réponse en retard rendue à personne, le refus maintenu par une reprise et par `b`, levé par une
-   coupure des rails), `test_session135` (SESSION et TRANSACTION contre
-   le faux 135 ; requêtes d'init comparées à `astro-normal.txt:222-254` ; rien de la réception n'atteint la session lignes
-   au repos : en OFF après p0, en OFF après un retrait, les rails en cours d'établissement ; le démarrage sous `LOG ON` sous
-   une charge de lignes plafonnées, des FAULT de rail et des rebonds de XDETECT, chaque transition au journal ; CMD_ATTACH
-   en boucle, ses transitions bornées), `test_host` (HOTE contre une
-   session scriptée : chaque lettre en READY et dans chaque colonne du tableau d'état de la spec § 4.5.1,
-   `last_op`, `move_rc`, `t`, et les motifs `expectFor` lus dans `5_App/emount-bench.html`, appliqués à
-   chaque réponse ; `z`, `:GT#` et la ligne `* sht40` contre une mesure scriptée, connue, négative, aux arrondis du
-   demi-degré, inconnue pour chaque raison, dans chaque état ; le seuil de condensation de `z`, point de rosée et point
-   de givre de part et d'autre de 0 °C, aux bords du domaine de ses formules, non défini, ses attendus calculés à part
-   d'après les formules du guide CIMO de l'OMM, sans le code testé ; le seq de l'hôte rebouclé, jamais celui du bouton,
-   posé juste sous le rebouclage par `sim/test/host_seq.c`), `test_host135` (des lignes à travers HOTE, SESSION, MOUVEMENT et le faux 135 ; les lignes `* rail` et les compteurs
-   de `DEBUG` d'un FAULT de rail levé dans la PHY simulée),
-   `test_std` (SESSION, TRANSACTION et HOTE contre le faux F051 ; le démarrage sous la même charge que dans
-   `test_session135`), `test_stop_goto135` (un arrêt puis un goto à chacune
-   des 167 phases d'un cycle VD, au pas de 100 µs, contre le faux 135 : au repos ou un goto en cours, dans les deux sens,
-   le goto 0 et 250 µs après l'arrêt, ou une trame après pour un goto de plus de 1,2 s ; jugés sur les trames émises,
-   aucun 0x1C après le 0x1D, et la position du faux 135 à l'accusé COMPLETED, jamais sur l'état publié de MOUVEMENT ;
-   chaque cas juste, le goto COMPLETED en sa cible : le constat de #730, en tête du programme, chaque goto COMPLETED hors
-   de sa cible, le 0x1D repris par le 135 avant que son arrêt y soit fini, réglé par #787) ;
-5. chaque programme de 3 et 4 recompilé sous `-fsanitize=address,undefined -fno-sanitize-recover=all` et
-   rejoué : une erreur d'ASan ou d'UBSan le fait échouer (chaque programme qui a une garde de durée, `GARDE_S`,
-   y reçoit `-DGARDE_S=60` ; 10 s sinon, 20 pour `test_std`) ;
-6. les mutants de `sim/test/mutations.txt` puis de `sim/test/mutations_std.txt` (`sim/test/mutants.sh`, en `-O0`, la
-   garde de durée relevée : ci-dessous) ;
-7. l'outillage de release, `sim/test/test_release.py` : la garde de la NVS (`garde_nvs.py`, que `build.sh` joue sur le
-   `flash_args` du build) sur une table de partitions écrite à la main aux adresses de la table du build, les entrées
-   du build et des copies fautives qui recouvrent la NVS ; le manifeste (`manifest.py`) comparé, octet pour octet, à
-   un attendu écrit à la main, et son refus d'un mauvais nombre d'arguments.
+1. each header of `4_Firmware/include` compiled alone (included twice); the pin table compiled
+   (`-fsyntax-only`) for the C3, then refused, with its message, for a target without a table;
+2. the fake 135 and its tests compiled with `-Werror` (like every program of the suite);
+3. `test_lens135` (the fake 135: the behaviours of the Samyang reference, the faults received and
+   emitted), `test_lens_std` (the fake Tamron F051 driven directly, without the simulated PHY), `test_phy` (the
+   code common to both PHYs, `phy_common.c`: the stream, E_FRAMING and its bytes, injected E_BUS, the listening window, presence,
+   the latch and the debounce of D2, the lost frame, the reading of the rails' FAULT, `fault_edge`, the board's sampling
+   reread as long as an edge arrives during it, `fault_settle`, against a hand-written pin that has its status, the conversion
+   into events, `fault_events`), `test_bench_core` (the whitelist of `bench_core`),
+   `test_duration_guard` (the duration guard, `sim/test/duration_guard.h`: a child suspended by `SIGSTOP` for longer than
+   its guard, then resumed, finishes with status 0 and without the guard's line; a loop is stopped by the guard, its line and
+   status 1),
+   then `send_guard.sh` (only `bench_core` calls the PHY's transmission), on the repository and on a copy
+   where a faulty call is planted;
+4. `replay` (the fake 135 against `4_Firmware/traces`: each traced request -> reply pair, 100 % expected),
+   `test_journal` (the journal alone: shape of the lines, periodic lines silenced under `LOG ON`, ceiling, the transitions outside
+   it under their own count, 8 KB ring, `dropped`, the generation that holds 512 `LOG OFF`; the recording,
+   `CAPTURE`: each line in its `LOG ALL` shape, journal off and ring empty, no ceiling, its own references,
+   which neither a loss nor `LOG` forget, its pieces numbered from its start, the full stop to the byte, a frame
+   in pieces whole or absent), `test_led` (the real `led.c` alone: sequences
+   of snapshots replayed at the 10 ms cadence, the USB link a function of the test, the intensity read at given instants), `test_sht40` (the sensor of board v1.0: the real
+   `components/sensor/sht40.c` against the fake SHT40 bit by bit, `sim/sht40_sim.c`: a reading and its conversions,
+   the bounded humidity, the absent sensor, a wrong CRC on each word, the bus held by the sensor in the middle of a byte
+   then released, the bus held outside it then released, the stale value, the heater never requested), `test_store` (the
+   board's store, the real `components/store/store.c`, compiled against a simulated ESP-IDF, `sim/idf/`: the headers
+   it reads, its error codes those of ESP-IDF v5.3.2, compared with those the test writes by hand; the NVS, the queues and
+   the task are fakes of the test, the task serving the deposits within the call: the reading stored, absent — the `mark` namespace
+   not yet created, the key absent — or in error, any other code; the write and the erase done or failed, the erase
+   of an absent key done; the state of the NVS at init, healthy, erased on its two codes, broken; the order of the deposits, the
+   full queue), `test_session_script` (SESSION, TRANSACTION and HOTE
+   against a minimal responder, `sim/test/phy_script.c`; recognition by LensType2 against a hand-written list, the 9 codes
+   with flags `06` in the `0x08` and their declaration to `bench_core`, refused neighbours with flags `00`, and that list
+   compared with the "Recognised Samyang" paragraph of `7_Docs/PROTOCOL.md`; rail FAULTs raised during a start-up that does on the
+   wire exactly what it does without them; the resume position after a loss, a loss during the return to it, and across a restart of the
+   board: its memory given by the test, `p->keep`, kept from one `bsk_session_init` to the next like the RTC memory of the
+   board, its checksum recomputed separately from the definition of FNV-1a; session steps held back, the scripted PHY
+   dating what arrives in between, and each minimum delay that follows an action of the board held in real time between the
+   calls, each wait for the lens judged on the date of its events, and each of the five
+   waits of the historical clock (`wait_for` of `session.c`) expired from the date of the event that sets it, read by a late
+   step; the two windows of the handshake counted
+   from the real movement of BODY_CS, and `p1` after `p0` and `b` deposited between two steps, through HOTE, at the real instant
+   that the test gives like `main.c`, `bsk_session_real`; the values received out of range or invalid — the aperture
+   reread and that of the ring, the inverted range of the 0x08, the bounds of the 0x06 empty after the margin — published unknown, read
+   through HOTE and by the real `led.c`; `q` deposited between the 0x03 and the 0x04, its final acknowledgement and its reply through
+   HOTE at the departure of the held-back 0x1C, dated by the scripted PHY, served like the board's transport; the AF bit of a goto
+   over 30 pairs from its deposit, outside the interval, between the 0x03 and the 0x04, or postponed behind a held-back
+   transmission; the mark announced once stored: `js`, `jx`, CMD_SET_MARK and the long press, the write held back or failed by the in-memory store, the
+   reply deferred until its result, the previous mark published and nothing counted during the wait, the 2 s deadline
+   written by hand, the write returned with the session left or the key left; the ring's gesture closed at its bound under an endless
+   stream at +127, the setpoint unchanged, and the rest of its sum thrown away at the pause when the stream stops on the bound;
+   the scale of thirds of a stop, in codes in the ring and in f/ in HOTE, checked step by step against a single hand-written list, each usual name also read
+   at a probe, a code less than half a third away from the step that rounding alone does not name; a frame that is not the
+   reply to the request in progress, injected during it — the `0x40` notifications of the 135 and the reply to another
+   subcommand during CUSTOM, a `0x0B` and a `0x0A` that do not answer those of the Sony's init — ; a `0x08` that answers no request, in READY and
+   during a return to the mark: the mark key, its read and the range unchanged, the return carried on; CUSTOM refused
+   after its deadline, the late reply returned to no one, the refusal kept through a resume and through `b`, lifted by a
+   power cut of the rails), `test_session135` (SESSION and TRANSACTION against
+   the fake 135; init requests compared with `astro-normal.txt:222-254`; nothing of the reception reaches the session with lines
+   at rest: in OFF after p0, in OFF after a removal, the rails being established; the start-up under `LOG ON` under
+   a load of capped lines, rail FAULTs and bounces of XDETECT, each transition in the journal; CMD_ATTACH
+   in a loop, its transitions bounded; the recording, `CAPTURE`, of the same scenario played three times, started before the
+   135: the journal of `LOG ALL` line for line, `LOG` off as well as on, each frame of the wire reconstructed, the init
+   whole, and the frames emitted the same, recording active or not), `test_host` (HOTE against a
+   scripted session: each letter in READY and in each column of the state table of the spec § 4.5.1,
+   `last_op`, `move_rc`, `t`, and the lines the page sends and its `expectFor` patterns, both read from `5_App/emount-bench.html`: each line played in each of these states, each pattern applied to
+   each reply, among them the five of `g`, `FSTOPS` compared with the name column of `BSK_APERTURE_THIRDS`, `LENS_NAMES` with `T[]` of `lens_names.c` in both directions, and a page where one of these facts is changed refused (`run.sh`, `page_drift`); the name of a read-back aperture code on either side of each edge where it changes, and the code `a<f>` deposits at the powers of two and the rounding edges, by hand, and no call to `log`, `log2` or `log10` on `o`, `a` and `a<f>`; `z`, `:GT#` and the `* sht40` line against a scripted measurement, known, negative, at the roundings of the
+   half degree, unknown for each reason, in each state; the condensation threshold of `z`, dew point and frost
+   point on either side of 0 °C, at the edges of the domain of its formulas, undefined, its expected values computed separately
+   from the formulas of the WMO CIMO guide, without the code under test; the host's seq wrapped around, never that of the button,
+   set just below the wrap by `sim/test/host_seq.c`; `CAPTURE START|STOP|DUMP`, replies and refusals in every state,
+   nothing deposited, the journal left off; the unload, `bsk_host_dump`, read byte for byte by a slow reader that
+   takes nothing one time in three and only part when its pipe is full; the heap of `DEBUG`), `test_host135` (lines through HOTE, SESSION, MOUVEMENT and the fake 135; the `* rail` lines and the counters
+   of `DEBUG` of a rail FAULT raised in the simulated PHY; the heap of `DEBUG` that `sim/stacks_sim.c` returns),
+   `test_std` (SESSION, TRANSACTION and HOTE against the fake F051; the start-up under the same load as in
+   `test_session135`), `test_stop_goto135` (a stop then a goto at each
+   of the 167 phases of a VD cycle, in steps of 100 µs, against the fake 135: at rest or with a goto in progress, in both directions,
+   the goto 0 and 250 µs after the stop, or one frame after for a goto of more than 1.2 s; judged on the emitted frames,
+   no 0x1C after the 0x1D, and the position of the fake 135 at the COMPLETED acknowledgement, never on the published state of MOUVEMENT;
+   each case right, the COMPLETED goto at its target: the hazard, named at the head of the program, is each COMPLETED goto off
+   its target, the 0x1D taken up by the 135 before its stop there is finished);
+5. each program of 3 and 4 recompiled under `-fsanitize=address,undefined -fno-sanitize-recover=all` and
+   replayed: an ASan or UBSan error makes it fail (each program that has a duration guard, `GUARD_S`,
+   receives `-DGUARD_S=60` there; 10 s of processor time otherwise, 20 for `test_std`);
+6. the mutants of `sim/test/mutations.txt` then of `sim/test/mutations_std.txt` (`sim/test/mutants.sh`, at `-O0`, the
+   duration guard raised, in processor time: below);
+7. the release tooling, `sim/test/test_release.py`: the NVS guard (`nvs_guard.py`, which `build.sh` plays on the
+   build's `flash_args`) on a hand-written partition table at the addresses of the build's table, the entries
+   of the build and faulty copies that overlap the NVS; the manifest (`manifest.py`) compared, byte for byte, with
+   a hand-written expected file, and its refusal of a wrong number of arguments;
+8. the pin map, `sim/test/test_pins.py`: `components/phy/pins.h`, the signal tables of the manual in both languages and the
+   netlist of the Gerber archive (`FlyingProbeTesting.json`, the pads of U4, the FAULT# and /EN of the rail switches, mount
+   contacts 7 and 8) against one hand-written table, then a faulty copy of each.
 
-Ce que la suite de `firmware` impose à qui y écrit :
+What the `firmware` suite imposes on whoever writes in it:
 
-- **Une seule liste de sources** : `sim/test/programmes.sh`, lue par `run.sh` et par `mutants.sh` (sous
-  la racine qu'on leur donne : le dépôt, ou la copie mutée). Un programme ou une source ajoutés le sont
-  là. `test_store` seul lit l'ESP-IDF simulé, `sim/idf/`, par ses `LIENS` : aucune autre source n'en voit les en-têtes,
-  si bien qu'un composant en C pur qui inclurait un en-tête d'ESP-IDF ne compile pas sur l'hôte. Tout programme qui compile `components/host/host.c` compile `components/led/led.c` et est lié avec
-  `-lm` ; hors `test_host`, qui les pose, il compile `sim/stacks_sim.c` et `sim/sensor_none.c` (le capteur avant sa première lecture).
-  `test_host` compile `host.c` par `sim/test/host_seq.c`, qui l'inclut tel quel et ne lui ajoute que `host_seq_set` (le
-  dernier seq alloué, posé par le test) : aucune fonction de test dans le firmware. `test_session135`, `test_std`, `test_host135` et `test_stop_goto135` sont liés avec
-  `--wrap` (`LIENS`) pour noter ce que la carte fait sur le fil sans toucher à la PHY simulée.
-- **Les attendus sont écrits à la main**, d'après la référence (trace, capture, décompilé, spec), jamais
-  calculés par le code testé ni par ses constantes : les 2 ms de l'anti-rebond s'écrivent `DROP`, pas
-  `D2_DROP_US`, qu'un mutant change ; les clés de la marque, les cibles de 0x1D et les codes d'ouverture
-  attendus sont calculés à la main. Les bornes attendues sont celles du 0x06 ± 5.
-- **Chaque mutant doit être tué** : un bloc `@ <programme> | <fichier relatif à 4_Firmware/> | <fonction>`
-  nomme la fonction (le nom de sa définition dans le code, pas un commentaire) où il remplace un texte ; ce
-  texte est cherché sur le code seul (commentaires retirés, de la source comme du bloc, qui n'en contient
-  pas : `mutants.sh --code <fichier>`) et doit apparaître exactement une fois dans le corps de la fonction
-  (`mutants.sh --fonctions <fichier>`, règles de repérage en tête de `mutants.sh`). Hors de toute fonction
-  (table, macro, `constats_std.txt`), le bloc n'en nomme aucune et le texte est unique dans tout le
-  fichier ; un bloc sans fonction dont le texte est dans une fonction est refusé. Le mutant doit compiler
-  (`-Werror` compris) et faire sortir son programme en 1. Une mutation qui ne s'applique pas à exactement un
-  endroit, une fonction inconnue, un mutant qui ne compile pas, qui survit ou qui meurt autrement (signal,
-  délai) font échouer la suite ; `run.sh` joue `sim/test/test_mutants.sh` (ce repérage, sur une source
-  jouet) avant les mutants. Les mutants d'un changement s'ajoutent en fin de fichier ; quand le code déplacé
-  emporte l'ancre d'un bloc, le bloc est réancré, même règle, même programme ; un bloc dont la règle est
-  renversée est retiré.
-- **La garde de durée** : un programme qu'un mutant peut faire tourner sans fin a une garde (`GARDE_S`, `alarm`), 10 s
-  (20 pour `test_std`) ; à son échéance il écrit « ECHEC : le programme ne termine pas en <n> s (boucle sans fin) » et
-  sort en 1. `mutants.sh` la relève en `-O0` à 180 s (`GARDE_O0`, `-DGARDE_S`), dit un mutant qu'elle tue « tué … par
-  la garde de durée » et le compte à part (`tués : <n> (dont <m> par la garde de durée)`, tenu par `test_mutants.sh`).
-  Elle vaut au moins 10 fois la durée du programme honnête qu'un mutant vise, en `-O0`, sous la charge de `mutants.sh`
-  (`nproc` mutants à la fois, jusqu'à 13 de suite sur le même programme) : un ralentissement de moins de 10× n'est
-  jamais compté tué. Un programme visé sans garde (`test_bench_core`, `test_led`, `test_lens135`, `test_store`,
-  `test_lens_std`) est arrêté par le `timeout` de `mutants.sh` (`GARDE_O0` + 120 s) : refusé, jamais tué. La mesure, le
-  2026-10-24 : chaque programme compilé comme `mutants.sh` le compile (`-O0`, mêmes sources et options), joué seul puis
-  en `nproc` copies à la fois, le plus lent retenu ; sur le runner de la CI (essai `trial-771-marge`, run 2811 :
-  `ubuntu:24.04`, 12 processeurs, Intel Core Ultra 7 265H, chargé en même temps par une suite complète jouée dans un
-  pod du même hôte) et dans un pod (WSL2, 12 processeurs, le même modèle, le pire des tours joués : quatre pour `test_session135`, `test_std`
-  et `test_host135`, un pour les autres). Un programme qui
-  passerait sous 10× relève `GARDE_O0` ou s'accélère, et la mesure est refaite ici.
+- **A single list of sources**: `sim/test/programs.sh`, read by `run.sh` and by `mutants.sh` (under
+  the root they are given: the repository, or the mutated copy). A program or a source added is added
+  there. `test_store` alone reads the simulated ESP-IDF, `sim/idf/`, through its `LINKS`: no other source sees its headers,
+  so that a pure-C component that included an ESP-IDF header does not compile on the host. Every program that compiles `components/host/host.c` compiles `components/led/led.c` and is linked with
+  `-lm`; except `test_host`, which sets them, it compiles `sim/stacks_sim.c` and `sim/sensor_none.c` (the sensor before its first reading).
+  `test_host` compiles `host.c` through `sim/test/host_seq.c`, which includes it as is and adds to it only `host_seq_set` (the
+  last seq allocated, set by the test): no test function in the firmware. `test_session135`, `test_std`, `test_host135` and `test_stop_goto135` are linked with
+  `--wrap` (`LINKS`) to note what the board does on the wire without touching the simulated PHY. `test_host` is linked with
+  `--wrap` on `log`, `log2` and `log10`: it counts their calls on the aperture lines, none. It proves this of `host.c` on the
+  host's libc, not of the board's binary, whose newlib defines `log2` as a `log`.
+- **Expected values are written by hand**, from the reference (trace, capture, decompiled code, spec), never
+  computed by the code under test nor by its constants: the 2 ms of the debounce are written `DROP`, not
+  `D2_DROP_US`, which a mutant changes; the keys of the mark, the targets of 0x1D and the expected aperture
+  codes are computed by hand. The expected bounds are those of the 0x06 ± 5.
+- **Each mutant must be killed**: a block `@ <program> | <file relative to 4_Firmware/> | <function>`
+  names the function (the name of its definition in the code, not a comment) where it replaces a text; that
+  text is searched for in the code alone (comments removed, from the source as from the block, which contains
+  none: `mutants.sh --code <file>`) and must appear exactly once in the body of the function
+  (`mutants.sh --functions <file>`, locating rules at the head of `mutants.sh`). Outside any function
+  (table, macro, `findings_std.txt`), the block names none and the text is unique in the whole
+  file; a block without a function whose text is inside a function is refused. The mutant must compile
+  (`-Werror` included) and make its program exit with 1. A mutation that does not apply at exactly one
+  place, an unknown function, a mutant that does not compile, that survives or that dies otherwise (signal,
+  timeout) make the suite fail; `run.sh` plays `sim/test/test_mutants.sh` (this locating, on a toy
+  source) before the mutants. The mutants of a change are added at the end of the file; when moved code
+  carries away the anchor of a block, the block is re-anchored, same rule, same program; a block whose rule is
+  reversed is removed.
+- **The duration guard**: a program that a mutant can make run forever has a guard (`GUARD_S`, `sim/test/duration_guard.h`,
+  `setitimer(ITIMER_PROF)`), 10 s of processor time (20 for `test_std`); when it expires it writes "FAILURE: the program does
+  not finish in <n> s (endless loop)" and exits with 1. It counts processor time, not wall-clock time: the machine that
+  plays the suites also runs other work, a loaded machine slows a program without making it loop, and a suite's verdict
+  does not depend on the load (the rule of `sim/fuzz/fuzz.c`). A suspended program consumes none:
+  `test_duration_guard` checks it, on every `run.sh`, on a child stopped for longer than its guard. A program blocked
+  without consuming processor time is not covered by the guard, and this is accepted: none of the programs guarded
+  sleeps, forks or reads stdin, and under `mutants.sh` the `timeout` refuses it. `mutants.sh` raises the guard at `-O0` to
+  180 s of processor time (`GUARD_O0`, `-DGUARD_S`), reports a mutant it kills as "killed … by
+  the duration guard" and counts it separately (`killed: <n> (of which <m> by the duration guard)`, enforced by `test_mutants.sh`).
+  It is at least 10 times the duration of the honest program a mutant targets, at `-O0`, under the load of `mutants.sh`
+  (`nproc` mutants at a time, up to 13 in a row on the same program): a slowdown of less than 10× is
+  never counted as killed. A targeted program without a guard (`test_bench_core`, `test_led`, `test_lens135`, `test_store`,
+  `test_lens_std`) is stopped by the `timeout` of `mutants.sh` (`TIMEOUT_S`, `GUARD_O0` × 6 = 1080 s of real time): refused, never killed.
+  The arithmetic of that `timeout`: a mutant that loops and gets a quarter of a processor consumes its 180 s of processor
+  time in 720 s of real time, 360 s before the
+  1080 s of `timeout`: it dies of its guard, killed, not refused; a sixth of a processor is the limit. The measurement, on
+  2026-10-24: each program compiled as `mutants.sh` compiles it (`-O0`, same sources and options), played alone then
+  in `nproc` copies at a time, the slowest kept; on the CI runner (trial `trial-771-marge`, run 2811:
+  `ubuntu:24.04`, 12 processors, Intel Core Ultra 7 265H, loaded at the same time by a full suite played in a
+  pod on the same host) and in a pod (WSL2, 12 processors, the same model, the worst of the rounds played: four for `test_session135`, `test_std`
+  and `test_host135`, one for the others). These durations are real time: every program guarded is single-threaded (no
+  thread in the sources it compiles, and one thread under ASan as well), so they bound its processor time from above and
+  the margins of the table hold in processor time. A program that
+  would fall below 10× raises `GUARD_O0` or gets faster, and the measurement is redone here.
 
-  | programme | seul, runner | 12 à la fois, runner | 12 à la fois, pod | garde en `-O0` | marge (le pire) |
+  | program | alone, runner | 12 at a time, runner | 12 at a time, pod | guard at `-O0` | margin (the worst) |
   |---|---|---|---|---|---|
-  | `test_session135` | 4,14 s | 10,07 s | 8,16 s | 180 s | 17,9× |
-  | `test_std` | 1,74 s | 4,07 s | 3,35 s | 180 s | 44× |
-  | `test_host135` | 1,14 s | 2,44 s | 2,28 s | 180 s | 74× |
-  | `test_session_script` | 0,11 s | 0,27 s | 0,21 s | 180 s | 667× |
-  | `test_phy`, `test_host`, `test_journal`, `test_sht40` | ≤ 0,01 s | ≤ 0,09 s | — | 180 s | > 2000× |
-  | `test_lens135` (sans garde) | 0,31 s | 0,73 s | 0,57 s | `timeout` 300 s | 411× |
-  | `test_bench_core`, `test_led`, `test_store`, `test_lens_std` (sans garde) | ≤ 0,03 s | ≤ 0,15 s | — | `timeout` 300 s | > 2000× |
+  | `test_session135` | 4.14 s | 10.07 s | 8.16 s | 180 s | 17.9× |
+  | `test_std` | 1.74 s | 4.07 s | 3.35 s | 180 s | 44× |
+  | `test_host135` | 1.14 s | 2.44 s | 2.28 s | 180 s | 74× |
+  | `test_session_script` | 0.11 s | 0.27 s | 0.21 s | 180 s | 667× |
+  | `test_phy`, `test_host`, `test_journal`, `test_sht40` | ≤ 0.01 s | ≤ 0.09 s | — | 180 s | > 2000× |
+  | `test_lens135` (no guard) | 0.31 s | 0.73 s | 0.57 s | `timeout` 1080 s | 1479× |
+  | `test_bench_core`, `test_led`, `test_store`, `test_lens_std` (no guard) | ≤ 0.03 s | ≤ 0.15 s | — | `timeout` 1080 s | > 2000× |
 
-- **Les constats de `test_std`** : un scénario contre le faux F051 dont l'attendu n'est pas tenu n'est ni
-  corrigé ni affaibli : il est inscrit, avec sa raison et sa citation, dans `sim/test/constats_std.txt`,
-  que `test_std` lit (chemin donné par `programme_args`, sous le dépôt ou sous la copie mutée de
-  `mutants.sh`) et affiche. `test_std` rougit sur un échec hors de la liste, sur un scénario de la liste qui
-  passe (le constat réglé en sort) et sur une entrée qui ne nomme aucun scénario ou n'a ni raison ni
+- **The findings of `test_std`**: a scenario against the fake F051 whose expectation is not met is neither
+  fixed nor weakened: it is entered, with its reason and its citation, in `sim/test/findings_std.txt`,
+  which `test_std` reads (path given by `program_args`, under the repository or under the mutated copy of
+  `mutants.sh`) and displays. `test_std` turns red on a failure outside the list, on a scenario of the list that
+  passes (the settled finding leaves it) and on an entry that names no scenario or has neither reason nor
   citation.
-- **Les faux objectifs** se branchent dans la PHY simulée et le banc par l'interface commune
-  `sim/lens_sim.h`, chacun par un adaptateur (`lens_sim_135.c`, `lens_sim_std.c`), sans que leur code
-  change ; un adaptateur refuse ce que son modèle ne sait pas représenter (l'état « resté alimenté » porte
-  le mode service du 135 et la mise en page du standard). Le faux 135 a pour bornes celles de son `0x06`,
-  13873 / 30738, est en READY en 16384 après son init (`POS_REST`), publie 01 à l'offset 62 (sa trace, M1 :
-  ses bancs tournent bague en ouverture, bit posé) et publie un appui du bouton sur demande du test
-  (`l135_inputs_t`, offset 64 bit 3, sans autre effet). Le faux F051 (`sim/lens_std.c`) est écrit à la main
-  d'après `7_Docs/E-Mount/tamron.md` et l'analyse statique privée de son firmware ; ses réponses constantes sont
-  reconstruites des champs que `tamron.md` publie, tout octet non publié à zéro ; chaque paramètre [NÉ] de
-  `lens_std.h` est joué sur deux valeurs.
-- **La PHY simulée** porte la fenêtre d'écoute de la carte (`bsk_phy.h`, `bsk_phy_lines`) : un octet de l'objectif
-  n'entre dans la réception, et une E_BUS injectée (`phy_sim_bus_error`) ne remonte, que lignes pilotées ; les relâcher,
-  ou la coupure de la retombée de D2, vide la réception sans rien rapporter ; LENS_CS est publiée dans tous les cas. Un
-  test qui injecte une émission de l'objectif ou une E_BUS pilote donc d'abord les lignes (`phy_sim_mounted`,
-  `bsk_phy_lines(true)`), ou laisse la session les piloter ; une file à remplir derrière la retombée l'est par les
-  changements d'un FAULT de rail (`phy_sim_rail_fault`), qui y passent lignes au repos.
-- **La PHY simulée** porte le verrou de XDETECT comme la carte : `phy_sim_d2(false)` est l'interruption
-  (coupure et verrou dans l'appel même), qui arme l'échéance de 2 ms (`d2_due`, un instant de
-  `phy_sim_next`) où D2 est relu (`d2_expire`). `phy_sim_next` ne compte pas l'anti-rebond de
-  l'insertion : un banc qui pose D2 réveille lui-même la simulation 300 ms après. `test_lens135` et
-  `replay`, qui jouent le fil sans SESSION, montent l'objectif avant le banc (`phy_sim_mounted`, sans
-  événement) : sans lui, le verrou refuse la VD. La PHY simulée note l'état des rails et des lignes
-  (`phy_sim_wires` : `test_session135` vérifie après chaque commande qu'aucune ligne n'est pilotée sans les
-  deux rails ; des lignes relâchées y posent BODY_CS basse, le tirage bas de la carte), injecte une émission
-  de l'objectif hors du faux (`phy_sim_lens_raw` ; `phy_sim_lens_raw_late`, ses derniers octets après la
-  retombée de `LENS_CS`, le Sony), lève le FAULT d'un rail comme l'interruption de la carte le lit
-  (`phy_sim_rail_fault` : le niveau relu, jugé par `fault_edge`, l'état du rail de `phy_sim_wires`, le compte dans
-  `bsk_phy_stats`) et perd une trame dans un sens ou dans l'autre, ou la reçoit fausse (un E_FRAMING à sa place, qui
-  porte ses octets), au choix du test (`phy_sim_fault`) ; les faux objectifs n'en sont pas changés.
-- **La PHY scriptée** (`sim/test/phy_script.c`) n'a ni le verrou (ses commandes rendent `true`) ni la fenêtre d'écoute (le
-  test remet ses événements quand il veut) ; chacun
-  de ses messages est cité ; un moteur scripté (`motor()` de `test_session_script.c`, branché par `on_send`)
-  isole chaque transition ; `fail_sends` fait échouer des émissions ; `ps_rail_fault` rend un FAULT de rail tel que la
-  PHY le rend, avec l'état du rail de la dernière commande notée. Les trames du Sony FE 24-105 G y sont copiées des
-  captures de l'humain (`7_Docs/E-Mount/traces/emount-bench-2026-09-28T…`) et décodées par
+- **The fake lenses** plug into the simulated PHY and the bench through the common interface
+  `sim/lens_sim.h`, each one through an adapter (`lens_sim_135.c`, `lens_sim_std.c`), without their code
+  changing; an adapter refuses what its model cannot represent (the "stayed powered" state carries
+  the service mode of the 135 and the page layout of the standard). The fake 135 has as bounds those of its `0x06`,
+  13873 / 30738, is in READY at 16384 after its init (`POS_REST`), publishes 01 at offset 62 (its trace, M1:
+  its benches turn the ring in aperture mode, bit set) and publishes a press of the button on the test's request
+  (`l135_inputs_t`, offset 64 bit 3, with no other effect). The fake F051 (`sim/lens_std.c`) is written by hand
+  from `7_Docs/E-Mount/tamron.md` and the private static analysis of its firmware; its constant replies are
+  reconstructed from the fields that `tamron.md` publishes, every unpublished byte at zero; each [ASSUMED] parameter of
+  `lens_std.h` is played on two values.
+- **The simulated PHY** carries the board's listening window (`bsk_phy.h`, `bsk_phy_lines`): a byte from the lens
+  enters the reception, and an injected E_BUS (`phy_sim_bus_error`) is reported, only with lines driven; releasing them,
+  or the power cut on the fall of D2, empties the reception without reporting anything; LENS_CS is published in every case. A
+  test that injects a transmission from the lens or an E_BUS therefore drives the lines first (`phy_sim_mounted`,
+  `bsk_phy_lines(true)`), or lets the session drive them; a queue to fill behind the fall is filled by the
+  changes of a rail FAULT (`phy_sim_rail_fault`), which pass into it with lines at rest.
+- **The simulated PHY** carries the XDETECT latch like the board: `phy_sim_d2(false)` is the interrupt
+  (power cut and latch in the call itself), which arms the 2 ms deadline (`d2_due`, an instant of
+  `phy_sim_next`) at which D2 is reread (`d2_expire`). `phy_sim_next` does not count the debounce of
+  insertion: a bench that sets D2 wakes the simulation itself 300 ms later. `test_lens135` and
+  `replay`, which play the wire without SESSION, mount the lens before the bench (`phy_sim_mounted`, with no
+  event): without it, the latch refuses the VD. The simulated PHY notes the state of the rails and the lines
+  (`phy_sim_wires`: `test_session135` checks after each command that no line is driven without both
+  rails; released lines set BODY_CS low there, the board's pull-down), injects a transmission
+  from the lens outside the fake (`phy_sim_lens_raw`; `phy_sim_lens_raw_late`, its last bytes after the
+  fall of `LENS_CS`, the Sony), raises the FAULT of a rail as the board's interrupt reads it
+  (`phy_sim_rail_fault`: the level reread, judged by `fault_edge`, the state of the rail in `phy_sim_wires`, the count in
+  `bsk_phy_stats`) and loses a frame in one direction or the other, or receives it wrong (an E_FRAMING in its place, which
+  carries its bytes), as the test chooses (`phy_sim_fault`); the fake lenses are not changed by it.
+- **The scripted PHY** (`sim/test/phy_script.c`) has neither the latch (its commands return `true`) nor the listening window (the
+  test hands back its events whenever it wants); each
+  of its messages is cited; a scripted motor (`motor()` of `test_session_script.c`, plugged in by `on_send`)
+  isolates each transition; `fail_sends` makes transmissions fail; `ps_rail_fault` returns a rail FAULT as the
+  PHY returns it, with the state of the rail from the last command noted. The frames of the Sony FE 24-105 G are copied there from
+  the author's captures (`7_Docs/E-Mount/traces/emount-bench-2026-09-28T…`) and decoded by
   `fr_decode`.
-- **Le faux SHT40** (`sim/sht40_sim.c`) fournit les lignes du bus de `components/sensor/sht40.h` et répond bit par bit,
-  sur une horloge virtuelle que seule l'attente du code avance, d'après la datasheet du capteur (`0_Datasheets/`) ; ce
-  qu'elle ne dit pas et que le modèle fixe est déclaré en tête de `sim/sht40_sim.h`. Le test choisit ses signaux bruts, le
-  rend absent, fausse le CRC d'un mot, le bloque au milieu d'un octet de zéros (`sht40_sim_stuck`, le pire cas d'une
-  réinitialisation de la puce en pleine lecture) ou court-circuite SDA ; il note les commandes reçues, que `test_sht40`
-  compare (0xFD et 0x94, jamais la chauffe). Les conversions attendues sont calculées à part, d'après les formules de la
-  datasheet, et le CRC tenu par son exemple (`CRC(0xBEEF) = 0x92`).
-- **Le magasin en mémoire** (`sim/store_sim.c`, même interface que `components/store/store.c` ; `hold`
-  retient les résultats comme la tâche de la carte ; `fail` rate les écritures, `fail_get` rend les lectures en erreur,
-  `nvs` est l'état de la NVS qu'il rend) : chaque banc part d'un magasin vide et sain
-  (`store_sim_reset`) ; une marque attendue au démarrage est préchargée (`store_sim_poke`, clé calculée à
-  la main).
-- **Les arguments des programmes** sont dans `programme_args` (`sim/test/programmes.sh`), obligatoires :
-  les traces pour `test_lens135`, `replay` et `test_session135` ; la page puis `CMakeLists.txt` (PROJECT_VER)
-  pour `test_host` ; la liste des constats pour `test_std`, sous la racine donnée. `run.sh` déclare les trois
-  fichiers lus hors de `sim/test` (`TRACES`, `PAGE`, `VERSION`) et les passe à `mutants.sh`
-  (`mutants.sh <traces> <page> <version>`). La traduction des motifs de la page par `test_host` (`js_re`)
-  rend `\d` d'un ensemble (`[\d.]`).
-- **Ce qu'aucun test hôte ne joue** : ce qui n'est compilé que par ESP-IDF — `components/phy/phy.c` (le
-  flux et le relevé sur l'UART, sa fenêtre d'écoute (RXD détachée de l'UART et tirée bas lignes au repos, la génération
-  de la fenêtre relevée par la tâche), l'interruption de D2, sa coupure, ses sections critiques, l'`esp_timer` de
-  l'anti-rebond, son rappel et son repli, la mise en sortie des EN et leur polarité, l'interruption des FAULT des rails,
-  les accès de sa prise à la broche, sa file et l'ordre où `bsk_phy_poll` la rend avec la présence, démontré en lecture
-  en tête de `bsk_phy_poll`, leur configuration et leur lecture au démarrage),
-  du magasin de la carte, la vraie NVS et FreeRTOS (`test_store` joue `components/store/store.c` contre leurs faux : ni
-  la flash, ni la durée d'une écriture, ni l'ordonnancement de sa tâche, ni le chien de garde), `main/main.c` (la
-  position de reprise en mémoire RTC, et les causes de redémarrage qui la font relire), `components/led/led_board.c` (le
-  rendu sur la carte), `components/host/host_usb.c`, `components/sensor/sensor_board.c` (les lignes du SHT40 en drain
-  ouvert et leur demi-période, la tâche de lecture, sa priorité, la copie de la dernière lecture sous section critique).
+- **The fake SHT40** (`sim/sht40_sim.c`) provides the bus lines of `components/sensor/sht40.h` and replies bit by bit,
+  on a virtual clock that only the code's wait advances, from the sensor's datasheet (`0_Datasheets/`); what
+  it does not say and the model fixes is declared at the head of `sim/sht40_sim.h`. The test chooses its raw signals, makes it
+  absent, falsifies the CRC of a word, holds it in the middle of a byte of zeros (`sht40_sim_stuck`, the worst case of a
+  reset of the chip in the middle of a reading) or shorts SDA; it notes the commands received, which `test_sht40`
+  compares (0xFD and 0x94, never the heater). The expected conversions are computed separately, from the formulas of the
+  datasheet, and the CRC is held by its example (`CRC(0xBEEF) = 0x92`).
+- **The in-memory store** (`sim/store_sim.c`, same interface as `components/store/store.c`; `hold`
+  holds back the results like the board's task; `fail` fails the writes, `fail_get` returns the reads in error,
+  `nvs` is the state of the NVS it returns): each bench starts from an empty, healthy store
+  (`store_sim_reset`); a mark expected at start-up is preloaded (`store_sim_poke`, key computed by
+  hand).
+- **The programs' arguments** are in `program_args` (`sim/test/programs.sh`), mandatory:
+  the traces for `test_lens135`, `replay` and `test_session135`; the page then `CMakeLists.txt` (PROJECT_VER)
+  for `test_host`; `7_Docs/PROTOCOL.md` for `test_session_script`; the list of findings for `test_std`, under the given
+  root. `run.sh` declares the four files read outside `sim/test` (`TRACES`, `PAGE`, `VERSION`, `PROTOCOL`) and passes them
+  to `mutants.sh` (`mutants.sh <traces> <page> <version> <protocol>`). The translation of the page's patterns by `test_host` (`js_re`)
+  renders `\d` of a set (`[\d.]`).
+- **What no host test plays**: what is compiled only by ESP-IDF — `components/phy/phy.c` (the
+  stream and the sampling on the UART, its listening window (RXD detached from the UART and pulled low with lines at rest, the generation
+  of the window read by the task), the interrupt of D2, its power cut, its critical sections, the `esp_timer` of
+  the debounce, its callback and its fallback, the setting of the ENs as outputs and their polarity, the interrupt of the rails' FAULTs,
+  the pin accesses of its sampling, its queue and the order in which `bsk_phy_poll` returns it with presence, shown by reading
+  at the head of `bsk_phy_poll`, their configuration and their reading at start-up),
+  of the board's store, the real NVS and FreeRTOS (`test_store` plays `components/store/store.c` against their fakes: neither
+  the flash, nor the duration of a write, nor the scheduling of its task, nor the watchdog), `main/main.c` (the
+  resume position in RTC memory, and the reset causes that make it be reread), `components/led/led_board.c` (the
+  rendering on the board, the USB link it gives `led.c`), `components/host/host_usb.c` (including the `CAPTURE` buffer, its unloading under the output
+  lock, the writing on the USB and what it accepts, the heap of `DEBUG`), `components/sensor/sensor_board.c` (the SHT40 lines in open
+  drain and their half-period, the reading task, its priority, the copy of the last reading under a critical section).
 
-`bash 5_App/run.sh` est la même commande que le job `test` de la CI : `5_App/test/test_app_vm.cjs` (qui
-reçoit le répertoire des traces de l'objectif) et `5_App/test/test_app.js`, les tests de la page de banc (le capteur de
-la carte, `z`, affiché en FR et en EN, objectif monté ou non, compris). Le
-même job joue ensuite `bash 5_App/tool_station/run.sh`, le test de l'outil `tool_station` (python3,
-`5_App/tool_station/test_tool_station.py`). Les traces de l'objectif sont dans `4_Firmware/traces`, lues en
-place par `4_Firmware/run.sh` et par `5_App/run.sh`.
+`bash 5_App/run.sh` is the same command as the CI's `test` job: `5_App/test/test_app_vm.cjs` (which
+receives the directory of the lens traces) and `5_App/test/test_app.js`, the tests of the bench page (the board's
+sensor, `z`, displayed in FR and in EN, lens mounted or not, included). The
+same job then plays `bash 5_App/tool_station/run.sh`, the test of the `tool_station` tool (python3,
+`5_App/tool_station/test_tool_station.py`). The lens traces are in `4_Firmware/traces`, read in
+place by `4_Firmware/run.sh` and by `5_App/run.sh`.
 
-## Ce que joue la sonde de pertinence
+## What the relevance probe plays
 
-La sonde `.gitea/workflows/probe-test-relevance.yml` (lancée par les juges, hors de la CI) joue la commande de
-`CLAUDE.md` § Test deux fois : sur la tête livrée, puis sur le code de base avec le harnais de la tête (`## Harness`).
-Elle la joue sous `env -i`, avec `LCARS_PROBE=1`, qu'elle seule pose. Les trois suites y sont jouées comme ci-dessus,
-sauf l'étape 6 de `4_Firmware/run.sh` (`test_mutants.sh` et les mutants), que `run.sh` ne joue pas quand
-`LCARS_PROBE=1`, et dit ne pas jouer. Raisons :
+The probe `.gitea/workflows/probe-test-relevance.yml` (launched at review, outside the CI) plays the command of
+`CLAUDE.md` § Test twice: on the delivered head, then on the base code with the head's harness (`## Harness`).
+It plays it under `env -i`, with `LCARS_PROBE=1`, which it alone sets. The three suites are played there as above,
+except step 6 of `4_Firmware/run.sh` (`test_mutants.sh` and the mutants), which `run.sh` does not play when
+`LCARS_PROBE=1`, and says it does not play. Reasons:
 
-- la sonde demande si la suite remarque le retrait du code livré ; les mutants mesurent autre chose, la force des
-  tests, et le job `firmware` de la CI les joue à chaque PR ;
-- chaque programme qu'un mutant vise est l'un de ceux de `sim/test/programmes.sh` (`mutants.sh` refuse les autres),
-  que les étapes 3 et 4 jouent sur le code de l'arbre et que l'étape 5 rejoue sous ASan et UBSan ;
-  `test_mutants.sh` ne joue qu'une source jouet ;
-- sur la passe du code de base, un bloc ancré dans du code que la livraison ajoute n'y est pas trouvé : `mutants.sh`
-  échouerait par une ancre, pas par un test ;
-- joués deux fois, ils menaient la sonde au plafond de son job (`timeout-minutes`, 20, la limite d'attente du rail),
-  tuée sans verdict. La mesure, sans eux, est en tête de la sonde.
+- the probe asks whether the suite notices the removal of the delivered code; the mutants measure something else, the strength of the
+  tests, and the CI's `firmware` job plays them on every PR;
+- each program a mutant targets is one of those of `sim/test/programs.sh` (`mutants.sh` refuses the others),
+  which steps 3 and 4 play on the code of the tree and step 5 replays under ASan and UBSan;
+  `test_mutants.sh` plays only a toy source;
+- on the pass over the base code, a block anchored in code that the delivery adds is not found there: `mutants.sh`
+  would fail on an anchor, not on a test;
+- played twice, they took the probe to the ceiling of its job (`timeout-minutes`, 20, the rail's waiting limit),
+  killed without a verdict. The measurement, without them, is at the head of the probe.
 
-Hors de la sonde, `LCARS_PROBE` n'est pas posée et `run.sh` joue l'étape 6.
+Outside the probe, `LCARS_PROBE` is not set and `run.sh` plays step 6.
 
-## Le banc de fuzzing n'est pas la suite
+## The fuzzing bench is not the suite
 
-`4_Firmware/sim/fuzz/` (son `README.md` donne ses commandes, `RAPPORT.txt` sa campagne) est un banc gcc qui génère des
-cas depuis une graine, les rejoue et les réduit, sous ASan et UBSan. Il est hors de `CLAUDE.md` § Test et de la CI :
-ni `run.sh`, ni `mutants.sh`, ni `ci.yml` ne l'appellent, et ses entrées `fuzz_*` de `sim/test/programmes.sh` n'y sont
-jouées par personne. Ses oracles dérogent sciemment à « les attendus sont écrits à la main » : un cas tiré au hasard est
-jugé par une propriété, jamais calculée par le code testé. La dérogation ne vaut que pour le banc ; un cas qu'il trouve
-n'entre dans la suite que par le ticket qui corrige son trou, selon ce document en entier.
+`4_Firmware/sim/fuzz/` (its `README.md` gives its commands, `RAPPORT.txt` its campaign) is a gcc bench that generates
+cases from a seed, replays them and reduces them, under ASan and UBSan. It is outside `CLAUDE.md` § Test and the CI:
+neither `run.sh`, nor `mutants.sh`, nor `ci.yml` call it, and its `fuzz_*` entries of `sim/test/programs.sh` are
+played there by no one. Its oracles knowingly depart from "expected values are written by hand": a case drawn at random is
+judged by a property, never computed by the code under test. The departure holds only for the bench; a case it finds
+enters the suite only through the ticket that fixes its hole, according to this whole document.

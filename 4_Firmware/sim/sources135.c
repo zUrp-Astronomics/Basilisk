@@ -1,9 +1,6 @@
-/* SOURCE: traces du 135 de l'humain, traces/sy135-2026-09-20-*.txt (voir sources135.h)
- * AUTHOR: engineer
- * DATE: 2026-09-26
- * STATUS: actif — lu par lens135.c ; relu par sources135_verify() dans test_lens135
- *
- * Les gabarits du faux 135 : octets copiés des lignes citées, jamais tapés ni calculés. */
+/* The templates of the fake 135 (contract in sources135.h): bytes copied from the cited lines of
+ * 4_Firmware/traces/sy135-2026-09-20-*.txt, never typed nor computed. Read by lens135.c; re-read by
+ * sources135_verify() in test_lens135. */
 #include "sources135.h"
 
 #include <stdio.h>
@@ -85,21 +82,21 @@ int sources135_verify(const char *dir)
             const char *hit;
             snprintf(path, sizeof path, "%s/%s", dir, g->file);
             if (!read_line(path, g->line[k], line, sizeof line)) {
-                printf("  ECART %s : %s:%d illisible\n", g->name, g->file, g->line[k]);
+                printf("  MISMATCH %s: %s:%d unreadable\n", g->name, g->file, g->line[k]);
                 gaps++;
                 continue;
             }
-            /* mot pour mot, commençant et finissant sur une frontière d'octet */
+            /* word for word, starting and ending on a byte boundary */
             hit = strstr(line, g->hex[k]);
             if (!hit || (hit > line && hit[-1] != ' ') ||
                 (hit[strlen(g->hex[k])] != 0 && hit[strlen(g->hex[k])] != ' ')) {
-                printf("  ECART %s : fragment absent de %s:%d\n", g->name, g->file, g->line[k]);
+                printf("  MISMATCH %s: fragment missing from %s:%d\n", g->name, g->file, g->line[k]);
                 gaps++;
             }
         }
         n = sources135_frame((src_id_t)id, b, sizeof b);
         if (n == 0 || fr_decode(b, n, &f) != E_OK) {
-            printf("  ECART %s : la trame reconstituée n'est pas valide\n", g->name);
+            printf("  MISMATCH %s: the rebuilt frame is not valid\n", g->name);
             gaps++;
         }
     }

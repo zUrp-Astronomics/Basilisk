@@ -21,34 +21,34 @@
 
 Adaptateur Sony E pour caméra astro : alimentation, focus et diaphragme par un seul câble USB-C. Carte ESP32-C3 en anneau, mécanique imprimée, interface USB compatible Pinefeat pour INDI et ASCOM. La conception vise les caméras Player One hexagonales non refroidies ; les détails de montage et le périmètre mécanique sont dans le manuel.
 
-**Pour construire et utiliser :** [manuel autonome](7_Docs/MANUEL.md), ou [page produit](https://zurp-astronomics.github.io/basilisk/) avec installation du firmware et banc en direct. Le banc se télécharge aussi avec chaque release pour travailler hors ligne. L'image complète du programmateur web efface la marque enregistrée ; le paquet `_flash.zip` fournit la mise à jour qui la conserve.
+**Pour construire et utiliser :** [manuel autonome](7_Docs/MANUAL.fr.md), ou [page produit](https://zurp-astronomics.github.io/basilisk/) avec installation du firmware et banc en direct. Le banc se télécharge aussi avec chaque release pour travailler hors ligne. L'image complète du programmateur web efface la marque enregistrée ; le paquet `_flash.zip` fournit la mise à jour qui la conserve.
 
 ### Carte du dépôt
 
 | Dossier | Ce qu'on y trouve |
 |---|---|
-| [0_Datasheets](0_Datasheets/) | Documents des composants |
-| [1_Board](1_Board/) | Schéma, Gerber, BoM, placement et vues de la carte |
-| [2_Hardware](2_Hardware/) | Source STEP, nomenclature mécanique et interface caméra |
-| [3_3D-Models](3_3D-Models/) | Pièces prêtes à imprimer |
-| [4_Firmware](4_Firmware/) | Firmware ESP-IDF 5.3.2, cible ESP32-C3, simulateurs et vérifications |
-| [5_App](5_App/) | Banc HTML autonome et outil Custom du Samyang AF 135 |
-| [6_Driver](6_Driver/) | Pilote INDI Pinefeat, correctifs et extensions Basilisk |
-| [7_Docs](7_Docs/) | Réalisation, utilisation, contrat USB et référence E-mount |
-| [8_References](8_References/) | Références externes |
-| [9_Assets](9_Assets/) | Fiche, images et manuel consommés automatiquement par le site |
+| [0_Datasheets](0_Datasheets/README.fr.md) | Documents des composants |
+| [1_Board](1_Board/README.fr.md) | Schéma, Gerber, BoM, placement et vues de la carte |
+| [2_Hardware](2_Hardware/README.fr.md) | Export STEP, nomenclature mécanique et interface caméra |
+| [3_3D-Models](3_3D-Models/README.fr.md) | Pièces prêtes à imprimer |
+| [4_Firmware](4_Firmware/README.fr.md) | Firmware ESP-IDF 5.3.2, cible ESP32-C3, simulateurs et vérifications |
+| [5_App](5_App/README.fr.md) | Banc HTML autonome et outil Custom du Samyang AF 135 |
+| [6_Driver](6_Driver/README.fr.md) | Pilote INDI Pinefeat, correctifs et extensions Basilisk |
+| [7_Docs](7_Docs/README.fr.md) | Réalisation, utilisation, contrat USB et référence E-mount |
+| [8_References](8_References/README.fr.md) | Références externes |
+| [9_Assets](9_Assets/README.fr.md) | Fiche, images et manuel consommés automatiquement par le site |
 
 ### Interfaces et développement
 
-Le [contrat USB](7_Docs/PROTOCOL.md) définit les commandes et leurs résultats ; la [référence E-mount](7_Docs/E-Mount/README.md) documente l'autre côté de la carte, avec la provenance des observations et analyses. Les invariants et contrats internes vivent dans les commentaires du code. Les [suites](7_Docs/SUITES.md) décrivent les vérifications ; les [rapports de confiance](7_Docs/CONFIANCE.md) sont datés et ne valent que pour leur révision.
+Le [contrat USB](7_Docs/PROTOCOL.fr.md) définit les commandes et leurs résultats ; la [référence E-mount](7_Docs/E-Mount/README.fr.md) documente l'autre côté de la carte, avec la provenance des observations et analyses. Les invariants et contrats internes vivent dans les commentaires du code. Les [suites](7_Docs/SUITES.fr.md) décrivent les vérifications ; les [rapports de confiance](7_Docs/TRUST.fr.md) sont datés et ne valent que pour leur révision.
 
-Après chargement de l'environnement ESP-IDF 5.3.2, `bash 4_Firmware/build.sh` construit les images. Les points d'entrée de vérification sont `4_Firmware/run.sh`, `5_App/run.sh`, `5_App/tool_station/run.sh` et les scripts du [pilote INDI](6_Driver/indi/README.md). Le [manuel](7_Docs/MANUEL.md) détaille les prérequis et les artefacts.
+Après chargement de l'environnement ESP-IDF 5.3.2, `bash 4_Firmware/build.sh` construit les images. Les points d'entrée de vérification sont `4_Firmware/run.sh`, `5_App/run.sh`, `5_App/tool_station/run.sh` et les scripts du [pilote INDI](6_Driver/indi/README.fr.md). Le [manuel](7_Docs/MANUAL.fr.md) détaille les prérequis et les artefacts.
 
 Les sources distinguent la validation de la carte et celle de l'assemblage final : la séquence de montage v1.0 reste à vérifier et photographier. La température et l'humidité sont des mesures locales du capteur ; leur représentativité de l'air ou de l'objectif n'est pas établie.
 
 ### Origines
 
-[Pinefeat](https://github.com/pinefeat/cef135) fournit le point de départ et la compatibilité des clients. La référence E-mount crédite les travaux publics dont elle part dans sa section [Prior art](7_Docs/E-Mount/protocol.md#10-prior-art). Les analyses supplémentaires restent distinguées des captures réelles.
+[Pinefeat](https://github.com/pinefeat/cef135) fournit le point de départ et la compatibilité des clients. La référence E-mount crédite les travaux publics dont elle part dans sa section [Travaux antérieurs](7_Docs/E-Mount/protocol.fr.md#10-travaux-antérieurs). Les analyses supplémentaires restent distinguées des captures réelles.
 
 ## Licence
 
@@ -75,7 +75,7 @@ Sony E adapter for an astro camera: power, focus and aperture over one USB-C cab
 |---|---|
 | [0_Datasheets](0_Datasheets/) | Component documentation |
 | [1_Board](1_Board/) | Schematic, Gerber, BoM, placement and board views |
-| [2_Hardware](2_Hardware/) | STEP source, mechanical BoM and camera interface |
+| [2_Hardware](2_Hardware/) | STEP export, mechanical BoM and camera interface |
 | [3_3D-Models](3_3D-Models/) | Printable parts |
 | [4_Firmware](4_Firmware/) | ESP-IDF 5.3.2 firmware for ESP32-C3, simulators and checks |
 | [5_App](5_App/) | Standalone HTML bench and Samyang AF 135 Custom tool |
@@ -86,7 +86,7 @@ Sony E adapter for an astro camera: power, focus and aperture over one USB-C cab
 
 ### Interfaces and development
 
-The [USB contract](7_Docs/PROTOCOL.md) defines commands and results; the [E-mount reference](7_Docs/E-Mount/README.md) documents the other side of the board and the evidence behind it. Internal contracts and invariants live in code comments. The [suite reference](7_Docs/SUITES.md) describes verification; the [confidence report](7_Docs/TRUST.md) is dated and applies to its stated revision. The detailed USB contract and suite reference are currently in French.
+The [USB contract](7_Docs/PROTOCOL.md) defines commands and results; the [E-mount reference](7_Docs/E-Mount/README.md) documents the other side of the board and the evidence behind it. Internal contracts and invariants live in code comments. The [suite reference](7_Docs/SUITES.md) describes verification; the [confidence report](7_Docs/TRUST.md) is dated and applies to its stated revision.
 
 With the ESP-IDF 5.3.2 environment loaded, `bash 4_Firmware/build.sh` builds the images. Verification entry points are `4_Firmware/run.sh`, `5_App/run.sh`, `5_App/tool_station/run.sh` and the [INDI driver's](6_Driver/indi/README.md) scripts. The [manual](7_Docs/MANUAL.md) describes prerequisites and build artifacts.
 

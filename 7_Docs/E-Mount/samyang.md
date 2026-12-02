@@ -1,5 +1,6 @@
 # Samyang E-mount lenses — what the body sees
 
+[Français](samyang.fr.md)
 
 ## 0. What this document is
 
@@ -648,7 +649,7 @@ A static finding is tied to its listed firmware version. A successful board simu
   § 6.6. `0x0C`, `0x14`, `0x15`, `0x16`, `'X'` `0x34` and every unlisted type or sub-command are refused,
   counted and reported (`4_Firmware/components/bench_core/bench_core.c`, `listed_size()`, `allowed()`,
   `svc_allowed()`; `4_Firmware/include/bsk_bench_core.h`). Its tests stay
-  (`4_Firmware/sim/test/test_bench_core.c`, `4_Firmware/sim/test/garde_emission.sh`).
+  (`4_Firmware/sim/test/test_bench_core.c`, `4_Firmware/sim/test/send_guard.sh`).
 - **One exception, decided by the project owner**: `'P'` `0x38` with a data byte
   `0x30 + (h << 4 | b)`, `h` and `b` from 0 to 2, and `'P'` `FA` with a data byte other than `0x53`, **to
   the AF 135 only** (`bench_core.c`, `svc135_allowed()`; the session declares it by its LensType2 8,
@@ -727,7 +728,7 @@ What the code of this repository does; it moves the AF 135 on the bench.
   `0x03` (§ 5.5); the button from offset 64 bit 3 (`mark.c`, `BTN_BIT`).
 - **The `0x40`**: only `CUSTOM`, to the AF 135 (§ 6.6).
 - **A re-init without a power cut** (loss of link, soft reset) loses the AF 135's switch configuration
-  until it is unplugged (§ 5.2); a recovery never cuts the board's rails, by decision of the human on
+  until it is unplugged (§ 5.2); a recovery never cuts the board's rails, by decision of the author on
   2026-10-23 (`session.c`, `on_due()`, `S_REC_WAIT`: the wait, then a new start).
 
 ### 9.2 The fake AF 135

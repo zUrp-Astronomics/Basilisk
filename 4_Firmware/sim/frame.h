@@ -1,9 +1,6 @@
-/* SOURCE: les traces de traces/, lues en hexadécimal
- * AUTHOR: engineer
- * DATE: 2026-09-26
- * STATUS: actif — outil du banc hôte (faux 135, PHY simulée, rejeu)
- * La lecture des traces en hexadécimal ; le codec (fr_sum, fr_encode, fr_decode) est dans
- * components/phy/phy_common.c, commun à la PHY de la carte et au simulateur. */
+/* Reading the lens traces (4_Firmware/traces) as hexadecimal, a host bench tool (fake 135, simulated PHY, replay).
+ * The codec (fr_sum, fr_encode, fr_decode) is in components/phy/phy_common.c, shared by the board's PHY and the
+ * simulator. */
 #ifndef FRAME_H
 #define FRAME_H
 
@@ -12,7 +9,7 @@
 
 #include "phy_common.h"
 
-/* Octets hexadécimaux séparés par des blancs (« F0 0A 00 ») ; rend leur nombre, 0 si illisible. */
+/* Hexadecimal bytes separated by blanks ("F0 0A 00"); returns their count, 0 if unreadable. */
 size_t fr_hex(const char *s, uint8_t *out, size_t cap);
 
 #endif

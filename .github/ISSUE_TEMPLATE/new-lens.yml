@@ -1,0 +1,64 @@
+# The issue form that proposes support for a new lens, its bus trace attached.
+#
+# Prefill interface (the bench page opens this form through a link):
+#   https://github.com/zUrp-Astronomics/basilisk/issues/new?template=new-lens.yml&<id>=<value>
+# The prefillable ids, stable (renaming one breaks the page that fills it):
+#   firmware  the version of the board's firmware, as `v` returns it (7_Docs/PROTOCOL.md § 2)
+#   page      the version of the bench page
+#   identity  the identity of the lens, as `i` returns it (7_Docs/PROTOCOL.md § 2)
+# The trace file (id `trace`) is not prefilled: GitHub does not attach a file through a link.
+name: "New lens support / Support d'un nouvel objectif"
+description: "Propose support for a new lens and attach its bus trace / Proposer un nouvel objectif et joindre sa trace"
+title: "[Lens] "
+labels: ["lens-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **EN** — To support a new lens we need a trace of its bus. On the [web bench](https://zurp-astronomics.github.io/basilisk/): connect the board, then follow the **Record a lens** wizard, one step at a time (the first one starts with the lens unmounted, and you mount it while it records). Press **Download the recording (.txt)**, then **Open the GitHub “new lens” issue**: this form opens with the firmware and the lens identity filled in. Drop the downloaded `.txt` file in the field below.
+
+        **FR** — Pour ajouter un objectif, il nous faut une trace de son bus. Sur la [page de banc](https://zurp-astronomics.github.io/basilisk/) : connecter la carte, puis suivre l'assistant **Enregistrer un objectif**, une étape après l'autre (la première commence objectif démonté, et on le monte pendant qu'elle enregistre). Appuyer sur **Télécharger l'enregistrement (.txt)**, puis sur **Ouvrir l'issue GitHub « nouvel objectif »** : ce formulaire s'ouvre, firmware et identité de l'objectif préremplis. Déposer le fichier `.txt` téléchargé dans le champ ci-dessous.
+  - type: input
+    id: lens
+    attributes:
+      label: "Lens make and model / Marque et modèle de l'objectif"
+      placeholder: "Samyang AF 135mm F1.8 FE"
+    validations:
+      required: true
+  - type: input
+    id: identity
+    attributes:
+      label: "Lens identity reported by the board / Identité de l'objectif rapportée par la carte"
+      description: "The board's answer to `i`, shown by the web bench. / La réponse de la carte à `i`, affichée par la page de banc."
+      placeholder: "SAMYANG AF 135mm F1.8"
+  - type: input
+    id: firmware
+    attributes:
+      label: "Board firmware version / Version du firmware de la carte"
+      description: "The board's answer to `v`, shown by the web bench. / La réponse de la carte à `v`, affichée par la page de banc."
+      placeholder: "1.3"
+  - type: input
+    id: page
+    attributes:
+      label: "Web bench version / Version de la page de banc"
+      description: "The release the page comes from (`basilisk_VERSION_bench.html`), or the product page. / La release dont vient la page (`basilisk_VERSION_bench.html`), ou la page produit."
+  - type: input
+    id: camera
+    attributes:
+      label: "Camera used, if any / Caméra utilisée, s'il y en a une"
+  - type: textarea
+    id: works
+    attributes:
+      label: "What works / Ce qui marche"
+  - type: textarea
+    id: fails
+    attributes:
+      label: "What does not work / Ce qui ne marche pas"
+  - type: upload
+    id: trace
+    attributes:
+      label: "Trace file / Fichier de trace"
+      description: "The file exported by the web bench (`.txt`), or compressed (`.zip`, `.gz`). 25 MB at most. / Le fichier exporté par la page de banc (`.txt`), ou compressé (`.zip`, `.gz`). 25 Mo au plus."
+    validations:
+      required: true
+      accept: ".txt,.log,.zip,.gz"

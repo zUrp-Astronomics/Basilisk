@@ -1,11 +1,16 @@
-# SOURCE: le projet ESP-IDF 5.3.2 de 4_Firmware/, cible esp32c3 (la carte v1.0) (spec § 12, § 13)
-# AUTHOR: engineer
-# DATE: 2026-10-11
-# STATUS: actif — construit par 4_Firmware/build.sh (job `firmware-build` de .gitea/workflows/ci.yml) ;
-#         PROJECT_VER rendu tel quel par `v` ; ticket #574 : la cible esp32c3 ;
-#         ticket #602 : le projet s'appelle basilisk_FW ; ticket #606 : la cible esp32c3 seule ;
-#         ticket #648 : la version 1.3, dont le mineur fait lire `r` au driver Pinefeat (décision de l'humain)
+# ESP-IDF firmware project; build.sh owns target selection and packaging.
 cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-set(PROJECT_VER "1.3")   # la seule source de `v` (<maj>.<min>, sans suffixe : décision de l'humain)
-project(basilisk_FW)   # le nom du firmware : son binaire, l'en-tête de l'application, les fichiers livrés (build.sh)
+
+# Project warning policy, defined only here. ESP-IDF sets -Wall -Werror=all -Wextra, but neither -Wconversion nor
+# -Wshadow, and its -Wextra is not fatal. Applied by the components that call it after idf_component_register: host,
+# led, phy, sensor, store and main. session, txn, journal and bench_core do not call it: the host suite compiles them
+# with its own options (4_Firmware/run.sh). An ESP-IDF header that trips it is exempted at its include, by name:
+# hal/gpio_ll.h in components/phy/phy.c.
+function(bsk_warnings target)
+    target_compile_options(${target} PRIVATE -Wextra -Wconversion -Wshadow -Werror=extra -Werror=conversion -Werror=shadow)
+endfunction()
+
+# Single source of the firmware version that v returns: <major>.<minor>, without a suffix (7_Docs/PROTOCOL.md § 2).
+set(PROJECT_VER "1.3")
+project(basilisk_FW)   # Firmware name: its binary, the application header and the delivered files (build.sh).

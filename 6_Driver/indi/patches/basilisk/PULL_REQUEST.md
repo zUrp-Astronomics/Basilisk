@@ -1,11 +1,10 @@
 # Pinefeat CEF: optional extended set for the Basilisk E-mount lens controller
 
+[Français](PULL_REQUEST.fr.md)
+
 **Date** : 2026-10-19
-**Dernière révision** : 2026-10-23 (ticket #694 : `BOARD_RESTART`, le dernier redémarrage de la carte, `x`) ;
-2026-10-23 (ticket #672 : les lignes sautées lues dans l'échéance de la réponse, et
-contrôlées sans fin) ; 2026-10-20 (ticket #648 : la version du driver reste 1.2) ; 2026-10-19 (ticket #645, reprise de
-la revue de la PR #646 : la réponse à `v` hors forme déclarée, les contrôles ajoutés)
-**Statut** : prêt — description de la pull request de `patches/basilisk/` pour indilib/indi, non soumise (l'humain
+**Dernière révision** : 2026-10-23
+**Statut** : prêt — description de la pull request de `patches/basilisk/` pour indilib/indi, non soumise (l'auteur
 contactera Pinefeat d'abord) ; elle s'applique après celle de `patches/fixes/` ; le titre ci-dessus est celui de la
 PR, son corps est tout ce qui suit le trait
 **Référencé par** : `6_Driver/indi/README.md`

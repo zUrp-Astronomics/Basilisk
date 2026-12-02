@@ -1,4 +1,4 @@
-/* L'ESP-IDF simulé de test_store (sim/test/test_store.c) : les files de FreeRTOS, celles du faux de test_store. */
+/* The simulated ESP-IDF of test_store (sim/test/test_store.c): the FreeRTOS queues, those of test_store's fake. */
 #ifndef SIM_IDF_QUEUE_H
 #define SIM_IDF_QUEUE_H
 

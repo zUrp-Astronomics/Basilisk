@@ -1,8 +1,10 @@
 # 8_References
 
+[Français](README.fr.md)
+
 **Date** : 2026-10-06
 **Dernière révision** : 2026-10-06
-**Statut** : actif — documents de référence externes (normes, projets amont), qui restent à leurs auteurs ; la documentation d'interopérabilité des objectifs ira dans `7_Docs/`, pas ici
-**Référencé par** : `7_Docs/MANUEL.md` (§ Arborescence, § Licence), `README.md` (§ License)
+**Statut** : actif — external reference documents (standards, upstream projects), which remain their authors'; the lens interoperability documentation will go in `7_Docs/`, not here
+**Référencé par** : `7_Docs/MANUAL.fr.md` (§ Arborescence, § Licence), `README.md` (§ License)
 
-Ce que le projet consulte, pas ce qu'il produit.
+What the project consults, not what it produces.

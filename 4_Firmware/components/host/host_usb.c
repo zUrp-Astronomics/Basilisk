@@ -1,11 +1,5 @@
-/* SOURCE: PROTOCOL.md § 1 ; spec de l'atelier § 4.5 — l'USB de la carte pour la couche HOTE
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — ESP-IDF seulement : aucun test hôte ne le compile ; ticket #528 : les créations des tâches vérifiées,
- *         les marges de pile pour DEBUG (bsk_host_stacks), le chien de garde ; ticket #594 : la pile du capteur ;
- *         ticket #694 : l'horloge de la carte donnée à HOTE, pour `x`
- *
- * L'USB série-JTAG de la carte : cadre les lignes, les passe à la couche HOTE, écrit les réponses et le journal. */
+/* USB serial/JTAG transport: framing, request/response mailboxes and journal output. Only the
+ * session task calls the host command interpreter. */
 #include "bsk_host.h"
 
 #include <stdint.h>
@@ -22,43 +16,44 @@
 #include "freertos/task.h"
 
 #include "bsk_journal.h"
+#include "bsk_phy.h"
 #include "bsk_sensor.h"
+#include "bsk_store.h"
 
-/* Trois tâches se partagent l'USB, et une seule touche à la session :
- *   - la tâche USB (`usb_rx`) lit les octets, cadre les lignes et écrit les réponses, rien d'autre : elle dépose chaque
- *     ligne dans une boîte aux lettres (req, req_ready), attend la réponse (rep, rep_ready) et l'écrit. Une seule ligne
- *     en vol : une réponse par ligne. Sa pile, 4096 octets, ne formate aucune réponse ;
- *   - la tâche de SESSION (app_main) prend la ligne entre deux pas de SESSION (bsk_host_usb_service) : bsk_host_line y
- *     dépose la commande et lit l'accusé et l'instantané, comme bsk_session.h l'exige. Elle n'écrit jamais sur l'USB :
- *     elle ne bloque pas dessus ;
- *   - la tâche du journal (`journal`) vide l'anneau (bsk_journal_take) vers l'USB. Elle attend 20 ms quand il est
- *     vide, sans notification : le journal, C pur, ne connaît pas FreeRTOS.
- * Deux sémaphores binaires passent la main d'une tâche à l'autre et ordonnent aussi la mémoire : ce que la tâche USB
- * écrit dans req avant de donner req_ready est vu par la tâche de SESSION qui le prend, et réciproquement pour rep.
- * La latence ajoutée est d'un tour de boucle de SESSION, 1 ms.
- *
- * Le chien de garde (ticket #528, sdkconfig.defaults) : ni `usb_rx` ni `journal` n'y sont abonnées.
- *   - `usb_rx` attend sans limite la réponse de la SESSION (deliver, portMAX_DELAY), aussi longtemps qu'une réponse
- *     différée attend l'objectif ; la SESSION est abonnée, et une SESSION figée redémarre la carte. Ses autres attentes
- *     sont bornées : la lecture (50 ms), l'écriture (200 ms). L'abonner obligerait à la nourrir pendant qu'elle attend
- *     une autre tâche : le chien de garde n'y verrait rien de plus ;
- *   - `journal` n'attend que des délais bornés (20 ms, l'écriture 500 ms). Figée, elle ne coûte que des lignes du
- *     journal, et pas en silence : l'anneau plein, chaque ligne perdue est comptée (`dropped` de DEBUG). */
+/* USB owns request framing and reply output; SESSION processes one mailbox request between
+ * steps. req_ready/rep_ready transfer mailbox ownership and publish its contents. SESSION never
+ * waits for USB output.
+ * The journal drains independently; out_mutex prevents interleaved output. CAPTURE DUMP is
+ * written by the USB task instead of the reply, holding out_mutex to the end: no line is taken
+ * meanwhile, and journal lines that cannot get the mutex are counted as lost.
+ * These USB tasks are not watchdog subscribers: RX may await a deferred reply from the watched
+ * SESSION task, and bounded journal writes expose failure through dropped. */
 
 #define MUST(x) do { if (!(x)) abort(); } while (0)
 
 #define USB_LINE_MAX 256u
-#define JOURNAL_LINE 600u
 
-static SemaphoreHandle_t out_mutex;            /* une ligne entière par prise */
-static SemaphoreHandle_t req_ready, rep_ready; /* la boîte aux lettres : tâche USB -> tâche de SESSION -> tâche USB */
+/* CAPTURE recording buffer (bsk_journal.h), in static RAM: reserved at link time, so it can neither
+ * fail nor fragment the heap at run time. Its size and the heap it leaves: PROTOCOL.md § 3.2, and
+ * heap_free/heap_min in DEBUG, which measure it on the board. */
+#define CAPTURE_SIZE (112u * 1024u)
+/* One dump piece per write, well below the driver's tx_buffer_size, which a larger write could
+ * never fit into. */
+#define DUMP_PIECE 256u
+/* Wait per dump piece; if nothing is accepted by then, it is offered again (bsk_host_dump). */
+#define DUMP_WAIT_MS 100u
+
+static SemaphoreHandle_t out_mutex;
+static SemaphoreHandle_t req_ready, rep_ready;
 static char req[USB_LINE_MAX];
 static char rep[BSK_HOST_REPLY_MAX];
-static const char *rep_tail;                   /* ce que bsk_host_line rend : écrit après rep ; NULL, rien d'écrit */
-static bool later;                             /* la réponse de la ligne prise attend l'objectif */
-static bool cut;                               /* la dernière ligne de texte n'est pas partie en entier, sa fin de ligne
-                                                  non plus : la suivante l'écrit d'abord (write_line), sous out_mutex */
+static const char *rep_tail;
+static bool later;
+/* A partial text line still needs its terminator; write_line repairs it under out_mutex before
+ * the next text line. */
+static bool cut;
 static TaskHandle_t rx_handle, journal_handle;
+static char capture[CAPTURE_SIZE];
 
 static const char *reset_str(void)
 {
@@ -72,15 +67,11 @@ static const char *reset_str(void)
 
 static uint64_t clock_us(void) { return (uint64_t)esp_timer_get_time(); }
 
-/* Une ligne entière, `b` puis `tail`, sous le mutex de sortie, que prend aussi la réponse à LOG OFF. `journal` : la
- * ligne n'est écrite que si sa génération est encore la courante, vérifiée sous ce mutex : une ligne produite avant
- * LOG OFF ne sort pas après son `ok`. Périmée, rien n'est écrit et ce n'est pas une perte.
- * Une ligne de texte a une fin de ligne (`tail` non vide : une réponse à une lettre ou en majuscules, une ligne du
- * journal) ; une réponse Moonlite n'en a pas (`tail` vide, PROTOCOL.md § 4). Une ligne de texte partie en partie (des
- * octets écrits, pas tous, ou pas sa fin de ligne) est une perte (faux, `dropped`) : la ligne de texte suivante écrit
- * d'abord la fin de ligne qui lui manque, pour ne pas s'y coller (PROTOCOL.md § 1) ; si cette fin de ligne ne part pas,
- * rien de la suivante ne part, perdue aussi. Une réponse Moonlite n'écrit jamais de fin de ligne, ni avant ni après :
- * intercalée, elle se colle à la ligne coupée, et la fin de ligne attend la ligne de texte suivante. */
+/* Check journal generation under the output mutex also used for LOG OFF replies, so an old line
+ * cannot follow the OFF acknowledgement. Stale lines are discarded without counting a loss.
+ * A partial text write is a loss. Before another text line, send the missing terminator to
+ * prevent concatenation; if that fails, discard the new line too. Moonlite responses have no
+ * line ending and neither repair nor clear this pending text terminator. */
 static bool write_line(const char *b, size_t n, const char *tail, uint32_t timeout_ms, bool journal, uint32_t gen)
 {
     int w, wt = 0;
@@ -101,24 +92,41 @@ static bool write_line(const char *b, size_t n, const char *tail, uint32_t timeo
     return w == (int)n && wt == (int)nt;
 }
 
-/* Une ligne cadrée : à la tâche de SESSION, puis sa réponse sur l'USB, suivie de ce que HOTE a dit d'écrire après elle
- * (bsk_host.h) : rien n'est ajouté ici. */
+/* Accept one dump piece within DUMP_WAIT_MS, all or nothing (bsk_host_write_t). */
+static size_t dump_write(const char *b, size_t n, void *ctx)
+{
+    int w;
+    (void)ctx;
+    if (n > DUMP_PIECE) n = DUMP_PIECE;
+    w = usb_serial_jtag_write_bytes(b, n, pdMS_TO_TICKS(DUMP_WAIT_MS));
+    return w > 0 ? (size_t)w : 0;
+}
+
+/* The dump waits for its reader without limit (bsk_host_dump); the terminator of a line cut
+ * before it goes first. */
 static void deliver(const char *line, size_t len)
 {
     memcpy(req, line, len + 1);
     xSemaphoreGive(req_ready);
     xSemaphoreTake(rep_ready, portMAX_DELAY);
-    if (rep_tail && !write_line(rep, strlen(rep), rep_tail, 200, false, 0)) bsk_journal_lost();
+    if (rep_tail == BSK_HOST_DUMP) {
+        xSemaphoreTake(out_mutex, portMAX_DELAY);
+        bsk_host_dump(cut, rep, dump_write, NULL);
+        cut = false;
+        xSemaphoreGive(out_mutex);
+    } else if (rep_tail && !write_line(rep, strlen(rep), rep_tail, 200, false, 0)) {
+        bsk_journal_lost();
+    }
 }
 
-/* Le cadrage : `\r` ignoré, blancs de tête sautés, `:` … `#` pour Moonlite, 256 octets au plus ; une ligne trop longue
- * ou avec un NUL est jetée entière. */
+/* Discard through the terminator on overflow or embedded NUL; never submit a truncated command.
+ * Text uses LF, Moonlite uses #. */
 static void rx_task(void *arg)
 {
     static char line[USB_LINE_MAX];
     size_t len = 0;
-    bool discard = false;                      /* ligne trop longue ou NUL : on jette tout jusqu'à la fin de message */
-    bool moon = false;                         /* cadrage du message en cours : ':'...'#' ou ...'\n' */
+    bool discard = false;
+    bool moon = false;
     uint8_t c;
     (void)arg;
     for (;;) {
@@ -140,7 +148,8 @@ static void rx_task(void *arg)
             len = 0;
             continue;
         }
-        if (moon && c == '\n') {               /* ':' orphelin */
+        /* LF abandons an unterminated Moonlite message and resets framing. */
+        if (moon && c == '\n') {
             len = 0;
             discard = false;
             continue;
@@ -161,7 +170,7 @@ static void rx_task(void *arg)
 
 static void journal_task(void *arg)
 {
-    static char b[JOURNAL_LINE];
+    static char b[BSK_JOURNAL_LINE];   /* One whole journal line (bsk_journal.h). */
     (void)arg;
     for (;;) {
         uint32_t gen;
@@ -184,21 +193,19 @@ void bsk_host_usb_init(void)
     MUST((req_ready = xSemaphoreCreateBinary()) != NULL);
     MUST((rep_ready = xSemaphoreCreateBinary()) != NULL);
     bsk_journal_init(clock_us);
+    bsk_journal_capture_init(capture, sizeof capture);
     bsk_host_init(esp_app_get_description()->version, reset_str(), clock_us);
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
-    /* le cœur 0, comme toutes les tâches (décision de l'humain) : la carte finale est un ESP32-C3, à un seul cœur */
     MUST(xTaskCreatePinnedToCore(rx_task, "usb_rx", 4096, NULL, 6, &rx_handle, 0) == pdPASS);
     MUST(xTaskCreatePinnedToCore(journal_task, "journal", 3072, NULL, 3, &journal_handle, 0) == pdPASS);
 }
 
-/* bsk_host.h, sur la tâche de SESSION : la sienne par NULL ; celles de la PHY et du magasin par leur nom, celui de leur
- * création (components/phy/phy.c, components/store/store.c), sans élargir leurs en-têtes, que les PHY et le magasin
- * simulés implémentent aussi. Créées avant la boucle de app_main, qui seule appelle ceci : un nom introuvable est un
- * renommage oublié ici, un bug, qui arrête la carte (MUST). ESP-IDF compte la pile en octets, pas en mots. Celle du
- * capteur par bsk_sensor_stack : elle n'existe que sur une carte qui a le capteur. */
+/* Called on SESSION, so NULL selects its stack. PHY/STORE handles use the task-name macros their
+ * creation uses; a missing task is a bug and stops the board. ESP-IDF reports bytes. The sensor
+ * task exists only on a board with the sensor, hence bsk_sensor_stack. */
 void bsk_host_stacks(bsk_host_stacks_t *s)
 {
-    TaskHandle_t phy = xTaskGetHandle("phy"), store = xTaskGetHandle("store");
+    TaskHandle_t phy = xTaskGetHandle(BSK_PHY_TASK), store = xTaskGetHandle(BSK_STORE_TASK);
     MUST(phy != NULL && store != NULL);
     s->session = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
     s->phy = (uint32_t)uxTaskGetStackHighWaterMark(phy);
@@ -208,8 +215,14 @@ void bsk_host_stacks(bsk_host_stacks_t *s)
     s->sensor = bsk_sensor_stack();
 }
 
-/* Une ligne prise dont la réponse attend l'objectif (BSK_HOST_LATER) est redemandée à chaque tour, après
- * bsk_host_observe ; aucune autre n'est prise avant : la tâche USB attend sa réponse. */
+void bsk_host_heap(bsk_host_heap_t *m)
+{
+    m->free_now = (uint32_t)esp_get_free_heap_size();
+    m->free_min = (uint32_t)esp_get_minimum_free_heap_size();
+}
+
+/* While a reply is BSK_HOST_LATER, poll it each loop after bsk_host_observe; the USB task is
+ * still waiting for it, so no other line is taken. */
 void bsk_host_usb_service(void)
 {
     if (later) {

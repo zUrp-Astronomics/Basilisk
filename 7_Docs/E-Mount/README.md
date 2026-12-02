@@ -1,5 +1,7 @@
 # Sony E-mount interoperability
 
+[Français](README.fr.md)
+
 A body-side reference for projects that need to power, identify and drive an E-mount lens. It combines original captures, public prior work and explicitly labelled static analysis. It is an interface reference, not an implementation of a proprietary lens or a claim of universal compatibility.
 
 ## Read in this order
@@ -12,11 +14,11 @@ A body-side reference for projects that need to power, identify and drive an E-m
 
 Offsets start after a message's type byte; lengths include that byte. Keep source and model/version scope with any fact reused elsewhere. Numerical section IDs in the brand references remain available for the firmware's comments.
 
-## Guide de lecture français
+## How to read it
 
-Cette référence technique reste en anglais pour être réutilisable hors de Basilisk. Le [manuel FR](../MANUEL.md) couvre la réalisation et l'usage. Commencer ici par la provenance : les captures réelles, le code du contrôleur et les analyses de firmwares n'ont pas la même portée. Le simulateur n'ajoute pas une preuve matérielle.
+The [manual](../MANUAL.md) covers building and use. Start here with the provenance: the real captures, the controller's code and the firmware analyses do not carry the same weight. The simulator adds no hardware proof.
 
-Le protocole commun donne contacts, trames, tailles et champs ; les deux suppléments expliquent les différences utiles au contrôleur. Les conclusions d'interopérabilité sont conservées, les détails internes de calibration et de programmation usine sont écartés. Les onze captures publiées restent intactes pour préserver leur valeur de preuve.
+The common protocol gives contacts, frames, sizes and fields; the two supplements explain the differences that matter to the controller. The interoperability conclusions are kept, the internal calibration and factory-programming details are left out. The eleven published captures stay intact to preserve their value as evidence.
 
 ## Licence
 

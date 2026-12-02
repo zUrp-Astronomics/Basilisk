@@ -1,10 +1,6 @@
-/* SOURCE: PROTOCOL.md (LOG ALL) ; le décodeur de test des lignes `* rx` et `* tx` (voir jdecode.h)
- * AUTHOR: engineer
- * DATE: 2026-10-02
- * STATUS: actif — compilé dans les tests du journal (sim/test/programmes.sh), jamais pour la carte
- * Le décodeur de test des lignes `* rx` et `* tx` : la trame reconstruite d'après PROTOCOL.md (LOG ALL). Du
- * firmware, il n'utilise que fr_decode (components/phy/phy_common.c), pour vérifier une trame entière comme la page
- * vérifie sa somme. */
+/* The test decoder of the journal's `* rx` and `* tx` lines: each frame rebuilt as PROTOCOL.md (LOG ALL) describes it
+ * (contract in jdecode.h). Test only, never compiled for the board. Of the firmware it uses only fr_decode
+ * (components/phy/phy_common.c), to check a whole frame the way the page checks its checksum. */
 #include "jdecode.h"
 
 #include <stdio.h>
@@ -45,14 +41,14 @@ static int hexv(char c)
     return -1;
 }
 
-/* Deux chiffres hexa majuscules en `p` ; -1 sinon. */
+/* Two upper-case hex digits at `p`; -1 otherwise. */
 static int byte_at(const char *p)
 {
     int h = hexv(p[0]), l = h < 0 ? -1 : hexv(p[1]);
     return l < 0 ? -1 : h << 4 | l;
 }
 
-/* « XX XX … » jusqu'à la fin : les octets dans b (cap au plus) ; -1 si mal formé. */
+/* "XX XX …" up to the end: the bytes into b (cap at most); -1 if malformed. */
 static int hex_list(const char *p, uint8_t *b, size_t cap)
 {
     size_t n = 0;
@@ -69,7 +65,7 @@ static jd_rc_t whole(bool rx, uint64_t ms, const uint8_t *b, size_t n, jd_frame_
 {
     jref_t *r;
     if (fr_decode(b, n, &out->f) != E_OK) {
-        *why = "trame entière invalide (longueur, classe, somme ou 55)";
+        *why = "whole frame invalid (length, class, checksum or 55)";
         return JD_BAD;
     }
     out->rx = rx;
@@ -86,7 +82,7 @@ static jd_rc_t whole(bool rx, uint64_t ms, const uint8_t *b, size_t n, jd_frame_
     return JD_FRAME;
 }
 
-/* « ~<tt>[ s<hh>][ <o>=<hex>]… » après l'instant. */
+/* "~<tt>[ s<hh>][ <o>=<hex>]…" after the timestamp. */
 static jd_rc_t diff(bool rx, uint64_t ms, const char *p, jd_frame_t *out, const char **why)
 {
     int t = byte_at(p + 1);
@@ -94,7 +90,7 @@ static jd_rc_t diff(bool rx, uint64_t ms, const char *p, jd_frame_t *out, const 
     bool seq_given = false;
     uint8_t seq = 0;
     if (t < 0) {
-        *why = "type illisible après ~";
+        *why = "type unreadable after ~";
         return JD_BAD;
     }
     p += 3;
@@ -107,7 +103,7 @@ static jd_rc_t diff(bool rx, uint64_t ms, const char *p, jd_frame_t *out, const 
     if (!strncmp(p, " s", 2)) {
         int v = byte_at(p + 2);
         if (v < 0) {
-            *why = "numéro de séquence illisible";
+            *why = "unreadable sequence number";
             return JD_BAD;
         }
         seq_given = true;
@@ -129,18 +125,18 @@ static jd_rc_t diff(bool rx, uint64_t ms, const char *p, jd_frame_t *out, const 
         char *e;
         unsigned long off;
         if (*p != ' ' || p[1] < '0' || p[1] > '9') {
-            *why = "suite illisible";
+            *why = "unreadable remainder";
             return JD_BAD;
         }
         off = strtoul(p + 1, &e, 10);
         if (*e != '=' || byte_at(e + 1) < 0) {
-            *why = "<off>=<hex> attendu";
+            *why = "<off>=<hex> expected";
             return JD_BAD;
         }
         p = e + 1;
         for (unsigned long i = off + 1; byte_at(p) >= 0; i++, p += 2) {
             if (i >= r->len) {
-                *why = "octet hors de la trame de référence";
+                *why = "byte outside the reference frame";
                 return JD_BAD;
             }
             out->f.msg[i] = (uint8_t)byte_at(p);
@@ -184,7 +180,7 @@ static jd_rc_t chunk(bool rx, uint64_t ms, const char *p, jd_frame_t *out, const
     A[a].used = false;
     return whole(rx, A[a].ms, A[a].b, A[a].len, out, why);
 bad:
-    *why = "morceau mal formé";
+    *why = "malformed chunk";
     return JD_BAD;
 }
 
@@ -202,7 +198,7 @@ jd_rc_t jd_line(const char *line, jd_frame_t *out, const char **why)
     rx = line[2] == 'r';
     ms = strtoull(line + 5, &e, 10);
     if (e == line + 5 || *e != ' ') {
-        *why = "instant illisible";
+        *why = "unreadable time";
         return JD_BAD;
     }
     if (!strncmp(e + 1, "err=", 4)) return JD_NONE;
@@ -212,14 +208,14 @@ jd_rc_t jd_line(const char *line, jd_frame_t *out, const char **why)
         uint8_t b[BSK_FRAME_MAX];
         int n = hex_list(e, b, sizeof b);
         if (n <= 0) {
-            *why = "octets illisibles";
+            *why = "unreadable bytes";
             return JD_BAD;
         }
         return whole(rx, ms, b, (size_t)n, out, why);
     }
 }
 
-/* ─────────────────────────── le vidage mesuré ─────────────────────────── */
+/* ─────────────────────────── the measured drain ─────────────────────────── */
 
 void jd_drain(jd_meter_t *m, uint64_t now_us, void (*cb)(const jd_frame_t *d, void *ctx), void *ctx)
 {
@@ -233,14 +229,14 @@ void jd_drain(jd_meter_t *m, uint64_t now_us, void (*cb)(const jd_frame_t *d, vo
         jd_rc_t rc;
         b[n] = 0;
         ring += n + 3;
-        if (g != bsk_journal_gen()) continue;                  /* périmée par LOG OFF : la tâche ne l'écrit pas */
+        if (g != bsk_journal_gen()) continue;                  /* stale after LOG OFF: the task does not write it */
         here += (uint32_t)n + 1;
         m->lines++;
         m->lost += !strncmp(b, "* lost ", 7);
         m->rxflood += !strncmp(b, "* rxflood ", 10);
         rc = jd_line(b, &d, &why);
         if (rc == JD_BAD) {
-            if (!m->bad++) printf("    ligne illisible (%s) : %s\n", why, b);
+            if (!m->bad++) printf("    unreadable line (%s): %s\n", why, b);
         } else if (rc == JD_FRAME) {
             m->frames++;
             m->unknown += !d.known;

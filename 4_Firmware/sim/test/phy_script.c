@@ -1,15 +1,13 @@
-/* SOURCE: include/bsk_phy.h ; 7_Docs/E-Mount/protocol.md § 2 (la poignée de main)
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — lié à sim/test/test_session_script.c ; ticket #590 : ps_rail_fault
- * Le répondeur minimal derrière bsk_phy.h (voir phy_script.h) : bsk_phy_rail, bsk_phy_lines et bsk_phy_vd rendent true. */
+/* The scripted PHY: a minimal lens responder behind bsk_phy.h, on a virtual clock, linked into
+ * test_session_script and the fuzz programs. Its behaviour is described in phy_script.h. bsk_phy_rail, bsk_phy_lines
+ * and bsk_phy_vd are recorded and always return true: the XDETECT lock is played by sim/phy_sim.c. */
 #include "phy_script.h"
 
 #include <string.h>
 
 #define EV_CAP 4096u
-#define HS_US 1100u      /* « plus d'une milliseconde » */
-#define FLOW_05_US 2000u /* 0x05 au créneau 0, environ 2 ms après la VD, comme le faux 135 */
+#define HS_US 1100u      /* LENS_CS follows BODY_CS after "more than 1 ms" (protocol.md § 2) */
+#define FLOW_05_US 2000u /* 0x05 in slot 0, about 2 ms after the VD, like the fake 135 */
 #define FLOW_06_US 3000u
 
 ps_lens_t g_ps;
@@ -19,20 +17,20 @@ size_t    g_ps_n;
 static struct {
     uint64_t        now;
     uint64_t        vd_period, vd_next;
-    bsk_phy_event_t ev[EV_CAP];   /* triés par instant, dans l'ordre d'arrivée à instant égal */
+    bsk_phy_event_t ev[EV_CAP];   /* sorted by time, in arrival order at equal times */
     size_t          n;
-    bool            lens_cs;      /* poignée de main : la LENS_CS que l'objectif tient haute */
-    bool            body_up;      /* poignée de main : BODY_CS vue haute */
-    uint64_t        cs_low_at;    /* instant où cette LENS_CS retombe ; UINT64_MAX tant qu'elle est haute */
-    bool            level;        /* LENS_CS telle que la PHY la lit (bsk_phy_lens_cs) : le dernier niveau remis */
-    bool            rail[2];      /* la dernière commande de chaque rail (bsk_phy_rail), indexée par bsk_rail_t */
-    uint32_t        faults[2];    /* les activations injectées (ps_rail_fault) */
+    bool            lens_cs;      /* handshake: the LENS_CS the lens holds high */
+    bool            body_up;      /* handshake: BODY_CS seen high */
+    uint64_t        cs_low_at;    /* time at which this LENS_CS falls; UINT64_MAX while it is high */
+    bool            level;        /* LENS_CS as the PHY reads it (bsk_phy_lens_cs): the last level delivered */
+    bool            rail[2];      /* the last command of each rail (bsk_phy_rail), indexed by bsk_rail_t */
+    uint32_t        faults[2];    /* the injected activations (ps_rail_fault) */
 } p;
 
 static void push(const bsk_phy_event_t *e)
 {
     size_t i = p.n;
-    if (p.n == EV_CAP) return;   /* le test lit ses événements : jamais plein */
+    if (p.n == EV_CAP) return;   /* the test reads its events: never full */
     while (i > 0 && p.ev[i - 1].t_us > e->t_us) {
         p.ev[i] = p.ev[i - 1];
         i--;
@@ -47,7 +45,7 @@ static void note(const ps_act_t *a)
     g_ps_n++;
 }
 
-/* Posé derrière la file, sans tri : rendu après tout ce qui y est, même daté plus tard (phy_script.h). */
+/* Placed at the back of the queue, unsorted: returned after everything in it, even if dated later (phy_script.h). */
 void ps_push_back(const bsk_phy_event_t *e)
 {
     if (p.n < EV_CAP) p.ev[p.n++] = *e;
@@ -142,13 +140,18 @@ bsk_err_t bsk_phy_send(const bsk_frame_t *f)
 {
     ps_act_t a = {.kind = PS_SEND, .t = p.now, .frame = *f};
     const ps_reply_t *r = &g_ps.reply[f->msg[0]];
+    bsk_err_t e = E_OK;
     if (g_ps.fail_sends) {
         g_ps.fail_sends--;
         return E_BUS;
     }
+    if (g_ps.written_sends) {
+        g_ps.written_sends--;
+        e = E_BUS_WRITTEN;
+    }
     note(&a);
     if (g_ps.on_send) g_ps.on_send(f, p.now);
-    if (g_ps.mute_cs_high && p.now < p.cs_low_at) return E_OK;   /* sa LENS_CS de poignée de main est haute */
+    if (g_ps.mute_cs_high && p.now < p.cs_low_at) return e;   /* its handshake LENS_CS is high */
     if (f->cls == 2 && r->len && g_ps.skip[f->msg[0]]) {
         g_ps.skip[f->msg[0]]--;
     } else if (f->cls == 2 && r->len) {
@@ -159,10 +162,10 @@ bsk_err_t bsk_phy_send(const bsk_frame_t *f)
         if (g_ps.n05) ps_frame(1, g_ps.m05, g_ps.n05, p.now + FLOW_05_US);
         if (g_ps.n06) ps_frame(1, g_ps.m06, g_ps.n06, p.now + FLOW_06_US);
     }
-    return E_OK;
+    return e;
 }
 
-/* Ce que l'objectif voit de BODY_CS : la poignée de main. */
+/* What the lens sees of BODY_CS: the handshake. */
 static void body_cs_lens(bool high)
 {
     if (!g_ps.handshake) return;
@@ -175,7 +178,7 @@ static void body_cs_lens(bool high)
         }
     } else if (p.lens_cs && p.body_up) {
         p.lens_cs = false;
-        g_ps.handshake = false;   /* faite : l'objectif ne la refait plus */
+        g_ps.handshake = false;   /* done: the lens does not do it again */
         p.cs_low_at = p.now + HS_US;
         lens_cs_at(false, p.cs_low_at);
     }
@@ -192,7 +195,7 @@ bool bsk_phy_lines(bool drive)
 {
     ps_act_t a = {.kind = PS_LINES, .t = p.now, .on = drive};
     note(&a);
-    if (!drive) body_cs_lens(false);   /* relâchée, BODY_CS retombe par le tirage bas */
+    if (!drive) body_cs_lens(false);   /* released, BODY_CS falls through the pull-down */
     return true;
 }
 
@@ -225,7 +228,7 @@ bool bsk_phy_poll(bsk_phy_event_t *ev)
     return true;
 }
 
-/* Les compteurs de la carte (bsk_phy.h) : zéro ici, ni file bornée de la carte ni UART ; les FAULT injectés. */
+/* The board's counters (bsk_phy.h): zero here, neither the board's bounded queue nor a UART; the injected FAULTs. */
 void bsk_phy_stats(bsk_phy_stats_t *st)
 {
     memset(st, 0, sizeof *st);

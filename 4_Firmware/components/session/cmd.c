@@ -1,9 +1,6 @@
-/* SOURCE: spec de l'atelier § 4.1 et § 4.2 — la boîte de commandes et le bouton du fût
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — C pur, sans ESP-IDF : compilé aussi par les tests hôte
- *
- * L'admission des commandes de l'hôte et du bouton du fût (cmd.h). Une seule commande en vol ; q passe toujours. */
+/* The command box of SESSION: admission of host commands (bsk_session_command) and of the barrel
+ * button's gestures, the lens Custom service request, and the completion of mark writes. Motion or
+ * Custom (one in-flight slot) and mark persistence have separate pending-operation state. */
 #include "cmd.h"
 
 #include <string.h>
@@ -19,20 +16,26 @@
 
 static void reject(const bsk_cmd_t *c, bsk_err_t why) { session_ack(c->seq, ACK_REJECTED, why); }
 
-/* L'échéance de la réponse à CMD_LENS_CUSTOM. Le 135 traite la commande à sa réception, 'P' 0x38 rangeant la
- * configuration en flash, et répond au moins 50 ms après (7_Docs/E-Mount/samyang.md § 6.1, § 6.3). Choisie pour
- * l'écriture de la flash, non mesurée. */
+/* Allow time for the 135's deferred Custom reply, including flash programming for P/38. This is
+ * a selected timeout, not a measured device upper bound (7_Docs/E-Mount/samyang.md § 6.1, § 6.3). */
 #define CUSTOM_MS 1000u
 
-/* CMD_LENS_CUSTOM en vol, les données de la dernière réponse, et le canal désynchronisé. Désynchronisé : un CUSTOM a
- * atteint son échéance, et sa réponse peut encore arriver, aussi tard que rien ne borne (aucune borne du retard n'est
- * établie, correlation-reponses.md § 4 de l'atelier) ; deux lectures sont le même message, et la réponse en retard de
- * la première serait prise pour celle de la seconde (bsk_txn.h). Un CUSTOM émis et sans réponse quand la session est
- * oubliée (cmd_forget) désynchronise de même : sa réponse peut encore arriver. CMD_LENS_CUSTOM est alors refusée,
- * E_DESYNC, rien d'émis, jusqu'à ce que les rails soient coupés (cmd_rails_cut) : l'objectif qui n'est plus alimenté
- * n'a plus de réponse en attente. L'oubli de la session ne le lève pas : la reprise garde les rails (décision de
- * l'humain du 2026-10-23), et l'objectif sa réponse en attente. Rien n'est émis pour resynchroniser (décision de
- * l'humain du 2026-10-23 : les conditions propres à un fabricant ne reposent que sur l'analyse statique). */
+/* The 135's service message, request and reply (samyang.md § 6.1): header 0x40, MainCmd and
+ * subcommand, then BSK_CUSTOM_DATA data bytes. Owned here only: bench_core judges the 0x40 length
+ * by its own rule, not derived from this one, so it catches an error in this constructor. */
+#define CUSTOM_HEAD 3u
+#define CUSTOM_LEN  (CUSTOM_HEAD + BSK_CUSTOM_DATA)
+
+/* A CUSTOM reply can arrive arbitrarily late (no bound on the delay is established), after another
+ * identical request, and the protocol cannot tell them apart (bsk_txn.h). The channel is
+ * desynchronized when a request times out, fails after writing (E_BUS_WRITTEN: the frame may have
+ * left, bsk_phy.h), or is still awaiting its reply when the session is forgotten. A send that
+ * wrote nothing (E_BUS), was refused by bench_core (E_FORBIDDEN) or was abandoned before leaving
+ * (E_ABORTED) cannot draw a reply and does not desynchronize.
+ * Further CUSTOM requests are rejected with E_DESYNC until rails are cut. Recovery keeps lens
+ * power, so it cannot clear a pending device reply. No speculative resynchronization command is
+ * sent: the conditions it would rely on are manufacturer-specific and known from static analysis
+ * only. */
 static struct {
     bool     wait;
     bool     desync;
@@ -40,10 +43,15 @@ static struct {
     uint8_t  data[BSK_CUSTOM_DATA];
 } cu;
 
-/* Le geste de marque servi (CMD_SET_MARK, CMD_CLEAR_MARK, l'appui long), de son dépôt au résultat de son écriture ou à
- * son échéance (BSK_STORE_WRITE_MS) : l'accusé final de seq, ou pour le bouton (board) sa ligne `* btn`. Un seul : mark.c
- * refuse un geste tant que l'écriture du précédent attend son résultat. Il n'exclut aucune autre commande : aucune ligne
- * de l'hôte n'arrive pendant sa réponse différée (bsk_host.h), et l'appui court du bouton va à la marque rangée. */
+/* Whether a CUSTOM request that failed with e may still draw a reply (cu, above). */
+static bool reply_may_come(bsk_err_t e) { return e == E_TIMEOUT || e == E_BUS_WRITTEN; }
+
+/* The mark gesture being served (CMD_SET_MARK, CMD_CLEAR_MARK, long press) until its write result
+ * or deadline: final acknowledgement for seq, or the `* btn` line for the button (board). Only
+ * one: mark.c refuses a gesture while the previous write awaits its result or that result is
+ * unread here (mark_written), so the served gesture always receives it. It outlives session
+ * changes and excludes no other command: no host line arrives during its deferred reply
+ * (bsk_host.h), and a short button press goes to the stored mark. */
 static struct {
     bool     wait;
     bool     board;
@@ -51,34 +59,35 @@ static struct {
     uint64_t due;
 } mk;
 
-/* Hors READY : E_BUSY dans les états de séquence et en OFF, la raison du FAULT en FAULT. La couche HOTE répond d'après
- * l'état publié, pas d'après la raison. */
+/* HOST maps non-READY wire responses from the published session state; these internal rejection
+ * reasons need not match those response strings. */
 static bsk_err_t not_ready(void) { return session_state() == SESSION_FAULT ? session_last_error() : E_BUSY; }
 
-/* CMD_FOCUS_STOP, dans chaque état : jamais E_BUSY à cause d'une commande en vol. Un homing ne s'interrompt pas : celui
- * du pilote (HOMING), et le 0x10 de l'init en vol (IDENTIFYING, init_homing) ; l'état est lu d'abord, init_homing ne vaut
- * qu'en IDENTIFYING (init.h). Là où le 0x1C part, MOUVEMENT rend l'accusé final : celui du 0x1C, à son départ s'il est
- * retenu jusqu'au 0x04 (motion.h), si bien que q n'est pas toujours fini dans l'appel. */
+/* Check init_homing only in IDENTIFYING, where that state is meaningful. Homing cannot be
+ * interrupted by q. */
 static void stop(const bsk_cmd_t *c)
 {
     if (session_state() == SESSION_HOMING ||
-        (session_state() == SESSION_IDENTIFYING && init_homing())) {   /* refusé : rien n'est arrêté, rien n'est émis */
+        (session_state() == SESSION_IDENTIFYING && init_homing())) {
         reject(c, E_BUSY);
         return;
     }
     session_ack(c->seq, ACK_ACCEPTED, E_OK);
-    if (session_state() == SESSION_READY) {         /* le 0x1C sans condition, même sans mouvement */
-        motion_q(c->seq, session_now());            /* le mouvement en cours, ABORTED */
-    } else if (session_state() == SESSION_RESTORING) {   /* le retour à la marque arrêté : le 0x1C, READY */
-        motion_q(c->seq, session_now());            /* READY même si le 0x1C n'est pas parti : la consigne est retirée */
+    /* Send 0x1C even when no movement is currently tracked. */
+    if (session_state() == SESSION_READY) {
+        motion_q(c->seq, session_now());
+    } else if (session_state() == SESSION_RESTORING) {
+        /* Leave RESTORING even if the stop send fails: its pending target has already been
+         * withdrawn. */
+        motion_q(c->seq, session_now());
         session_restore_stop();
-    } else {                                        /* ailleurs rien n'est émis : aucun mouvement à arrêter */
+    } else {
         session_ack(c->seq, ACK_COMPLETED, E_OK);
     }
 }
 
-/* ring.h : la consigne, bornée à la plage du 0x08, posée pour le prochain 0x03 : le chemin de CMD_APERTURE_SET, que la
- * bague prend aussi. Sans plage, rien : une plage inconnue (0, 0) poserait le code 0. */
+/* Shared aperture path for host commands and ring input. Clamp only with a known 0x08 range;
+ * treating an unknown range as [0,0] would inject invalid code zero. */
 void session_aperture(int32_t code)
 {
     const lens_rx_t *l = lens_rx();
@@ -88,8 +97,6 @@ void session_aperture(int32_t code)
     session_aperture_hold((uint16_t)code);
 }
 
-/* CMD_APERTURE_SET, arg : le code. READY seulement, où la boucle tourne ; sans plage (0x08), E_NOCAP ; finie tout de
- * suite. */
 static void aperture_cmd(const bsk_cmd_t *c)
 {
     const lens_rx_t *l = lens_rx();
@@ -106,23 +113,29 @@ static void aperture_cmd(const bsk_cmd_t *c)
     session_ack(c->seq, ACK_COMPLETED, E_OK);
 }
 
-/* Un geste de marque servi par mark.c, son écriture déposée : en vol jusqu'à son résultat. */
 static void mark_fly(bool board, uint32_t seq)
 {
     mk.wait = true;
     mk.board = board;
     mk.seq = seq;
     mk.due = session_now() + (uint64_t)BSK_STORE_WRITE_MS * 1000u;
-    cmd_mark_poll(session_now());                   /* le résultat déjà relevé (mark.c le relève au dépôt) */
+    /* mark.c may already have collected the store result during submission. */
+    cmd_mark_poll(session_now());
 }
 
 void cmd_mark_poll(uint64_t now)
 {
     bool ok = false;
     bsk_err_t e;
-    if (!mk.wait || (!mark_written(&ok) && now < mk.due)) return;
+    /* A write result arriving after its deadline is read without acknowledgement (mark.c has
+     * counted and journaled it); left unread, it would make mark.c refuse every later gesture. */
+    if (!mk.wait) {
+        (void)mark_written(&ok);
+        return;
+    }
+    if (!mark_written(&ok) && now < mk.due) return;
     mk.wait = false;
-    e = ok ? E_OK : E_STORE;                        /* l'écriture ratée, ou pas rendue à l'échéance */
+    e = ok ? E_OK : E_STORE;
     if (mk.board) bsk_journal_btn(BSK_BTN_LONG, ok ? BSK_BTN_OK : BSK_BTN_ER, ok ? NULL : bsk_err_token(e));
     else session_ack(mk.seq, ok ? ACK_COMPLETED : ACK_FAILED, e);
 }
@@ -132,13 +145,13 @@ uint64_t cmd_mark_due(void) { return mk.wait ? mk.due : UINT64_MAX; }
 void cmd_init(void)
 {
     memset(&mk, 0, sizeof mk);
-    memset(&cu, 0, sizeof cu);   /* rien en vol ; au reset, R1 et R4 tiennent les /EN hauts : rails coupés (phy.c, en_init) */
+    /* Board initialization cuts rails before session initialization, so a prior CUSTOM reply
+     * cannot survive this reset. */
+    memset(&cu, 0, sizeof cu);
 }
 
 void cmd_rails_cut(void) { cu.desync = false; }
 
-/* CMD_SET_MARK et CMD_CLEAR_MARK : en READY ; mark.c décide (E_NOCAP sans identité, E_LIMIT, E_BUSY si le magasin ne
- * prend plus rien) ; finies au résultat de l'écriture, ACK_COMPLETED rangée, ACK_FAILED E_STORE sinon (cmd_mark_poll). */
 static void mark_cmd(const bsk_cmd_t *c)
 {
     bsk_err_t e;
@@ -155,8 +168,6 @@ static void mark_cmd(const bsk_cmd_t *c)
     mark_fly(false, c->seq);
 }
 
-/* CMD_FOCUS_GOTO et CMD_FOCUS_MOVE : en READY, MOUVEMENT les vérifie (les bornes, E_LIMIT) et les tient jusqu'à leur accusé
- * final. */
 static void focus(const bsk_cmd_t *c)
 {
     if (session_state() != SESSION_READY) {
@@ -166,19 +177,49 @@ static void focus(const bsk_cmd_t *c)
     motion_command(c, session_now());
 }
 
-/* CMD_LENS_CUSTOM : le message de service du 135, [0x40]['P'][sous-commande][16 octets de données], en requête de
- * classe 2 (samyang.md § 6.1). arg < 0 : la lecture, 'P' 0xFA, octet de données 0x00 (la branche « JIG » ; jamais 0x53,
- * le drapeau « MTF », § 6.3) ; sinon l'écriture, 'P' 0x38, octet de données 0x30 + arg (§ 6.3). La valeur n'est pas
- * vérifiée ici : bench_core vérifie l'octet émis et refuse ce que le 135 n'écrirait pas. Le canal désynchronisé (cu,
- * ci-dessus) : refusée, E_DESYNC. En vol jusqu'à la réponse (cmd_custom_poll). */
+/* CMD_LENS_CUSTOM arg domain (bsk_contract.h): < 0 reads; otherwise high << 4 | low, each 0, 1
+ * or 2. Judged on the int32_t itself, before any narrowing: a larger arg truncated to one byte
+ * would land on an admitted configuration it does not name (20000 would become data byte 0x50). */
+static bool custom_arg_ok(int32_t arg) { return arg < 0 || ((arg >> 4) <= 2 && (arg & 0x0F) <= 2); }
+
+/* Reject a command outside its contract at the box entry, before state and pending-command checks:
+ * nothing is done or sent, and nothing is silently ignored or clamped. An op the session does not
+ * serve (outside the enum, or CMD_HOME and CMD_RING_SET, which no line submits, bsk_contract.h):
+ * E_NOCAP; a CMD_LENS_CUSTOM arg outside its domain: E_LIMIT. */
+static bsk_err_t malformed(const bsk_cmd_t *c)
+{
+    switch (c->op) {
+    case CMD_ATTACH:
+    case CMD_DETACH:
+    case CMD_FOCUS_GOTO:
+    case CMD_FOCUS_MOVE:
+    case CMD_FOCUS_STOP:
+    case CMD_APERTURE_SET:
+    case CMD_CLEAR_FAULT:
+    case CMD_CLEAR_MARK:
+    case CMD_SET_MARK:
+        return E_OK;
+    case CMD_LENS_CUSTOM:
+        return custom_arg_ok(c->arg) ? E_OK : E_LIMIT;
+    default:
+        return E_NOCAP;
+    }
+}
+
+/* Class-2 request [0x40]['P'][subcommand][16 data bytes] (samyang.md § 6.1). arg < 0 reads
+ * with P/FA, data 0x00 (JIG branch; never 0x53, which selects MTF, § 6.3); otherwise P/38,
+ * the authorized Custom-write exception, data 0x30 + arg, computed unsigned on an arg already in
+ * its domain (malformed). bench_core rechecks the emitted byte independently. An immediate send
+ * failure is rejected with its error, desynchronizing when the frame may have left. Pending until
+ * cmd_custom_poll. */
 static void custom_cmd(const bsk_cmd_t *c)
 {
-    uint8_t m[19] = {0x40, 'P', 0xFA};
+    uint8_t m[CUSTOM_LEN] = {0x40, 'P', 0xFA};
     if (session_state() != SESSION_READY) {
         reject(c, not_ready());
         return;
     }
-    if (init_lens() != BSK_BENCH_SAMYANG135) {     /* le 135 seul : bench_core ne laisse qu'à lui cette exception */
+    if (init_lens() != BSK_BENCH_SAMYANG135) {
         reject(c, E_NOCAP);
         return;
     }
@@ -188,9 +229,10 @@ static void custom_cmd(const bsk_cmd_t *c)
     }
     if (c->arg >= 0) {
         m[2] = 0x38;
-        m[3] = (uint8_t)(0x30 + c->arg);
+        m[CUSTOM_HEAD] = (uint8_t)(0x30u + (uint32_t)c->arg);
     }
-    if (bsk_txn_request(m, sizeof m, CUSTOM_MS, session_now()) == TXN_FAILED) {   /* E_FORBIDDEN, E_BUS : rien d'émis */
+    if (bsk_txn_request(m, sizeof m, CUSTOM_MS, session_now()) == TXN_FAILED) {
+        if (reply_may_come(bsk_txn_error())) cu.desync = true;
         reject(c, bsk_txn_error());
         bsk_txn_ack();
         return;
@@ -200,15 +242,12 @@ static void custom_cmd(const bsk_cmd_t *c)
     cu.seq = c->seq;
 }
 
-/* La réponse du 135 : 19 octets, l'écho de MainCmd et SubCmd puis 16 octets de données, différée (samyang.md § 6.1).
- * Une autre 0x40 n'est pas la réponse et ne termine pas la requête (TRANSACTION la juge sur la MainCmd et la
- * sous-commande, bsk_txn.h) : l'attente continue, jusqu'à la réponse ou l'échéance. Le 135 n'en émet pas d'autre à
- * cette carte, qui ne lui envoie que 'P' FA et 'P' 38 : ses notifications 'W' ne partent que si 'M' les a armées, ses
- * 'H'/'L' qu'en mode service, que seuls 'I', 'M' ou 'X' posent (§ 6.4, § 6.5), et l'écho immédiat de 'F' FB ne répond
- * qu'à lui (§ 6.3). Ces drapeaux vivent dans sa RAM : seul un 135 qui les a reçus d'un autre maître sans être coupé
- * depuis en émet (le firmware de la carte au temps des traces envoyait 'M' à chaque démarrage, samyang.md § 6.5). La
- * réponse trop courte pour ses 16 octets de données : E_FRAMING, ses octets ne sont pas rendus. L'échéance (E_TIMEOUT)
- * désynchronise le canal (cu, ci-dessus). */
+/* The reply is deferred: 19 bytes, MainCmd and SubCmd echoed then 16 data bytes (samyang.md
+ * § 6.1). Another 0x40 does not end the request (TRANSACTION matches MainCmd and subcommand,
+ * bsk_txn.h); waiting continues until the reply or the deadline. A 135 only sends other 0x40s to
+ * this board if another master armed them in its RAM since its last power cut (§ 6.3 to § 6.6):
+ * this board only sends P/FA and P/38. A reply too short for its data
+ * fails with E_FRAMING and returns no bytes. */
 bool cmd_custom_poll(void)
 {
     const bsk_frame_t *r = bsk_txn_reply();
@@ -216,24 +255,20 @@ bool cmd_custom_poll(void)
     if (!cu.wait || (t != TXN_DONE && t != TXN_FAILED)) return false;
     cu.wait = false;
     if (t == TXN_FAILED) {
-        if (bsk_txn_error() == E_TIMEOUT) cu.desync = true;
+        if (reply_may_come(bsk_txn_error())) cu.desync = true;
         session_ack(cu.seq, ACK_FAILED, bsk_txn_error());
-    } else if (r->len < 19) {
+    } else if (r->len < CUSTOM_LEN) {
         session_ack(cu.seq, ACK_FAILED, E_FRAMING);
     } else {
-        memcpy(cu.data, r->msg + 3, sizeof cu.data);
+        memcpy(cu.data, r->msg + CUSTOM_HEAD, sizeof cu.data);
         session_ack(cu.seq, ACK_COMPLETED, E_OK);
     }
     bsk_txn_ack();
     return true;
 }
 
-/* L'oubli de la session (forget, session.c) : le CUSTOM en vol finit E_ABORTED. Encore en WAIT, il est parti sans
- * réponse, et désynchronise le canal (cu, ci-dessus) : la perte, qui ne coupe pas les rails ; à la retombée de D2, to_off
- * coupe les rails ensuite (cmd_rails_cut). Retenu jusqu'au 0x04, il n'est jamais parti : forget arrête la boucle
- * d'abord (bsk_txn_loop(false)), qui le passe en FAILED, E_ABORTED, sans l'émettre (bsk_txn.h), et aucune réponse ne
- * peut lui revenir. La perte ne vient qu'après cmd_custom_poll, au pas qui la constate (S_WATCH, advance) : une réponse
- * ou une échéance l'y ont déjà fini. */
+/* Loop shutdown has already failed held requests with E_ABORTED. A request still WAIT was
+ * emitted, so its late reply requires the desync latch described above. */
 void cmd_forget(void)
 {
     if (cu.wait && bsk_txn_state() == TXN_WAIT) cu.desync = true;
@@ -245,11 +280,16 @@ void bsk_session_custom_data(uint8_t data[BSK_CUSTOM_DATA]) { memcpy(data, cu.da
 
 void bsk_session_command(const bsk_cmd_t *c)
 {
+    bsk_err_t e = malformed(c);
+    if (e != E_OK) {
+        reject(c, e);
+        return;
+    }
     if (c->op == CMD_FOCUS_STOP) {
         stop(c);
         return;
     }
-    if (motion_busy() || cu.wait) {                 /* une commande en vol : un goto pendant un goto aussi */
+    if (motion_busy() || cu.wait) {
         reject(c, E_BUSY);
         return;
     }
@@ -265,12 +305,12 @@ void bsk_session_command(const bsk_cmd_t *c)
     case CMD_CLEAR_MARK:
         mark_cmd(c);
         break;
-    case CMD_ATTACH:                                /* fini tout de suite : l'issue du démarrage est publiée */
+    case CMD_ATTACH:
         session_ack(c->seq, ACK_ACCEPTED, E_OK);
         session_attach();
         session_ack(c->seq, ACK_COMPLETED, E_OK);
         break;
-    case CMD_DETACH:                                /* OFF tenu ; pas pendant un démarrage */
+    case CMD_DETACH:
         if (session_state() != SESSION_READY && session_state() != SESSION_FAULT && session_state() != SESSION_OFF) {
             reject(c, E_BUSY);
             break;
@@ -282,42 +322,49 @@ void bsk_session_command(const bsk_cmd_t *c)
     case CMD_LENS_CUSTOM:
         custom_cmd(c);
         break;
-    case CMD_CLEAR_FAULT:                           /* OFF non tenu, puis POWERING si D2 */
+    /* session_clear_fault acts only in FAULT; the command is acknowledged even if it has no
+     * effect. */
+    case CMD_CLEAR_FAULT:
         session_ack(c->seq, ACK_ACCEPTED, E_OK);
         session_clear_fault();
         session_ack(c->seq, ACK_COMPLETED, E_OK);
         break;
-    default:                                        /* CMD_HOME, CMD_RING_SET : aucun appelant ne les dépose */
+    /* CMD_FOCUS_STOP is served above; CMD_HOME and CMD_RING_SET are rejected by malformed. */
+    default:
         break;
     }
 }
 
-/* ─────────────────────────── le bouton du fût ─────────────────────────── */
 
-/* Le goto du bouton : déposé comme un `f<n>` de l'hôte (une commande en vol, READY, les bornes), sous le seq de la carte
- * (BSK_SEQ_BOARD) ; rend la raison de son refus, E_OK s'il est accepté. */
+/* Use the ordinary command path with BSK_SEQ_BOARD so button gotos share host admission and
+ * completion tracking. */
 static bsk_err_t board_goto(int32_t pos)
 {
     bsk_cmd_t c = {.seq = BSK_SEQ_BOARD, .op = CMD_FOCUS_GOTO, .arg = pos};
     const bsk_ack_t *a;
     bsk_session_command(&c);
-    a = session_ack_last();                         /* son premier accusé, le dernier déposé */
+    a = session_ack_last();
     return a->result == ACK_REJECTED ? a->reason : E_OK;
 }
 
-/* Au relâchement : court, aller à la marque telle quelle ; long, la poser ici ; 4 s ou plus, rien. Un appui commencé hors
- * de READY est oublié, et un appui pendant une commande en vol (un mouvement, ou CMD_LENS_CUSTOM : la même exclusion que
- * bsk_session_command) est ignoré, long compris ; chaque relâchement est
- * journalisé, 4 s ou plus aussi, l'appui long servi au résultat de son écriture (cmd_mark_poll) : refusé par mark.c
- * (E_BUSY) pendant celle d'un autre geste. Le relâchement a lieu en READY quand l'appui y a commencé : toute sortie de
- * READY oublie la session, l'appui avec elle. */
+/* On release: short goes to the stored mark, long sets the mark here, 4 s or more does nothing.
+ * Every release is journaled. A press whose observation was interrupted (mark.h) is reported
+ * lost; one started outside READY, or released while a command is pending (motion or Custom, the
+ * same exclusion as bsk_session_command), is ignored. A long press completes with its write
+ * result (cmd_mark_poll); mark.c refuses it with E_BUSY during another gesture's write. Leaving
+ * READY forgets the session and the press with it, so no gesture crosses sessions. */
 void cmd_button(uint64_t t)
 {
     bsk_btn_t b;
     uint8_t at;
+    bool lost;
     bsk_mark_t m;
     bsk_err_t e;
-    if (!mark_button(t, (uint8_t)session_state(), &b, &at)) return;
+    if (!mark_button(t, (uint8_t)session_state(), &b, &at, &lost)) return;
+    if (lost) {
+        bsk_journal_btn(b, BSK_BTN_IGNORE, "lost");
+        return;
+    }
     if (b == BSK_BTN_HELD) {
         bsk_journal_btn(b, BSK_BTN_IGNORE, NULL);
         return;

@@ -1,99 +1,113 @@
-/* SOURCE: composant session — le décodage des messages reçus de l'objectif
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — en-tête privé de la SESSION
- *
- * Ce que l'objectif a publié dans la session en cours. Seule unité qui lit les octets des 0x05, 0x06, 0x07, 0x08, 0x3F
- * et de la réponse au 0x10, longueurs minimales comprises : la SESSION lit cet état et ne décode aucun octet de trame.
- * Un champ publié de plus s'ajoute ici et dans lens_rx.c, sans toucher la SESSION. */
+/* The decoded lens state, private to SESSION: lens_rx.c is the only decoder of received frames, so
+ * every consumer reads the same fields under the same validity rules. SESSION task. */
 #ifndef BSK_LENS_RX_H
 #define BSK_LENS_RX_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "bsk_contract.h"
 #include "bsk_phy.h"
 
+/* The published fields. Data offset k of a message is msg[k + 1] of its frame (msg[0] is the
+ * type). Every field is zero after lens_rx_forget. */
 typedef struct {
-    bool     have05, have06, have07;  /* un message de ce type, assez long pour être lu, reçu dans la session ; have05 et
-                                         have06 : depuis le lancement de sa boucle (lens_rx_loop), et oubliés quand leur
-                                         flux s'arrête (lens_rx_stale) */
-    bool     have08;                  /* une réponse au 0x08 assez longue pour la plage d'ouverture, ses deux codes dans
-                                         le domaine que la carte convertit (BSK_AP_CODE_MIN..MAX), le min au plus le max */
-    uint8_t  move;                    /* 0x05, offset 60 ; 0 sans 0x05 */
-    bool     have62, have64, have66;  /* un 0x05 assez long pour cet offset, reçu dans la session (have62 et have64
-                                         oubliés avec have05, lens_rx_stale) */
-    uint8_t  o62, o64, o66;           /* 0x05, offsets 62 (commutateur), 64 et 66 (commandes du fût), bruts,
-                                         ceux du dernier 0x05 qui les porte ; 0 avant */
-    /* Un code d'ouverture publié est dans BSK_AP_CODE_MIN..MAX, ou vaut 0, inconnu : le code reçu hors du domaine est
-     * inconnu, jamais corrigé ni borné. Ses lecteurs ne refont pas ce jugement. */
-    uint16_t ap_ring;                 /* 0x05, offsets 17-18, l'ouverture que l'objectif publie quand le bit 0
-                                         de l'offset 19 le dit (bague configurée en ouverture) ; 0 sinon */
-    uint16_t ap;                      /* 0x05, offsets 0-1 : l'ouverture courante, un code 256(Av+16) */
-    uint16_t ap_min, ap_max;          /* réponse au 0x08, offsets 0-1 et 2-3 : la plage, en codes ; 0 sans have08 */
-    uint16_t pos;                     /* 0x06, offsets 2-3 ; 0 sans 0x06. Publiée avec have06, sans être soumise aux
-                                         bornes : l'objectif peut être sur une butée exclue des commandes */
-    bool     lim;                     /* les bornes du dernier 0x06 lu, resserrées, forment un intervalle non vide dans
-                                         0..65535 ; faux sans 0x06 (have06) ; lim implique have06 */
-    int32_t  fmin, fmax;              /* 0x06, offsets 7-8 et 9-10 : les bornes, resserrées de LIMIT_MARGIN
-                                         pas chacune à la lecture (lens_rx.c) ; 32 bits : une borne publiée
-                                         près de 0 ou de 65535 ne déborde pas ; 0 sans lim */
-    uint32_t rx06;                    /* 0x06 lus */
-    bool     ack1d;                   /* la dernière trame reçue portait un accusé 1D derrière son 0x06 */
-    bool     ack1c;                   /* ... un accusé 1C, de toute valeur */
-    uint16_t lens_type2;              /* 0x07, offsets 9-10 ; 0 sans 0x07 (have07) */
-    bool     have_id;                 /* une réponse au 0x07 de l'init d'au moins 4 octets, dans la session */
-    uint8_t  id[5];                   /* l'identité de la clé de la marque : 0x07 offsets 0-1, puis 9-10 (ou
-                                         l'offset 2 et 0, s'il fait moins de 12 octets, type compris), puis
-                                         l'offset 0 de la réponse au 0x08 (0 sans elle). C'est la forme des
-                                         clés déjà rangées sur les cartes : la changer rend leurs marques
-                                         introuvables */
-    uint16_t focal_nom;               /* 0x05, offsets 26-27, la focale nominale en dixièmes de mm */
-    char     name[65];                /* nom 0x3F, vide s'il n'en donne pas */
+    /* have05/have06 mean a sufficiently long periodic frame was decoded after loop startup and
+     * has not gone stale. */
+    bool     have05, have06;
+    /* Valid 0x08 aperture range: both codes in BSK_AP_CODE_MIN..MAX and minimum <= maximum. */
+    bool     have08;
+    /* 0x05 data offset 60; zero before valid data or after staleness. */
+    uint8_t  move;
+    /* The last decoded 0x05 carries this optional offset: a shorter 0x05 clears the flag rather
+     * than leaving the old byte valid (mf, oss, barrel button). Staleness also clears
+     * have62/have64 with have05. */
+    bool     have62, have64, have66;
+    /* Raw 0x05 data offsets 62, 64 and 66 from the last frame containing each field, initially
+     * zero. Read them only behind their flag. */
+    uint8_t  o62, o64, o66;
+    /* Published aperture codes are in BSK_AP_CODE_MIN..MAX or zero for unknown. Out-of-domain
+     * input is invalidated, never clamped; consumers need not repeat domain validation. */
+    /* 0x05 data offsets 17-18 when offset 19 bit 0 enables ring-aperture reporting; otherwise
+     * zero. */
+    uint16_t ap_ring;
+    /* Current aperture from 0x05 offsets 0-1, in units of 256(Av + 16). */
+    uint16_t ap;
+    uint16_t ap_min, ap_max;          /* 0x08 data offsets 0-1 and 2-3; zero unless have08. */
+    /* Position from 0x06 data offsets 2-3, valid with have06. Do not clamp it to command limits:
+     * the lens can physically sit at a stop excluded by the safety margin. */
+    uint16_t pos;
+    /* Tightened 0x06 limits form a nonempty interval in 0..65535. lim implies have06; have06
+     * alone does not imply usable limits. */
+    bool     lim;
+    /* 0x06 data offsets 7-8 and 9-10, tightened by LIMIT_MARGIN. Signed 32-bit storage avoids
+     * wraparound near either endpoint; zero unless lim. */
+    int32_t  fmin, fmax;
+    uint32_t rx06;                    /* Decoded 0x06 count. */
+    /* Most recently processed frame contained a 1D acknowledgement after 0x06. */
+    bool     ack1d;
+    /* Likewise for a 1C acknowledgement, regardless of its data byte. */
+    bool     ack1c;
+    /* LensType2 from the init 0x07 reply's data offsets 9-10; zero (unknown) unless that reply
+     * had at least 12 bytes. */
+    uint16_t lens_type2;
+    /* A requested initialization identity reply of at least four bytes has been decoded. */
+    bool     have_id;
+    /* Persistent mark identity: 0x07 data offsets 0-1, then 9-10 (or offset 2 and zero for the
+     * short form), followed by 0x08 data offset 0. The last byte is zero before that reply. This
+     * layout is part of stored-key compatibility; changing it hides existing marks. */
+    uint8_t  id[5];
+    /* Nominal focal length from 0x05 data offsets 26-27, in tenths of a millimetre. */
+    uint16_t focal_nominal;
+    char     name[BSK_LENS_NAME_SIZE];   /* Validated 0x3F name; empty when unavailable. */
 } lens_rx_t;
 
+/* The published state, read-only for consumers; valid for the life of the program. */
 const lens_rx_t *lens_rx(void);
 
-/* Tout est oublié : une nouvelle session. */
+/* Reset all published fields and close periodic-data admission for a new session. */
 void lens_rx_forget(void);
 
-/* La boucle de la session est lancée. Un 0x05 ou un 0x06 n'est lu qu'à partir d'elle : celui de la dernière paire d'une
- * session précédente, encore en vol à l'oubli, comme celui d'un objectif déjà en flux (un F051 dont la réponse au 0x0A
- * est perdue), ne change aucun champ publié — sinon il servirait à la session suivante la position, les bornes, le sens
- * de la marque, le rôle de la bague et la clé de la marque. Lancée, elle l'est jusqu'à l'oubli : un second appel ne
- * change rien. */
+/* Admit 0x05/0x06 only after this session starts its loop. Late data from a previous session or
+ * an already-streaming lens must not supply the next session's position, limits, ring state or
+ * mark key. Repeated calls leave the open window unchanged until forget. */
 void lens_rx_loop(void);
 
-/* Une trame reçue de l'objectif : l'état en est mis à jour (un 0x05 ou un 0x06 seulement après lens_rx_loop ; un 0x07
- * jamais, lens_rx_id). Rend le type de son premier message, ou 0 pour un 0x05 ou un 0x06 qui n'est pas lu : avant
- * lens_rx_loop, ou trop court pour l'être (29 octets pour un 0x05, la focale comprise ; 12 pour un 0x06, les bornes
- * comprises). Celui-là n'est pas reçu : il ne réarme pas la perte et ne fait rien rejouer de ce que la SESSION en lit. */
+/* Update decoded state and return the leading message type. Return zero for pre-loop or short
+ * 0x05/0x06, preventing loss-timer refresh and downstream processing. 0x07 and 0x08 are
+ * deliberately read only as replies to the requests of the initialization, by lens_rx_id and
+ * lens_rx_08: here they change no identity or aperture field. */
 uint8_t lens_rx_frame(const bsk_frame_t *f);
 
-/* Le flux de ce type (0x05 ou 0x06) s'est arrêté : ce que la SESSION en lit avant le prochain qui est lu devient
- * inconnu, comme jamais reçu dans la session. Pour le 0x06, have06 et lim faux, la position et les bornes à 0. Pour le
- * 0x05, have05, have62 et have64 faux (la clé de la marque, le rôle de la bague, oss), l'ouverture, les offsets 60 et
- * 62 à 0 (lus sans drapeau : l'instantané, still.c). Le reste n'est pas touché, et ce n'est pas un oubli : o64 n'est lu
- * que derrière have64 ; l'offset 66 n'est lu que par le journal de la bague, qui ne dit qu'un changement ; l'ouverture
- * de la bague et la focale ne sont lues que sur un 0x05 lu (la focale derrière have05), qui les réécrit. Les remettre à
- * 0 ne changerait rien d'observable. L'ouverture de la bague reste aussi celle que ring.c retient : au retour du 0x05,
- * une ouverture publiée différente est un changement, pris (PROTOCOL.md § 7). */
+/* Invalidate state consumed while a periodic stream is absent. For 0x06 clear measurement and
+ * limits. For 0x05 clear have05/have62/have64 (mark key, ring role, mf, oss), movement and
+ * current aperture. Other optional bytes remain protected by their flag or read only on a new
+ * decoded frame. Retain ring-aperture history so a changed value on stream return still counts
+ * as an input; retaining diagnostic offset 66 avoids inventing a change. */
 void lens_rx_stale(uint8_t type);
 
-/* Une réponse porte ce que la séquence en lit : un 0x07 son identité, 4 octets ; un 0x08 sa plage, 6 octets ;
- * un 0x10 son octet de résultat, 2 octets ; toute autre, sa présence seule (le 0x3F aussi : un nom vide n'est pas une
- * troncature). Plus courte, la séquence la traite comme l'absence de réponse de son étape. Octets comptés type compris. */
+/* Check the payload length required by the initialization step; a correlated reply can still be
+ * truncated. Call before decoding the identity of a 0x07 or the homing result of a 0x10. A 0x08
+ * is decoded before this judgement: lens_rx_08 checks the lengths it reads. An empty name is
+ * permitted. */
 bool lens_rx_full(const bsk_frame_t *r);
 
-/* La réponse au 0x07 de l'init, complète (lens_rx_full) : l'identité en est lue (have_id, id, et lens_type2 s'il a au
- * moins 12 octets). Un 0x07 reçu hors de cette réponse n'est pas lu : il ne change ni l'identité publiée, ni la clé de
- * la marque, ni la reconnaissance, ni la déclaration à bench_core. */
+/* Decode a correlated initialization 0x07 after lens_rx_full succeeds. Unsolicited identity
+ * frames must not change the mark key, recognition or bench_core declaration. */
 void lens_rx_id(const bsk_frame_t *r);
 
-/* La réponse au 0x3F : le nom en est lu (vidé s'il est invalide). Vrai si un nom valide a été lu. */
+/* Decode the reply correlated with the initialization 0x08, before lens_rx_full judges it: from
+ * three bytes the identity byte of the mark key, from MIN08 bytes the aperture range. Unsolicited
+ * 0x08 frames must not change the mark key, whose change stops a return to the mark and files a
+ * later mark under another lens, or the aperture range: the range read at initialization stays
+ * valid, so a lens republishing it in session is ignored. */
+void lens_rx_08(const bsk_frame_t *r);
+
+/* Decode the 0x3F name; clear it on invalid input and return true only for a nonempty valid
+ * name. */
 bool lens_rx_name(const bsk_frame_t *r);
 
-/* La réponse complète à un 0x10 (lens_rx_full) dit l'échec du homing (E3). */
+/* Requires a complete 0x10 reply; true when its result byte reports homing failure. */
 bool lens_rx_home_failed(const bsk_frame_t *r);
 
 #endif

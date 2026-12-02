@@ -1,21 +1,18 @@
-/* SOURCE: spec de l'atelier § 2 et § 11 — la frontière PHY
- * AUTHOR: engineer
- * DATE: 2026-09-26
- * STATUS: actif — compilé par 4_Firmware/run.sh dans les bancs qui jouent le fil ; ticket #590 : phy_sim_rail_fault
- * Implémente include/bsk_phy.h au-dessus d'un faux objectif (lens_sim.h : le faux 135 ou le faux standard), sur une
- * horloge virtuelle : le fil entre la carte et le faux objectif, et un récepteur qui rend ce que bsk_phy.h promet.
+/* The simulated PHY: include/bsk_phy.h implemented over a fake lens (lens_sim.h: the fake 135 or the standard fake
+ * lens), on a virtual clock: the wire between the board and the fake lens, and a receiver that returns what bsk_phy.h
+ * promises. Compiled by 4_Firmware/run.sh into the benches that play the wire.
  *
- * Côté carte :
- *   - une trame émise = BODY_CS levée, les octets, BODY_CS rabaissée, avec 40 µs de garde de chaque côté, comme la
- *     carte ;
- *   - un octet dure byte_us du faux objectif (750 000 bauds, lens_sim_byte_us) ;
- *   - la réception est celle de la carte (rx_t de components/phy/phy_common.c) : chaque octet de l'objectif va au flux à
- *     son instant, une trame remonte dès son dernier octet, les octets écartés remontent en E_FRAMING (avant la trame
- *     qui les suit, ou 20 ms après le dernier octet reçu) ; LENS_CS n'est que publiée ;
- *   - la fenêtre d'écoute de la carte (bsk_phy.h, bsk_phy_lines) : un octet de l'objectif n'entre dans la réception, et
- *     une E_BUS injectée (phy_sim_bus_error) ne remonte, que lignes pilotées ; les relâcher, ou la coupure de la
- *     retombée de D2, vide la réception sans rien rapporter (rx_clear). LENS_CS est publiée dans tous les cas.
- *     Seule différence : la carte reçoit les octets par blocs de l'UART, ici un par un. */
+ * Board side:
+ *   - a transmitted frame = BODY_CS raised, the bytes, BODY_CS lowered, with a 40 µs guard on each side, as on the
+ *     board;
+ *   - a byte lasts the fake lens's byte_us (750 000 baud, lens_sim_byte_us);
+ *   - the reception is the board's (rx_t of components/phy/phy_common.c): each lens byte goes to the stream at its
+ *     time, a frame comes up on its last byte, discarded bytes come up as E_FRAMING (before the frame that follows
+ *     them, or 20 ms after the last byte received); LENS_CS is only published;
+ *   - the board's listening window (bsk_phy.h, bsk_phy_lines): a lens byte enters the reception, and an injected E_BUS
+ *     (phy_sim_bus_error) comes up, only while the lines are driven; releasing them, or the cut on a D2 drop, empties
+ *     the reception without reporting anything (rx_clear). LENS_CS is published in every case.
+ *     Only difference: the board receives bytes in UART blocks, here one by one. */
 #ifndef PHY_SIM_H
 #define PHY_SIM_H
 
@@ -27,88 +24,90 @@
 
 void     phy_sim_init(lens_sim_t lens, uint64_t t0);
 uint64_t phy_sim_now(void);
-uint64_t phy_sim_next(void);                       /* prochain instant où quelque chose se passe */
-void     phy_sim_run(uint64_t t);                  /* fait tout avancer jusqu'à t */
-void     phy_sim_raw(const uint8_t *b, size_t n);  /* octets tels quels, BODY_CS levée autour (fautes) */
-void     phy_sim_raw_cs_low(const uint8_t *b, size_t n); /* octets tels quels, BODY_CS laissée basse (fautes) */
-void     phy_sim_vd_edge(void);                    /* un front VD à l'instant courant */
+uint64_t phy_sim_next(void);                       /* next time something happens */
+void     phy_sim_run(uint64_t t);                  /* advances everything up to t */
+void     phy_sim_raw(const uint8_t *b, size_t n);  /* raw bytes, BODY_CS raised around them (faults) */
+void     phy_sim_raw_cs_low(const uint8_t *b, size_t n); /* raw bytes, BODY_CS left low (faults) */
+void     phy_sim_vd_edge(void);                    /* one VD edge at the current time */
 
-/* Une émission de l'objectif telle quelle, hors du faux 135 : LENS_CS levée à l'instant courant (ou à
- * la fin de la précédente émission injectée), un octet tous les byte_us du faux objectif, LENS_CS retombée
- * lens_cs_tail_us (du faux objectif) après le dernier. Pour une émission que le faux objectif ne fait pas (malformée,
- * trop longue, plus grande que le tampon) : à jouer faux objectif muet, les deux ne s'entrelacent pas. 8192 sorties en attente au plus
- * (octets et deux fronts par émission), le reste est ignoré. Ses octets ne sont reçus que lignes pilotées (la fenêtre
- * d'écoute) ; ses fronts de LENS_CS, toujours. */
+/* A raw lens transmission, outside the fake 135: LENS_CS raised at the current time (or at the end of the previous
+ * injected transmission), one byte every byte_us of the fake lens, LENS_CS dropped lens_cs_tail_us (of the fake lens)
+ * after the last. For a transmission the fake lens does not make (malformed, too long, larger than the buffer): play
+ * it with the fake lens silent, the two do not interleave. At most 8192 pending outputs (bytes and two edges per
+ * transmission), the rest is ignored. Its bytes are received only while the lines are driven (the listening window);
+ * its LENS_CS edges, always. */
 void     phy_sim_lens_raw(const uint8_t *b, size_t n);
 
-/* La même, émise comme le Sony FE 24-105 G : LENS_CS retombe avec l'octet n − late, et les `late`
- * derniers octets arrivent après, un tous les byte_us. Le Sony rabaisse LENS_CS dès son dernier octet sur le fil, que
- * l'UART de la carte ne rend qu'ensuite (une capture de la carte face au Sony, non publiée, 7_Docs/E-Mount/provenance.md
- * § 3 : 40 octets de 41 reçus à la retombée). 0 < late ≤ n. */
+/* The same, transmitted as the Sony FE 24-105 G does: LENS_CS drops with byte n − late, and the last `late` bytes
+ * arrive after, one every byte_us. The Sony lowers LENS_CS as soon as its last byte is on the wire, which the board's
+ * UART returns only afterwards (7_Docs/E-Mount/protocol.md § 1.4). The count, 40 bytes of 41 received at the drop,
+ * comes from a capture of the board against the Sony that is not published. 0 < late ≤ n. */
 void     phy_sim_lens_raw_late(const uint8_t *b, size_t n, size_t late);
 
-/* E_BUS (spec § 1 R4 et § 12) : les erreurs matérielles que le pilote UART de la carte
- * signale (débordement du FIFO ou du tampon, erreur de trame, de parité, break, voir
- * components/phy/phy.c), injectées ici pour que la couche du dessus les rencontre en simulation.
- *   - phy_sim_bus_error : un E_BUS remonte à l'instant courant, et le tampon de réception est vidé, comme sur la
- *     carte (la suite du flux est reçue comme tout octet) ; il porte les octets du tampon (aucun s'il était
- *     vide). Lignes au repos, rien : la fenêtre d'écoute est fermée ;
- *   - phy_sim_send_bus_error : le prochain bsk_phy_send n'émet rien et rend E_BUS. */
+/* E_BUS (include/bsk_err.h): the hardware errors the board's UART driver signals (FIFO or buffer overflow, framing
+ * error, parity, break, see components/phy/phy.c), injected here so the layer above meets them in simulation.
+ *   - phy_sim_bus_error: an E_BUS comes up at the current time, and the receive buffer is emptied, as on the board
+ *     (the rest of the stream is received like any byte); it carries the buffer's bytes (none if it was empty).
+ *     Lines at rest, nothing: the listening window is closed;
+ *   - phy_sim_send_bus_error: the next bsk_phy_send transmits nothing and returns E_BUS;
+ *   - phy_sim_send_bus_written: the next transmitted frame whose first message is of type `type` goes out like any
+ *     frame, then bsk_phy_send returns E_BUS_WRITTEN: the wait for the end of its sending timed out after the write
+ *     (components/phy/phy.c). The type picks the frame: a held 0x40 goes out right behind the loop's 0x04. */
 void     phy_sim_bus_error(void);
 void     phy_sim_send_bus_error(void);
+void     phy_sim_send_bus_written(uint8_t type);
 
-/* Une trame perdue sur le fil, ou reçue fausse, choisie par le test, trame par trame (NULL : aucune). Les
- * faux objectifs n'en sont pas changés : ils émettent et reçoivent ce qu'ils émettaient et recevaient.
- *   - to_lens, une trame que la carte émet : PHY_SIM_LOSE, rien n'arrive à l'objectif, et bsk_phy_send rend E_OK (la
- *     carte ne sait pas qu'elle est perdue) ; PHY_SIM_GARBLE est pris comme PHY_SIM_LOSE (la trame fausse qu'un objectif
- *     recevrait n'est pas modélisée : le Tamron y répond par un 0x02, que la carte n'exploite pas) ;
- *   - !to_lens, une trame entière que la réception rend : PHY_SIM_LOSE, elle ne remonte pas (ses octets ne sont jamais
- *     arrivés) ; PHY_SIM_GARBLE, un E_FRAMING remonte à sa place, au même instant, qui porte ses octets, ceux que la
- *     réception de la carte écarte d'une trame dont un octet est faux (sans attendre les 20 ms de silence qu'elle
- *     attendrait peut-être : l'instant de l'erreur est celui de la trame). */
+/* A frame lost on the wire, or received corrupt, chosen by the test frame by frame (NULL: none). The fake lenses are
+ * not changed by it: they transmit and receive what they transmitted and received.
+ *   - to_lens, a frame the board transmits: PHY_SIM_LOSE, nothing reaches the lens, and bsk_phy_send returns E_OK (the
+ *     board does not know it is lost); PHY_SIM_GARBLE is taken as PHY_SIM_LOSE (the corrupt frame a lens would
+ *     receive is unmodelled: the Tamron answers it with a 0x02, which the board does not use);
+ *   - !to_lens, a whole frame the reception returns: PHY_SIM_LOSE, it does not come up (its bytes never arrived);
+ *     PHY_SIM_GARBLE, an E_FRAMING comes up in its place, at the same time, carrying its bytes, those the board's
+ *     reception discards from a frame with a wrong byte (without waiting the 20 ms of silence it might wait: the
+ *     error's time is the frame's). */
 typedef enum { PHY_SIM_PASS, PHY_SIM_LOSE, PHY_SIM_GARBLE } phy_sim_fate_t;
 typedef phy_sim_fate_t (*phy_sim_fault_fn)(bool to_lens, const bsk_frame_t *f);
 void     phy_sim_fault(phy_sim_fault_fn fn);
 
-/* D2, le contact de présence : son niveau à partir de l'instant courant, true = présent.
- * Il part « absent », verrou posé. Comme la carte (pres_t, components/phy/phy_common.h) : un passage de
- * « présent » à « absent » est l'interruption de la carte. Objectif présent, le premier arme l'échéance de
- * 2 ms (D2_DROP_US), qu'un autre avant elle ne relance pas ; à elle, un instant de phy_sim_next, D2 est relu : absent,
- * rails coupés, TXD, BODY_CS et VD au repos, verrou posé, retombée tenue pour bsk_phy_poll, à cet instant ; présent,
- * rien de coupé, un BSK_PHY_BOUNCE dans la file. Objectif absent (verrou posé), la coupure est dans cet appel même. Une insertion est rapportée tenue 300 ms, et
- * lève le verrou. Il ne touche pas l'alimentation du faux objectif, que l'appelant commande (lens_sim_power).
- * phy_sim_next ne compte pas l'anti-rebond de l'insertion : le banc qui pose D2 réveille la simulation 300 ms après. */
+/* D2, the presence contact: its level from the current time on, true = present.
+ * It starts "absent", lock set. As on the board (pres_t, components/phy/phy_common.h): a change from "present" to
+ * "absent" is the board's interrupt. Lens present, the first arms the 2 ms deadline (D2_DROP_US), which another one
+ * before it does not restart; at the deadline, a time of phy_sim_next, D2 is read again: absent, rails cut, TXD,
+ * BODY_CS and VD at rest, lock set, drop held for bsk_phy_poll, at that time; present, nothing cut, a BSK_PHY_BOUNCE
+ * in the queue. Lens absent (lock set), the cut happens within this very call. An insertion is reported held 300 ms,
+ * and lifts the lock. It does not touch the fake lens's power, which the caller controls (lens_sim_power).
+ * phy_sim_next does not count the insertion debounce: the bench that sets D2 wakes the simulation 300 ms later. */
 void     phy_sim_d2(bool present);
 
-/* L'objectif monté avant l'instant courant : D2 présent, insertion déjà confirmée, verrou levé, sans
- * événement. Pour un test qui joue le fil sans SESSION (le faux objectif, le rejeu) : sans lui, le verrou refuse la VD et
- * les lignes, qu'un tel test pilote ensuite (bsk_phy_lines(true)) pour que BODY_CS et l'émission arrivent à l'objectif. */
+/* The lens mounted before the current time: D2 present, insertion already confirmed, lock lifted, no event. For a
+ * test that plays the wire without SESSION (the fake lens, the replay): without it, the lock refuses the VD and the
+ * lines, which such a test then drives (bsk_phy_lines(true)) so that BODY_CS and transmissions reach the lens. */
 void     phy_sim_mounted(void);
 
-/* Le FAULT# d'un rail (bsk_phy.h, BSK_PHY_FAULT) : l'interruption de la carte, prise à l'instant courant, `active` le
- * niveau qu'elle relit (true : FAULT# à 0). Comme la carte (fault_edge, components/phy/phy_common.h) : un niveau changé
- * depuis le dernier connu est une activation ou une retombée ; le même, deux fronts au moins depuis — une activation
- * finie avant d'être lue (inactif), une retombée suivie d'une nouvelle activation (actif). Les changements vont dans la
- * file à l'instant courant, avec l'état du rail de phy_sim_wires ; les activations sont comptées dans bsk_phy_stats.
- * Rien d'autre ne change : rien n'est coupé, le faux objectif n'en sait rien. */
+/* A rail's FAULT# (bsk_phy.h, BSK_PHY_FAULT): the board's interrupt, taken at the current time, `active` the level it
+ * reads (true: FAULT# at 0). As on the board (fault_edge, components/phy/phy_common.h): a level changed since the last
+ * known one is an activation or a release; the same level, at least two edges since — an activation over before it
+ * was read (inactive), a release followed by a new activation (active). The changes go into the queue at the current
+ * time, with the rail state of phy_sim_wires; activations are counted in bsk_phy_stats.
+ * Nothing else changes: nothing is cut, the fake lens knows nothing of it. */
 void     phy_sim_rail_fault(bsk_rail_t rail, bool active);
 
-/* Les lignes émises et les rails, tels que la carte les commande, notés pour les tests. Le faux objectif
- * n'est pas alimenté par les rails (lens_sim_power). Les lignes touchent le fil comme sur la carte : bsk_phy_vd(0)
- * arrête la VD ; relâcher les lignes y pose BODY_CS basse, le tirage bas de la carte, et ferme la fenêtre d'écoute ; la
- * retombée de D2 fait les deux ;
- * lignes relâchées, bsk_phy_body_cs ne change rien à ce que voit l'objectif (BODY_CS reste basse) et
- * bsk_phy_send ne lui fait rien parvenir, rend E_OK (TXD n'est plus routée à l'UART).
- *   - PHY_SIM_REST : haute impédance, tirée bas ; PHY_SIM_LOW, PHY_SIM_HIGH : pilotée à ce niveau ;
- *   - TXD : haute, pilotée, dès que les lignes le sont (l'UART la tient haute au repos) ;
- *   - BODY_CS : pilotée basse avec les lignes, puis au niveau de bsk_phy_body_cs ; relâchée, une commande de
- *     BODY_CS ne la pilote pas, comme sur la carte (sortie coupée) ;
- *   - VD : haute pendant qu'elle tourne (ses impulsions basses durent 60 µs par période), au repos arrêtée ;
- *   - un rail : allumé ou non, et l'instant de sa dernière mise sous tension. */
+/* The transmitted lines and the rails, as the board commands them, recorded for the tests. The fake lens is not
+ * powered by the rails (lens_sim_power). The lines touch the wire as on the board: bsk_phy_vd(0) stops the VD;
+ * releasing the lines sets BODY_CS low there, the board's pull-down, and closes the listening window; a D2 drop does
+ * both; lines released, bsk_phy_body_cs changes nothing the lens sees (BODY_CS stays low) and bsk_phy_send delivers
+ * nothing to it, returns E_OK (TXD is not routed to the UART).
+ *   - PHY_SIM_REST: high impedance, pulled down; PHY_SIM_LOW, PHY_SIM_HIGH: driven at that level;
+ *   - TXD: high, driven, as soon as the lines are (the UART holds it high at rest);
+ *   - BODY_CS: driven low with the lines, then at the level of bsk_phy_body_cs; released, a BODY_CS command does not
+ *     drive it, as on the board (output off);
+ *   - VD: high while it runs (its low pulses last 60 µs per period), at rest when stopped;
+ *   - a rail: on or not, and the time it was last powered on. */
 typedef enum { PHY_SIM_REST, PHY_SIM_LOW, PHY_SIM_HIGH } phy_sim_line_t;
 
 typedef struct {
-    bool           rail[2];     /* indexé par bsk_rail_t */
+    bool           rail[2];     /* indexed by bsk_rail_t */
     uint64_t       rail_t[2];
     phy_sim_line_t txd, body_cs, vd;
 } phy_sim_wires_t;

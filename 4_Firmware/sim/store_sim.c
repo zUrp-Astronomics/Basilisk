@@ -1,11 +1,8 @@
-/* SOURCE: le magasin de la carte, include/bsk_store.h
- * AUTHOR: engineer
- * DATE: 2026-09-30
- * STATUS: actif — C pur, compilé avec la SESSION par les tests hôte (sim/test/programmes.sh), jamais par ESP-IDF
- * Le magasin de la marque en mémoire (voir sim/store_sim.h).
+/* The in-memory mark store (contract in sim/store_sim.h), which implements include/bsk_store.h for the host tests.
+ * Pure C, compiled with SESSION by the host tests (sim/test/programs.sh), never by ESP-IDF.
  *
- * Une table de clés et de valeurs de 32 bits, comme l'espace `mark` de la NVS ; 32 entrées suffisent aux tests (un
- * objectif par focale touchée). Pleine, une écriture échoue (ok faux), comme une NVS pleine. */
+ * A table of keys and 32-bit values, like the NVS `mark` namespace; 32 entries are enough for the tests (one lens per
+ * focal length touched). Full, a write fails (ok false), like a full NVS. */
 #include "store_sim.h"
 
 #include <string.h>
@@ -13,7 +10,7 @@
 #include "bsk_store.h"
 
 #define ENTRIES 32u
-#define DEPTH   8u   /* la profondeur des files du magasin de la carte (DEPTH, components/store/store.c) : dépôts, résultats */
+#define DEPTH   8u   /* depth of the board store's queues (DEPTH, components/store/store.c): requests, results */
 
 store_sim_t g_store_sim;
 
@@ -72,8 +69,8 @@ void bsk_store_init(void) {}
 
 bsk_store_nvs_t bsk_store_nvs(void) { return g_store_sim.nvs; }
 
-/* Le dépôt le plus ancien, fait ; son résultat à la suite des autres. Faux s'il n'y en a pas, ou si la file des résultats
- * est pleine (la tâche de la carte y attendrait). */
+/* The oldest request, done; its result queued after the others. False if there is none, or if the result queue is
+ * full (the board's task would wait there). */
 static bool one(void)
 {
     bsk_store_res_t *r;

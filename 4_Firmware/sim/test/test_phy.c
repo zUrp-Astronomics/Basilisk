@@ -1,20 +1,15 @@
-/* SOURCE: spec de l'atelier § 1 (R1, R4), § 2 et § 12 — ce que PHY laisse remonter
- * AUTHOR: engineer
- * DATE: 2026-09-27
- * STATUS: actif — joué par 4_Firmware/run.sh (job `firmware` de la CI), chaque vérification tenue par une mutation
- * Le codec, le flux (rx_t, fr_scan) et la présence (pres_t) de components/phy/phy_common.c, communs à la carte et à la
- * PHY simulée ; et la PHY simulée : E_BUS injecté, émissions de l'objectif injectées, trame perdue ou fausse, lignes
- * relâchées, verrou de XDETECT, FAULT des rails (fault_t).
+/* Tests of what PHY lets through, against the contract at the head of include/bsk_phy.h: the codec, the stream (rx_t,
+ * fr_scan) and the presence (pres_t) of components/phy/phy_common.c, shared by the board and the simulated PHY; and
+ * the simulated PHY: injected E_BUS, injected lens transmissions, lost or corrupt frame, released lines, XDETECT lock,
+ * rail FAULTs (fault_t). Run by 4_Firmware/run.sh (CI job `firmware`); each check is held by a mutant.
  *
- * Seules remontent une trame syntaxiquement valide ou une erreur nommée (bsk_phy.h). E_BUS, l'erreur matérielle que
- * signale le pilote UART de la carte, est injectée dans la PHY simulée. D2 : l'insertion après 300 ms d'anti-rebond, la
- * retombée décidée 2 ms après son premier front, qui coupe rails et lignes si D2 est toujours absent. */
-#define _POSIX_C_SOURCE 200809L   /* alarm, la garde de durée */
+ * Only a syntactically valid frame or a named error gets through (bsk_phy.h). E_BUS, the hardware error that the
+ * board's UART driver signals, is injected into the simulated PHY. D2: insertion after 300 ms of debounce, the drop
+ * decided 2 ms after its first edge, which cuts rails and lines if D2 is still absent. */
+#define _POSIX_C_SOURCE 200809L   /* setitimer, the duration guard */
 
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "bench.h"
 #include "frame.h"
@@ -23,47 +18,33 @@
 #include "phy_sim.h"
 
 #define MS 1000u
-#define DROP (2 * MS)   /* les 2 ms de la retombée, écrites à la main (un mutant de D2_DROP_US rougit) */
+#define DROP (2 * MS)   /* the 2 ms of the drop, written by hand (a mutant of D2_DROP_US turns red) */
 #define T0 (1000u * MS)
 
 static l135_t L;
 static l135_params_t P;
 static int checks, fails;
 
-/* La garde de durée, en secondes : 10 ; la passe sous sanitizers de 4_Firmware/run.sh et les mutants en -O0
- * (sim/test/mutants.sh) la relèvent (-DGARDE_S). */
-#ifndef GARDE_S
-#define GARDE_S 10
-#endif
-#define TEXTE_(x) #x
-#define TEXTE(x) TEXTE_(x)
-
-/* Une réception qui ne rend plus la main (des octets rejugés sans fin) est un échec, pas un plantage : la garde de durée
- * le dit comme une vérification (sortie 1), et mutants.sh le compte tué. */
-static void too_long(int sig)
-{
-    static const char m[] = "  ECHEC : le programme ne termine pas en " TEXTE(GARDE_S) " s (boucle sans fin)\n";
-    (void)sig;
-    (void)!write(1, m, sizeof m - 1);
-    _exit(1);
-}
+/* A reception that never returns (bytes re-judged endlessly) is a failure, not a crash: the duration guard reports
+ * it like a check (exit 1), and mutants.sh counts it killed. */
+#include "duration_guard.h"
 
 #define CHECK(c, ...)                                                   \
     do {                                                                \
         checks++;                                                       \
         if (!(c)) {                                                     \
             fails++;                                                    \
-            printf("  ECHEC %s:%d : ", __FILE__, __LINE__);             \
+            printf("  FAILURE %s:%d: ", __FILE__, __LINE__);             \
             printf(__VA_ARGS__);                                        \
             printf("\n");                                               \
         }                                                               \
     } while (0)
 
-/* full:12, la réponse du 135 au 0x07 : 43 octets, classe 2 */
+/* full:12, the 135's reply to the 0x07: 43 bytes, class 2 */
 static const char R07[] = "F0 2B 00 02 00 07 01 03 70 01 00 01 05 00 00 08 00 00 00 00 00 60 92 86 5E 00 00 00 "
                           "00 00 00 00 00 00 00 00 00 00 00 00 8D 02 55";
 
-/* Recalcule la somme d'une trame de `n` octets : seul le défaut voulu la rend fausse. */
+/* Recomputes the checksum of an `n`-byte frame: only the intended defect makes it wrong. */
 static void resum(uint8_t *b, size_t n)
 {
     uint16_t s = fr_sum(b, n);
@@ -71,9 +52,9 @@ static void resum(uint8_t *b, size_t n)
     b[n - 2] = (uint8_t)(s >> 8);
 }
 
-/* La réponse du Sony FE 24-105 G au 0x01, 41 octets : 7_Docs/E-Mount/traces/sony.txt ligne 11.
- * Le Sony rabaisse LENS_CS avant que l'UART ait rendu son dernier octet : 40 sur 41 reçus à la retombée (une
- * capture de la carte face au Sony, non publiée : 7_Docs/E-Mount/provenance.md § 3). */
+/* The Sony FE 24-105 G's reply to the 0x01, 41 bytes: 7_Docs/E-Mount/traces/sony.txt line 11.
+ * The Sony lowers LENS_CS before the UART has delivered its last byte: 40 of 41 received at the fall (an
+ * unpublished capture of the board facing the Sony: 7_Docs/E-Mount/provenance.md § What this edition publishes). */
 static const char SONY01[] = "F0 29 00 02 00 01 FF 9F FF 5D EE 60 18 DE FF 0F F8 01 00 00 00 00 00 00 00 00 00 00 00 00 "
                              "00 00 00 00 00 00 00 00 71 07 55";
 
@@ -86,55 +67,62 @@ static fr_scan_t scan(const uint8_t *b, size_t n)
     return fr_scan(b, n, &f, &len);
 }
 
+/* A frame with the wire layout of the head of include/bsk_phy.h (F0, little-endian total length, class, sequence,
+ * messages, checksum of bytes 1 to length - 4, 55) is accepted in each class 1 to 3; the reference frame is the
+ * 135's 0x07 reply of the frozen trace full:12. */
 static void t_valid(void)
 {
     uint8_t b[64];
     size_t n = r07(b), len = 0;
     bsk_frame_t f;
-    printf("trame valide (full:12)\n");
+    printf("valid frame (full:12)\n");
     CHECK(n == 43 && fr_scan(b, n, &f, &len) == FR_OK && len == 43 && f.cls == 2 && f.seq == 0 && f.len == 35 &&
               f.msg[0] == 0x07 && f.msg[34] == 0x00,
-          "la réponse 0x07 du 135 se décode : classe 2, séquence 0, 35 octets de message");
+          "the 135's 0x07 reply decodes: class 2, sequence 0, 35 message bytes");
     for (uint8_t cls = 1; cls <= 3; cls++) {
         uint8_t m[] = {0x07, 0x00}, t[16];
-        size_t k = fr_encode(cls, 0x3D, m, sizeof m, t, sizeof t);
-        CHECK(fr_decode(t, k, &f) == E_OK && f.cls == cls, "classe %u admise", cls);
+        size_t k = fr_encode(cls, 0x3D, m, sizeof m, t);
+        CHECK(fr_decode(t, k, &f) == E_OK && f.cls == cls, "class %u admitted", cls);
     }
 }
 
+/* Only a frame that meets every rule at the head of include/bsk_phy.h passes: consistent length within
+ * BSK_FRAME_MAX, class 1 to 3, valid checksum, F0 and 55. fr_scan (components/phy/phy_common.h) rejects at once a
+ * start that can never become such a frame (FR_BAD) and keeps one the received bytes do not yet complete
+ * (FR_SHORT), so a reply split across UART blocks is not lost. */
 static void t_malformed(void)
 {
     uint8_t b[64], two[128], big[300];
     size_t n, len;
     bsk_frame_t f;
-    printf("trames malformées : FR_BAD, ou FR_SHORT pour un début de trame que les octets reçus n'achèvent pas\n");
+    printf("malformed frames: FR_BAD, or FR_SHORT for a frame start the received bytes do not complete\n");
 
     n = r07(b);
-    CHECK(scan(b, n - 1) == FR_SHORT && fr_decode(b, n - 1, &f) == E_FRAMING, "tronquée d'un octet : la suite attendue");
-    CHECK(scan(b, 12) == FR_SHORT, "tronquée après 12 octets : la suite attendue");
-    CHECK(scan(b, 2) == FR_SHORT && scan(b, 1) == FR_SHORT, "F0 et moins de 3 octets : longueur illisible, la suite attendue");
+    CHECK(scan(b, n - 1) == FR_SHORT && fr_decode(b, n - 1, &f) == E_FRAMING, "truncated by one byte: the rest expected");
+    CHECK(scan(b, 12) == FR_SHORT, "truncated after 12 bytes: the rest expected");
+    CHECK(scan(b, 2) == FR_SHORT && scan(b, 1) == FR_SHORT, "F0 and fewer than 3 bytes: length unreadable, the rest expected");
 
     n = r07(b);
-    b[1] = 0x2C;                       /* annonce 44 octets, en porte 43 */
+    b[1] = 0x2C;                       /* announces 44 bytes, carries 43 */
     resum(b, n);
-    CHECK(scan(b, n) == FR_SHORT && fr_decode(b, n, &f) == E_FRAMING, "longueur annoncée trop grande : la suite attendue");
+    CHECK(scan(b, n) == FR_SHORT && fr_decode(b, n, &f) == E_FRAMING, "announced length too large: the rest expected");
     n = r07(b);
-    b[1] = 0x2A;                       /* annonce 42 octets, en porte 43 */
+    b[1] = 0x2A;                       /* announces 42 bytes, carries 43 */
     resum(b, n);
-    CHECK(fr_decode(b, n, &f) == E_FRAMING && scan(b, n) == FR_BAD, "longueur annoncée trop petite");
-    /* au-delà de BSK_FRAME_MAX : 299 octets annoncés, et 300 reçus, pour que seule la borne refuse */
+    CHECK(fr_decode(b, n, &f) == E_FRAMING && scan(b, n) == FR_BAD, "announced length too small");
+    /* beyond BSK_FRAME_MAX: 299 bytes announced, and 300 received, so that only the bound refuses */
     memset(big, 0, sizeof big);
     (void)r07(big);
     big[2] = 0x01;
     CHECK(scan(big, sizeof big) == FR_BAD && scan(big, 3) == FR_BAD,
-          "longueur au-delà de BSK_FRAME_MAX : écartée, même sans la suite (emount.c:355-363)");
+          "length beyond BSK_FRAME_MAX: discarded, even without the rest (emount.c:355-363)");
 
     n = r07(b);
     b[n - 3] ^= 0x01;
-    CHECK(scan(b, n) == FR_BAD, "somme fausse (octet bas)");
+    CHECK(scan(b, n) == FR_BAD, "bad checksum (low byte)");
     n = r07(b);
     b[n - 2] ^= 0x01;
-    CHECK(scan(b, n) == FR_BAD, "somme fausse (octet haut)");
+    CHECK(scan(b, n) == FR_BAD, "bad checksum (high byte)");
 
     n = r07(b);
     b[n - 1] = 0x54;
@@ -153,40 +141,40 @@ static void t_malformed(void)
             resum(b, n);
             if (scan(b, n) != FR_BAD && admitted++ == 0) first = cls;
         }
-        CHECK(admitted == 0, "classe hors 1 à 3 : %u admise(s), dont %u", admitted, first);
+        CHECK(admitted == 0, "class outside 1 to 3: %u accepted, among them %u", admitted, first);
     }
 
-    /* deux trames à la suite : la première passe, puis ce qui suit est examiné à part */
+    /* two frames in a row: the first passes, then what follows is examined on its own */
     n = r07(b);
     memcpy(two, b, n);
     memcpy(two + n, b, n);
     len = 0;
-    CHECK(fr_scan(two, 2 * n, &f, &len) == FR_OK && len == n && scan(two + n, n) == FR_OK, "deux trames à la suite");
-    two[n + 1] = 0x05;                 /* la seconde annonce 5 octets, moins que le plus court (9) */
+    CHECK(fr_scan(two, 2 * n, &f, &len) == FR_OK && len == n && scan(two + n, n) == FR_OK, "two frames in a row");
+    two[n + 1] = 0x05;                 /* the second announces 5 bytes, less than the shortest (9) */
     two[n + 2] = 0x00;
-    CHECK(scan(two + n, n) == FR_BAD && scan(two + n, 3) == FR_BAD, "un en-tête de 5 octets : écarté");
-    two[n + 1] = 0x09;                 /* 9 octets, le plus court admis : un début plausible */
-    CHECK(scan(two + n, 3) == FR_SHORT, "un en-tête de 9 octets, 3 reçus : la suite attendue");
+    CHECK(scan(two + n, n) == FR_BAD && scan(two + n, 3) == FR_BAD, "a 5-byte header: discarded");
+    two[n + 1] = 0x09;                 /* 9 bytes, the shortest allowed: a plausible start */
+    CHECK(scan(two + n, 3) == FR_SHORT, "a 9-byte header, 3 received: the rest expected");
 }
 
-/* ─────────────────────────── le flux ───────────────────────────
- * Le flux de la carte et du simulateur (rx_t), nourri ici à la main : des blocs d'octets tels que
- * l'UART les rend, jugés aux instants dits. */
+/* ─────────────────────────── the stream ───────────────────────────
+ * The stream of the board and of the simulator (rx_t), fed here by hand: blocks of bytes as
+ * the UART delivers them, judged at the stated times. */
 
 static rx_t R;
 
-#define STALE_US 20000u   /* les 20 ms de silence, écrites ici à la main : RX_STALE_US est jugé */
+#define STALE_US 20000u   /* the 20 ms of silence, written here by hand: RX_STALE_US is under test */
 
-/* `n` octets reçus en un bloc, à l'instant t ; un bloc qui ne tient pas dans le tampon est un échec, pas un débordement. */
+/* `n` bytes received in one block, at time t; a block that does not fit in the buffer is a failure, not an overflow. */
 static void got(const uint8_t *b, size_t n, uint64_t t)
 {
-    CHECK(n <= RX_CAP - R.n, "le bloc de %zu octets tient dans le tampon (%zu octets déjà)", n, R.n);
+    CHECK(n <= RX_CAP - R.n, "the %zu-byte block fits in the buffer (%zu bytes already)", n, R.n);
     if (n > RX_CAP - R.n) return;
     memcpy(R.b + R.n, b, n);
     rx_got(&R, n, t);
 }
 
-/* Le prochain événement du flux à l'instant `now` : son genre, ou -1 s'il n'y en a pas. */
+/* The stream's next event at time `now`: its kind, or -1 if there is none. */
 static int next_ev(uint64_t now, bsk_phy_event_t *e)
 {
     memset(e, 0, sizeof *e);
@@ -199,11 +187,15 @@ static bool rejected_is(const bsk_phy_event_t *e, uint64_t t, const uint8_t *b, 
     bool ok = e->kind == BSK_PHY_ERROR && e->u.err == E_FRAMING && e->t_us == t && e->u.raw.n == n && e->u.raw.len == len &&
               !memcmp(e->u.raw.b, b, len);
     if (!ok)
-        printf("  événement : genre %d, t = %llu, err %d, n=%u len=%u\n", (int)e->kind, (unsigned long long)e->t_us,
+        printf("  event: kind %d, t = %llu, err %d, n=%u len=%u\n", (int)e->kind, (unsigned long long)e->t_us,
                (int)e->u.err, e->u.raw.n, e->u.raw.len);
     return ok;
 }
 
+/* The receive stream (rx_t, components/phy/phy_common.h) cuts frames by their encoded length, never by LENS_CS, as
+ * the Sony FE 24-105 G lowers LENS_CS before its last byte arrives; it keeps an incomplete start until the rest or
+ * more than RX_STALE_US of silence, and reports discarded bytes before the next frame, after that silence, or at
+ * RX_CAP bytes. */
 static void t_stream(void)
 {
     static uint8_t b[RX_CAP];
@@ -211,7 +203,7 @@ static void t_stream(void)
     size_t n = r07(r07b), ns = fr_hex(SONY01, sony, sizeof sony);
     bsk_phy_event_t e;
     const uint64_t t = 5000;
-    printf("le flux : trames extraites sur leur longueur, octets écartés, début de trame périmé\n");
+    printf("the stream: frames extracted by their length, bytes discarded, stale frame start\n");
 
     memset(&R, 0, sizeof R);
     memcpy(b, r07b, n);
@@ -219,64 +211,64 @@ static void t_stream(void)
     got(b, 2 * n, t);
     CHECK(next_ev(t, &e) == BSK_PHY_FRAME && e.t_us == t && e.u.frame.msg[0] == 0x07 && e.u.frame.len == 35 &&
               next_ev(t, &e) == BSK_PHY_FRAME && e.u.frame.msg[0] == 0x07 && next_ev(t, &e) < 0 && R.n == 0,
-          "deux trames collées dans un même bloc de l'UART : deux trames, rien d'autre");
+          "two frames stuck together in one UART block: two frames, nothing else");
 
-    b[0] = 0x00;                        /* un octet parasite, puis un F0 qui n'ouvre pas de trame (longueur 5) */
+    b[0] = 0x00;                        /* a stray byte, then an F0 that does not open a frame (length 5) */
     memcpy(b + 1, (const uint8_t[]){0xF0, 0x05, 0x00}, 3);
     memcpy(b + 4, r07b, n);
     got(b, 4 + n, t);
-    CHECK(next_ev(t, &e) == BSK_PHY_ERROR && rejected_is(&e, t, b, 4), "00 F0 05 00 : quatre octets écartés, rapportés");
+    CHECK(next_ev(t, &e) == BSK_PHY_ERROR && rejected_is(&e, t, b, 4), "00 F0 05 00: four bytes discarded, reported");
     CHECK(next_ev(t, &e) == BSK_PHY_FRAME && e.u.frame.msg[0] == 0x07 && next_ev(t, &e) < 0 && R.n == 0,
-          "puis la trame qui les suit");
+          "then the frame that follows them");
 
-    CHECK(ns == 41 && scan(sony, ns) == FR_OK, "la réponse du Sony au 0x01 (capture v1) : 41 octets, une trame valide");
+    CHECK(ns == 41 && scan(sony, ns) == FR_OK, "the Sony's reply to the 0x01 (capture v1): 41 bytes, a valid frame");
     got(sony, 40, t);
-    CHECK(next_ev(t, &e) < 0 && R.n == 40, "le Sony, 40 octets sur 41 : rien ne remonte, la suite est attendue");
+    CHECK(next_ev(t, &e) < 0 && R.n == 40, "the Sony, 40 bytes of 41: nothing comes up, the rest is expected");
     CHECK(next_ev(t + STALE_US, &e) < 0 && rx_deadline(&R) == t + STALE_US + 1,
-          "20 ms sans suite : toujours attendue (plus de 20 ms, link.c:260)");
+          "20 ms without the rest: still expected (more than 20 ms, link.c:260)");
     got(sony + 40, 1, t + STALE_US);
     CHECK(next_ev(t + STALE_US, &e) == BSK_PHY_FRAME && e.u.frame.msg[0] == 0x01 && e.u.frame.len == 33 &&
               next_ev(t + STALE_US, &e) < 0 && R.n == 0,
-          "le 55 reçu : la réponse au 0x01 remonte entière (33 octets de message)");
+          "the 55 received: the reply to the 0x01 comes up whole (33 message bytes)");
 
     got(sony, 40, t);
     CHECK(next_ev(t + STALE_US + 1, &e) == BSK_PHY_ERROR && rejected_is(&e, t + STALE_US + 1, sony, 40),
-          "un début de trame sans suite depuis plus de 20 ms : écarté, ses 40 octets rapportés");
-    CHECK(next_ev(t + STALE_US + 1, &e) < 0 && R.n == 0 && rx_deadline(&R) == UINT64_MAX, "puis plus rien");
+          "a frame start without the rest for more than 20 ms: discarded, its 40 bytes reported");
+    CHECK(next_ev(t + STALE_US + 1, &e) < 0 && R.n == 0 && rx_deadline(&R) == UINT64_MAX, "then nothing more");
 
-    memcpy(b, (const uint8_t[]){0xF0, 0xFF, 0x00}, 3);   /* un début plausible, 255 octets annoncés, puis une trame */
+    memcpy(b, (const uint8_t[]){0xF0, 0xFF, 0x00}, 3);   /* a plausible start, 255 bytes announced, then a frame */
     memcpy(b + 3, r07b, n);
     got(b, 3 + n, t);
     CHECK(next_ev(t + STALE_US, &e) < 0 && R.n == 3 + n,
-          "F0 FF 00 puis une trame : le début plausible attend sa suite, la trame derrière lui aussi (emount.c:364-367)");
+          "F0 FF 00 then a frame: the plausible start waits for its rest, the frame behind it too (emount.c:364-367)");
     CHECK(next_ev(t + STALE_US + 1, &e) == BSK_PHY_ERROR && rejected_is(&e, t + STALE_US + 1, b, 3) &&
               next_ev(t + STALE_US + 1, &e) == BSK_PHY_FRAME && e.u.frame.msg[0] == 0x07 && next_ev(t + STALE_US + 1, &e) < 0,
-          "… jusqu'à plus de 20 ms : F0 FF 00 écartés, puis la trame");
+          "… until more than 20 ms: F0 FF 00 discarded, then the frame");
 
     got((const uint8_t[]){0x01, 0x02, 0x03}, 3, t);
     CHECK(next_ev(t + 100, &e) < 0 && R.n == 0 && R.junk.n == 3,
-          "trois octets sans F0 : écartés, hors du tampon dès leur jugement, rapportés seulement à la trame suivante");
+          "three bytes without F0: discarded, out of the buffer as soon as judged, reported only with the next frame");
     got(r07b, n, t + 100);
     CHECK(next_ev(t + 100, &e) == BSK_PHY_ERROR && rejected_is(&e, t + 100, (const uint8_t[]){0x01, 0x02, 0x03}, 3) &&
               next_ev(t + 100, &e) == BSK_PHY_FRAME && next_ev(t + 100, &e) < 0,
-          "… qui les suit : les trois octets, puis la trame");
+          "… which follows them: the three bytes, then the frame");
     got((const uint8_t[]){0x01, 0x02, 0x03}, 3, t);
     CHECK(next_ev(t + STALE_US + 1, &e) == BSK_PHY_ERROR && rejected_is(&e, t + STALE_US + 1, (const uint8_t[]){0x01, 0x02, 0x03}, 3),
-          "… ou quand le flux s'est tu plus de 20 ms");
+          "… or when the stream has been silent for more than 20 ms");
 
     for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7);
     got(b, 100, t);
-    CHECK(next_ev(t, &e) < 0 && R.n == 0, "100 octets sans trame : écartés, hors du tampon, en attente d'être rapportés");
+    CHECK(next_ev(t, &e) < 0 && R.n == 0, "100 bytes without a frame: discarded, out of the buffer, waiting to be reported");
     got(b + 100, sizeof b - 100, t);
     CHECK(next_ev(t, &e) == BSK_PHY_ERROR && rejected_is(&e, t, b, RX_CAP) && R.n == 0,
-          "4096 octets écartés : rapportés sans attendre, 4096 octets (les 256 premiers relevés)");
+          "4096 bytes discarded: reported without waiting, 4096 bytes (the first 256 retained)");
 }
 
-/* Le bruit va au néant (audit M1, décision de l'humain du 2026-10-07) : un octet écarté sort du tampon dès son jugement,
- * jamais rejugé ; le tampon ne garde qu'un début de trame qui attend sa suite. 4100 octets de bruit reçus un à un et
- * jugés à chaque octet, comme la PHY simulée : le seul F0 (i = 144, 144 × 7 = 1008 = 0x3F0) attend deux octets, puis sa
- * longueur F7 FE (65271) l'écarte ; le tampon n'a jamais plus de deux octets ; une E_FRAMING au 4096e octet, de 4096
- * octets ; les 4 derniers rapportés après 20 ms de silence. */
+/* Noise goes to the void (a design decision): a discarded byte leaves the buffer as soon as it is judged, never
+ * re-judged; the buffer keeps only a frame start awaiting the rest. 4100 bytes of noise received
+ * one by one and judged at each byte, like the simulated PHY: the only F0 (i = 144, 144 × 7 = 1008 = 0x3F0) waits for
+ * two bytes, then its length F7 FE (65271) discards it; the buffer never holds more than two bytes; one E_FRAMING at
+ * the 4096th byte, of 4096 bytes; the last 4 reported after 20 ms of silence. */
 static void t_stream_void(void)
 {
     static uint8_t b[4100];
@@ -284,7 +276,7 @@ static void t_stream_void(void)
     size_t most = 0, errs = 0, at = 0;
     const uint64_t t = 5000;
     bool first = false;
-    printf("le flux : le bruit au néant, jugé une fois, rapporté par 4096\n");
+    printf("the stream: noise into the void, judged once, reported per 4096\n");
     memset(&R, 0, sizeof R);
     for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7);
     for (size_t i = 0; i < sizeof b; i++) {
@@ -296,47 +288,47 @@ static void t_stream_void(void)
         }
         if (R.n > most) most = R.n;
     }
-    CHECK(most == 2, "le tampon garde deux octets au plus, le F0 et sa longueur incomplète (%zu)", most);
-    CHECK(errs == 1 && at == 4095 && first, "une E_FRAMING, au 4096e octet, de 4096 octets (%zu, au %zu)", errs, at + 1);
+    CHECK(most == 2, "the buffer keeps two bytes at most, the F0 and its incomplete length (%zu)", most);
+    CHECK(errs == 1 && at == 4095 && first, "one E_FRAMING, at the 4096th byte, of 4096 bytes (%zu, at %zu)", errs, at + 1);
     CHECK(R.n == 0 && R.junk.n == 4 && next_ev(t + STALE_US + 1, &e) == BSK_PHY_ERROR &&
               rejected_is(&e, t + STALE_US + 1, b + 4096, 4),
-          "les 4 derniers, écartés, rapportés quand le flux s'est tu plus de 20 ms");
+          "the last 4, discarded, reported when the stream has been silent for more than 20 ms");
 
-    /* le même bruit lu par blocs, comme l'UART de la carte : 4000 octets, puis 100 ; une E_FRAMING de 4096, pas plus, les
-     * 4 suivants en attente */
+    /* the same noise read in blocks, like the board's UART: 4000 bytes, then 100; one E_FRAMING of 4096, no more, the
+     * next 4 pending */
     got(b, 4000, t);
-    CHECK(next_ev(t, &e) < 0 && R.junk.n == 4000, "4000 octets : écartés, en attente");
+    CHECK(next_ev(t, &e) < 0 && R.junk.n == 4000, "4000 bytes: discarded, waiting");
     got(b + 4000, 100, t);
     CHECK(next_ev(t, &e) == BSK_PHY_ERROR && rejected_is(&e, t, b, 4096) && next_ev(t, &e) < 0 && R.n == 0 && R.junk.n == 4,
-          "100 de plus : une E_FRAMING de 4096 octets exactement, les 4 suivants en attente");
+          "100 more: an E_FRAMING of exactly 4096 bytes, the next 4 waiting");
     memset(&R, 0, sizeof R);
 
-    /* l'E_BUS vide la réception (rx_flush) : les octets écartés qui attendaient leur E_FRAMING, puis le début de trame en
-     * attente (F0 2B 00 02 00, 43 octets annoncés), dans l'ordre reçu ; rien n'est rapporté une seconde fois */
+    /* the E_BUS empties the reception (rx_flush): the discarded bytes still waiting for their E_FRAMING, then the
+     * pending frame start (F0 2B 00 02 00, 43 bytes announced), in the order received; nothing is reported twice */
     {
         static const uint8_t in[] = {0x01, 0x02, 0x03, 0xF0, 0x2B, 0x00, 0x02, 0x00};
         bsk_phy_raw_t raw;
         got(in, sizeof in, t);
-        CHECK(next_ev(t, &e) < 0 && R.n == 5 && R.junk.n == 3, "01 02 03 écartés, F0 2B 00 02 00 en attente");
+        CHECK(next_ev(t, &e) < 0 && R.n == 5 && R.junk.n == 3, "01 02 03 discarded, F0 2B 00 02 00 waiting");
         rx_flush(&R, &raw);
         CHECK(raw.n == 8 && raw.len == 8 && !memcmp(raw.b, in, sizeof in) && R.n == 0 && R.junk.n == 0 &&
                   rx_deadline(&R) == UINT64_MAX,
-              "rx_flush : les 8 octets, les écartés puis le début de trame ; la réception vide");
-        CHECK(next_ev(t + STALE_US + 1, &e) < 0, "plus de 20 ms après : aucune E_FRAMING, rien n'est rapporté deux fois");
+              "rx_flush: the 8 bytes, the discarded ones then the frame start; the reception empty");
+        CHECK(next_ev(t + STALE_US + 1, &e) < 0, "more than 20 ms later: no E_FRAMING, nothing is reported twice");
     }
 }
 
-/* ─────────────────────────── E_BUS injecté ─────────────────────────── */
+/* ─────────────────────────── injected E_BUS ─────────────────────────── */
 
 static const uint8_t Q07[] = {0x07, 0x00};  /* full:11 */
 
-/* Mise sous tension et poignée de main par la carte (protocol.md § 2), comme test_lens135. */
+/* Power-on and handshake by the board (protocol.md § 2), like test_lens135. */
 static void power_and_handshake(void)
 {
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     phy_sim_mounted();
-    (void)bsk_phy_lines(true);         /* relâchées, BODY_CS et l'émission n'arrivent pas à l'objectif */
+    (void)bsk_phy_lines(true);         /* released, BODY_CS and the transmission do not reach the lens */
     l135_power(&L, phy_sim_now(), true);
     bench_run_for(30 * MS);
     bsk_phy_body_cs(true);
@@ -345,7 +337,7 @@ static void power_and_handshake(void)
     bench_run_for(3 * MS);
 }
 
-/* Demande le 0x07 et avance jusqu'à ce que l'objectif lève LENS_CS pour répondre (au plus 50 ms). */
+/* Requests the 0x07 and advances until the lens raises LENS_CS to reply (50 ms at most). */
 static bool until_reply_starts(void)
 {
     size_t from = g_bench.n;
@@ -358,27 +350,31 @@ static bool until_reply_starts(void)
     return false;
 }
 
-/* Le relevé de la dernière erreur (bsk_phy_raw_t) : ses champs, et ses `len` octets, depuis `want` (NULL :
- * non jugés). */
+/* The record of the last error (bsk_phy_raw_t): its fields, and its `len` bytes, from `want` (NULL:
+ * not judged). */
 static bool raw_is(unsigned n, unsigned len, const uint8_t *want)
 {
     const bsk_phy_raw_t *r = &g_bench.raw;
     bool ok = r->n == n && r->len == len && (!want || !memcmp(r->b, want, len));
-    if (!ok) printf("  relevé : n=%u len=%u\n", r->n, r->len);
+    if (!ok) printf("  retained: n=%u len=%u\n", r->n, r->len);
     return ok;
 }
 
+/* A UART E_BUS empties the receive stream and carries, once, the bytes it held, discarded ones first; on transmit,
+ * E_BUS means nothing left, and E_BUS_WRITTEN that the frame may have left and been answered (include/bsk_phy.h,
+ * bsk_phy_raw_t and bsk_phy_send; rx_flush, components/phy/phy_common.h). The next reception or transmission is
+ * whole. */
 static void t_bus_error(void)
 {
     size_t from;
     uint64_t t;
     bsk_frame_t f = {.cls = 2, .seq = 0x3D, .len = sizeof Q07};
-    printf("E_BUS injecté dans la PHY simulée\n");
+    printf("E_BUS injected into the simulated PHY\n");
 
     power_and_handshake();
     from = g_bench.n;
-    CHECK(until_reply_starts(), "témoin : le 135 répond au 0x07");
-    bench_run_for(100);                /* quelques octets de la réponse déjà reçus */
+    CHECK(until_reply_starts(), "control: the 135 replies to the 0x07");
+    bench_run_for(100);                /* a few bytes of the reply already received */
     t = phy_sim_now();
     phy_sim_bus_error();
     {
@@ -389,43 +385,43 @@ static void t_bus_error(void)
         unsigned got;
         for (size_t i = from; i < k; i++)
             if (BENCH_EV(i).kind == BSK_PHY_LENS_CS && BENCH_EV(i).level) tc = BENCH_EV(i).t;
-        got = tc ? (unsigned)((t - tc) / 13) : 0;  /* le faux 135 : un octet tous les 13 µs après la levée de LENS_CS */
+        got = tc ? (unsigned)((t - tc) / 13) : 0;  /* the fake 135: one byte every 13 µs after LENS_CS rises */
         bench_run_for(1);
         CHECK(g_bench.n == k + 1 && BENCH_EV(k).kind == BSK_PHY_ERROR && BENCH_EV(k).err == E_BUS && BENCH_EV(k).t == t &&
                   got >= 1 && got < nr && raw_is(got, got, r),
-              "l'erreur remontée est E_BUS, à l'instant de l'injection, et porte les %u octets de la réponse reçus avant elle, "
-              "ceux du flux qu'elle vide", got);
+              "the error reported is E_BUS, at the instant of the injection, and carries the %u bytes of the reply received before it, "
+              "those of the stream it empties", got);
     }
     bench_run_for(50 * MS);
     CHECK(bench_count_kind(from, BSK_PHY_ERROR) == 2 && bench_count(from, 0x07) == 0 &&
               BENCH_EV(g_bench.n - 1).kind == BSK_PHY_ERROR && BENCH_EV(g_bench.n - 1).err == E_FRAMING,
-          "E_BUS pendant la réponse : le tampon vidé, la suite de la réponse écartée (E_FRAMING), aucune trame");
+          "E_BUS during the reply: the buffer emptied, the rest of the reply discarded (E_FRAMING), no frame");
     from = g_bench.n;
     bench_send(2, Q07, sizeof Q07);
     bench_run_for(50 * MS);
     CHECK(bench_count(from, 0x07) == 1 && bench_count_kind(from, BSK_PHY_ERROR) == 0,
-          "la réponse suivante, après la levée de LENS_CS, remonte entière");
+          "the next reply, after LENS_CS rises, comes up whole");
     from = g_bench.n;
     phy_sim_bus_error();
     bench_run_for(1);
     CHECK(g_bench.n == from + 1 && BENCH_EV(from).kind == BSK_PHY_ERROR && BENCH_EV(from).err == E_BUS && raw_is(0, 0, NULL),
-          "le flux vide : l'E_BUS ne porte aucun octet");
+          "the stream empty: the E_BUS carries no byte");
 
-    /* des octets écartés qui attendent leur E_FRAMING (01 02 03, le flux pas encore tu 20 ms), puis un début de trame qui
-     * attend sa suite (F0 2B 00 02 00 : 43 octets annoncés) : l'E_BUS porte les 8, dans l'ordre reçu ; aucune E_FRAMING
-     * ensuite, aucun octet rapporté deux fois */
+    /* discarded bytes waiting for their E_FRAMING (01 02 03, the stream not yet silent for 20 ms), then a frame start
+     * awaiting the rest (F0 2B 00 02 00: 43 bytes announced): the E_BUS carries the 8, in the order received; no
+     * E_FRAMING afterwards, no byte reported twice */
     {
         static const uint8_t in[] = {0x01, 0x02, 0x03, 0xF0, 0x2B, 0x00, 0x02, 0x00};
         size_t from0 = g_bench.n;
         phy_sim_lens_raw(in, sizeof in);
         bench_run_for(1 * MS);
         from = g_bench.n;
-        CHECK(bench_count_kind(from0, BSK_PHY_ERROR) == 0, "les 8 octets reçus : rien de rapporté encore");
+        CHECK(bench_count_kind(from0, BSK_PHY_ERROR) == 0, "the 8 bytes received: nothing reported yet");
         phy_sim_bus_error();
         bench_run_for(50 * MS);
         CHECK(bench_count_kind(from, BSK_PHY_ERROR) == 1 && BENCH_EV(from).kind == BSK_PHY_ERROR && BENCH_EV(from).err == E_BUS &&
                   raw_is(8, 8, in),
-              "E_BUS : les 3 octets écartés puis le début de trame, 8 octets, et aucune E_FRAMING ensuite");
+              "E_BUS: the 3 discarded bytes then the frame start, 8 bytes, and no E_FRAMING afterwards");
     }
 
     power_and_handshake();
@@ -433,24 +429,38 @@ static void t_bus_error(void)
     phy_sim_send_bus_error();
     f.msg[0] = Q07[0];
     f.msg[1] = Q07[1];
-    CHECK(bsk_phy_send(&f) == E_BUS, "émission : E_BUS injecté, rendu à l'appelant");
+    CHECK(bsk_phy_send(&f) == E_BUS, "transmission: E_BUS injected, returned to the caller");
     bench_run_for(50 * MS);
-    CHECK(g_bench.n == from, "émission en E_BUS : rien n'est parti, l'objectif ne répond pas");
-    CHECK(bsk_phy_send(&f) == E_OK, "l'émission suivante passe");
+    CHECK(g_bench.n == from, "transmission in E_BUS: nothing went out, the lens does not reply");
+    CHECK(bsk_phy_send(&f) == E_OK, "the next transmission passes");
     bench_run_for(50 * MS);
-    CHECK(bench_count(from, 0x07) == 1, "l'émission suivante reçoit sa réponse");
+    CHECK(bench_count(from, 0x07) == 1, "the next transmission gets its reply");
+
+    /* the transmission written, the end of its sending not seen (components/phy/phy.c): armed for type 0x40, a 0x07
+     * passes, E_OK; armed for 0x07, the 0x07 goes out, the lens replies, and E_BUS_WRITTEN is returned; once */
+    from = g_bench.n;
+    phy_sim_send_bus_written(0x40);
+    CHECK(bsk_phy_send(&f) == E_OK, "written transmission armed for 0x40: a 0x07 passes, E_OK");
+    bench_run_for(50 * MS);
+    phy_sim_send_bus_written(0x07);
+    CHECK(bsk_phy_send(&f) == E_BUS_WRITTEN, "written transmission armed for 0x07: E_BUS_WRITTEN returned to the caller");
+    bench_run_for(50 * MS);
+    CHECK(bench_count(from, 0x07) == 2, "both 0x07 went out, the lens replied to each");
+    CHECK(bsk_phy_send(&f) == E_OK, "the next transmission: E_OK");
+    bench_run_for(50 * MS);
+    CHECK(bench_count(from, 0x07) == 3, "the next transmission gets its reply");
 }
 
-/* ─────────────────────────── les lignes relâchées ─────────────────────────── */
+/* ─────────────────────────── released lines ─────────────────────────── */
 
-/* Sur la carte, lignes relâchées, la sortie de BODY_CS est coupée et TXD n'est plus routée à l'UART (bsk_phy.h,
- * bsk_phy_lines) : ni BODY_CS ni une émission n'arrivent à l'objectif. Le 135 ne lève LENS_CS qu'à BODY_CS haute plus
- * d'une milliseconde (protocol.md § 2) et répond au 0x07 (full:12). */
+/* On the board, lines released, the BODY_CS output is cut and TXD is not routed to the UART (bsk_phy.h,
+ * bsk_phy_lines): neither BODY_CS nor a transmission reaches the lens. The 135 raises LENS_CS only after BODY_CS high
+ * for more than 1 ms (protocol.md § 2) and replies to the 0x07 (full:12). */
 static void t_lines_rest(void)
 {
     bsk_frame_t f = {.cls = 2, .seq = 0x3D, .len = sizeof Q07};
     size_t from;
-    printf("lignes relâchées : BODY_CS et l'émission n'arrivent pas au faux objectif\n");
+    printf("lines released: BODY_CS and the transmission do not reach the fake lens\n");
     f.msg[0] = Q07[0];
     f.msg[1] = Q07[1];
     l135_init(&L, &P);
@@ -462,31 +472,31 @@ static void t_lines_rest(void)
     bsk_phy_body_cs(true);
     bench_run_for(3 * MS);
     CHECK(bench_count_kind(from, BSK_PHY_LENS_CS) == 0 && phy_sim_wires()->body_cs == PHY_SIM_REST,
-          "lignes relâchées, BODY_CS commandée haute 3 ms : rien n'est piloté, LENS_CS ne se lève pas");
+          "lines released, BODY_CS commanded high 3 ms: nothing is driven, LENS_CS does not rise");
     bsk_phy_body_cs(false);
-    CHECK(bsk_phy_lines(true), "les lignes pilotées");
+    CHECK(bsk_phy_lines(true), "the lines driven");
     from = g_bench.n;
     bsk_phy_body_cs(true);
     bench_run_for(3 * MS);
     CHECK(bench_count_kind(from, BSK_PHY_LENS_CS) == 1 && BENCH_EV(g_bench.n - 1).level,
-          "témoin, lignes pilotées : BODY_CS haute 3 ms, LENS_CS levée");
+          "control, lines driven: BODY_CS high 3 ms, LENS_CS raised");
     bsk_phy_body_cs(false);
     bench_run_for(3 * MS);
-    CHECK(bsk_phy_lines(false), "la poignée de main faite, les lignes relâchées");
+    CHECK(bsk_phy_lines(false), "the handshake done, the lines released");
     from = g_bench.n;
-    CHECK(bsk_phy_send(&f) == E_OK, "le 0x07 émis lignes relâchées : E_OK, la carte ne sait pas que rien ne part");
+    CHECK(bsk_phy_send(&f) == E_OK, "the 0x07 sent with lines released: E_OK, the board does not know nothing goes out");
     bench_run_for(50 * MS);
-    CHECK(g_bench.n == from, "rien n'arrive au 135 : ni LENS_CS levée, ni réponse");
-    CHECK(bsk_phy_lines(true) && bsk_phy_send(&f) == E_OK, "les lignes pilotées de nouveau, le même 0x07");
+    CHECK(g_bench.n == from, "nothing reaches the 135: neither LENS_CS raised, nor reply");
+    CHECK(bsk_phy_lines(true) && bsk_phy_send(&f) == E_OK, "the lines driven again, the same 0x07");
     bench_run_for(50 * MS);
-    CHECK(bench_count(from, 0x07) == 1, "le 0x07 est servi (full:12)");
+    CHECK(bench_count(from, 0x07) == 1, "the 0x07 is served (full:12)");
 }
 
-/* ─────────────────────────── une trame perdue ou fausse ─────────────────────────── */
+/* ─────────────────────────── a lost or corrupt frame ─────────────────────────── */
 
-static phy_sim_fate_t fate_07;          /* ce qui arrive aux trames 0x07 dans le sens `fate_to_lens` */
+static phy_sim_fate_t fate_07;          /* what happens to the 0x07 frames in the `fate_to_lens` direction */
 static bool fate_to_lens;
-static unsigned fate_asked;             /* trames 0x07 présentées au crochet dans ce sens */
+static unsigned fate_asked;             /* 0x07 frames presented to the hook in that direction */
 
 static phy_sim_fate_t fault_07(bool to_lens, const bsk_frame_t *f)
 {
@@ -495,7 +505,7 @@ static phy_sim_fate_t fault_07(bool to_lens, const bsk_frame_t *f)
     return fate_07;
 }
 
-/* Le 0x07 demandé, 50 ms joués : l'instant de la réponse rendue (0 sans elle) et la réponse, dans `r`. */
+/* The 0x07 requested, 50 ms played: the time of the returned reply (0 without one) and the reply, in `r`. */
 static uint64_t ask_07(bsk_frame_t *r, size_t *from)
 {
     *from = g_bench.n;
@@ -509,20 +519,24 @@ static uint64_t ask_07(bsk_frame_t *r, size_t *from)
     return 0;
 }
 
+/* A frame lost or corrupted on the wire reaches the layer above only as the board's reception shows it: lost toward
+ * the lens, bsk_phy_send still returns E_OK and no reply comes; a lost reply leaves only its LENS_CS edges; a
+ * corrupt reply comes up as an E_FRAMING carrying its bytes, never as a frame (phy_sim_fault, sim/phy_sim.h). */
 static void t_fault(void)
 {
-    bsk_frame_t r, r2;
+    /* r is re-encoded below whatever the control found: empty, not undefined, when the reply never came up. */
+    bsk_frame_t r = {0}, r2;
     size_t from;
     uint64_t t;
     uint8_t b[BSK_FRAME_MAX];
     size_t n;
-    printf("une trame perdue sur le fil, ou reçue fausse (phy_sim_fault)\n");
+    printf("a frame lost on the wire, or received wrong (phy_sim_fault)\n");
 
     power_and_handshake();
     t = ask_07(&r, &from);
-    CHECK(t > 0 && bench_count_kind(from, BSK_PHY_ERROR) == 0, "témoin, sans crochet : la réponse au 0x07 remonte");
+    CHECK(t > 0 && bench_count_kind(from, BSK_PHY_ERROR) == 0, "control, without hook: the reply to the 0x07 comes up");
 
-    power_and_handshake();                  /* vers l'objectif : perdue, la carte n'en sait rien */
+    power_and_handshake();                  /* to the lens: lost, the board knows nothing of it */
     phy_sim_fault(fault_07);
     fate_to_lens = true;
     fate_07 = PHY_SIM_LOSE;
@@ -531,9 +545,9 @@ static void t_fault(void)
         bsk_frame_t f = {.cls = 2, .seq = 0, .len = sizeof Q07};
         memcpy(f.msg, Q07, sizeof Q07);
         from = g_bench.n;
-        CHECK(bsk_phy_send(&f) == E_OK, "vers l'objectif, perdue : bsk_phy_send rend E_OK");
+        CHECK(bsk_phy_send(&f) == E_OK, "toward the lens, lost: bsk_phy_send returns E_OK");
         bench_run_for(50 * MS);
-        CHECK(fate_asked == 1 && g_bench.n == from, "… rien n'arrive à l'objectif : ni LENS_CS, ni réponse, ni erreur");
+        CHECK(fate_asked == 1 && g_bench.n == from, "… nothing reaches the lens: neither LENS_CS, nor reply, nor error");
     }
     fate_07 = PHY_SIM_GARBLE;
     bench_run_for(50 * MS);
@@ -541,43 +555,43 @@ static void t_fault(void)
     bench_send(2, Q07, sizeof Q07);
     bench_run_for(50 * MS);
     CHECK(fate_asked == 2 && bench_count(from, 0x07) == 0 && bench_count_kind(from, BSK_PHY_ERROR) == 0,
-          "vers l'objectif, fausse : prise comme perdue");
+          "toward the lens, wrong: taken as lost");
     fate_07 = PHY_SIM_PASS;
-    CHECK(ask_07(&r2, &from) > 0 && fate_asked == 3, "vers l'objectif : la suivante passe, et reçoit sa réponse");
+    CHECK(ask_07(&r2, &from) > 0 && fate_asked == 3, "toward the lens: the next one passes, and gets its reply");
 
-    power_and_handshake();                  /* depuis l'objectif : perdue, rien ne remonte */
+    power_and_handshake();                  /* from the lens: lost, nothing comes up */
     phy_sim_fault(fault_07);
     fate_to_lens = false;
     fate_07 = PHY_SIM_LOSE;
     fate_asked = 0;
     CHECK(ask_07(&r2, &from) == 0 && fate_asked == 1 && bench_count_kind(from, BSK_PHY_ERROR) == 0 &&
               bench_count_kind(from, BSK_PHY_LENS_CS) == 2,
-          "depuis l'objectif, perdue : ni trame ni erreur, l'objectif a bien émis (LENS_CS levée puis rabaissée)");
+          "from the lens, lost: neither frame nor error, the lens did send (LENS_CS raised then lowered again)");
 
-    power_and_handshake();                  /* depuis l'objectif : fausse, un E_FRAMING à sa place, ses octets */
+    power_and_handshake();                  /* from the lens: corrupt, an E_FRAMING in its place, its bytes */
     phy_sim_fault(fault_07);
     fate_07 = PHY_SIM_GARBLE;
     fate_asked = 0;
-    CHECK(ask_07(&r2, &from) == 0 && fate_asked == 1, "depuis l'objectif, fausse : la trame ne remonte pas");
-    n = fr_encode(r.cls, r.seq, r.msg, r.len, b, sizeof b);
+    CHECK(ask_07(&r2, &from) == 0 && fate_asked == 1, "from the lens, wrong: the frame does not come up");
+    n = fr_encode(r.cls, r.seq, r.msg, r.len, b);
     {
         size_t k;
         for (k = from; k < g_bench.n && BENCH_EV(k).kind != BSK_PHY_ERROR; k++) {}
         CHECK(bench_count_kind(from, BSK_PHY_ERROR) == 1 && k < g_bench.n && BENCH_EV(k).err == E_FRAMING &&
                   BENCH_EV(k).t == t && raw_is((unsigned)n, (unsigned)n, b),
-              "… un E_FRAMING à sa place, à l'instant où elle aurait remonté (%llu µs), qui porte ses %zu octets",
+              "… an E_FRAMING in its place, at the instant it would have come up (%llu µs), carrying its %zu bytes",
               (unsigned long long)t, n);
     }
     phy_sim_fault(NULL);
-    CHECK(ask_07(&r2, &from) > 0, "sans crochet : la réponse suivante remonte");
+    CHECK(ask_07(&r2, &from) > 0, "without hook: the next reply comes up");
 }
 
-/* ─────────────────────────── émissions injectées ─────────────────────────── */
+/* ─────────────────────────── injected transmissions ─────────────────────────── */
 
-/* Un événement attendu : `v` est le type de la trame (FRAME), l'erreur (ERROR) ou le niveau (LENS_CS). */
+/* An expected event: `v` is the frame type (FRAME), the error (ERROR) or the level (LENS_CS). */
 typedef struct { bsk_phy_event_kind_t kind; uint64_t t; unsigned v; } want_t;
 
-/* Les événements notés depuis `from` sont exactement `w`, dans l'ordre, aux instants dits. */
+/* The events recorded since `from` are exactly `w`, in order, at the stated times. */
 static bool events_are(size_t from, const want_t *w, size_t n, const char *what)
 {
     bool ok = g_bench.n - from == n;
@@ -587,15 +601,15 @@ static bool events_are(size_t from, const want_t *w, size_t n, const char *what)
         ok = e->kind == w[i].kind && e->t == w[i].t && v == w[i].v;
     }
     if (!ok) {
-        printf("  %s : %zu événement(s) notés, %zu attendus\n", what, g_bench.n - from, n);
+        printf("  %s: %zu event(s) noted, %zu expected\n", what, g_bench.n - from, n);
         for (size_t i = from; i < g_bench.n; i++)
-            printf("    genre %d, t = %llu, err %d, niveau %d\n", (int)BENCH_EV(i).kind, (unsigned long long)BENCH_EV(i).t,
+            printf("    kind %d, t = %llu, err %d, level %d\n", (int)BENCH_EV(i).kind, (unsigned long long)BENCH_EV(i).t,
                    (int)BENCH_EV(i).err, (int)BENCH_EV(i).level);
     }
     return ok;
 }
 
-/* Une émission de l'objectif, injectée à l'instant courant (le faux 135 hors tension) ; rend cet instant. */
+/* A lens transmission, injected at the current time (the fake 135 unpowered); returns that time. */
 static uint64_t emit(const uint8_t *b, size_t n)
 {
     uint64_t t = phy_sim_now();
@@ -604,20 +618,24 @@ static uint64_t emit(const uint8_t *b, size_t n)
     return t;
 }
 
+/* Whatever the lens transmits, the reception (rx_t, components/phy/phy_common.h) returns only valid frames, at their
+ * last byte, and E_FRAMING reports of what it discards, the first BSK_PHY_RAW_MAX bytes kept: a frame longer than
+ * BSK_FRAME_MAX, RX_CAP bytes without a frame, bytes followed by more than RX_STALE_US of silence. LENS_CS delimits
+ * nothing: the Sony's final 55, received after LENS_CS falls, still completes its frame (include/bsk_phy.h). */
 static void t_lens_emission(void)
 {
     static uint8_t b[4100];
     size_t from, n;
     uint64_t t;
-    printf("émissions de l'objectif injectées : octets écartés, trame trop longue, 4096 écartés, le 55 du Sony après LENS_CS\n");
+    printf("lens transmissions injected: discarded bytes, frame too long, 4096 discarded, the Sony's 55 after LENS_CS\n");
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
-    phy_sim_mounted();                       /* sans lui, le verrou de XDETECT refuse les lignes */
-    CHECK(bsk_phy_lines(true), "les lignes pilotées : la réception ouverte (relâchées, rien ne remonte : t_rx_window)");
+    phy_sim_mounted();                       /* without it, the XDETECT lock refuses the lines */
+    CHECK(bsk_phy_lines(true), "the lines driven: the reception open (released, nothing comes up: t_rx_window)");
 
-    /* la réponse au 0x07 (full:12), puis 5 octets sans F0 : 48 octets, un tous les 13 µs, LENS_CS retombée
-     * 200 µs après le dernier (byte_us et lens_cs_tail_us du faux 135) ; les 5 octets rapportés quand le flux s'est tu
-     * plus de 20 ms (STALE_US) */
+    /* the reply to the 0x07 (full:12), then 5 bytes without F0: 48 bytes, one every 13 µs, LENS_CS fallen
+     * 200 µs after the last (byte_us and lens_cs_tail_us of the fake 135); the 5 bytes reported once the stream
+     * has been silent for more than 20 ms (STALE_US) */
     n = r07(b);
     memcpy(b + n, (const uint8_t[]){0x01, 0x02, 0x03, 0x04, 0x05}, 5);
     from = g_bench.n;
@@ -627,13 +645,13 @@ static void t_lens_emission(void)
                             {BSK_PHY_FRAME, t + 43 * 13, 0x07},
                             {BSK_PHY_LENS_CS, t + 48 * 13 + 200, 0},
                             {BSK_PHY_ERROR, t + 48 * 13 + STALE_US + 1, E_FRAMING}};
-        CHECK(events_are(from, w, 4, "trame puis octets invalides"),
-              "trame valide puis 5 octets invalides : LENS_CS levée, la trame à son dernier octet, LENS_CS retombée, "
-              "E_FRAMING 20 ms après le dernier octet");
+        CHECK(events_are(from, w, 4, "frame then invalid bytes"),
+              "valid frame then 5 invalid bytes: LENS_CS raised, the frame at its last byte, LENS_CS dropped, "
+              "E_FRAMING 20 ms after the last byte");
     }
-    CHECK(raw_is(5, 5, (const uint8_t[]){0x01, 0x02, 0x03, 0x04, 0x05}), "E_FRAMING : les 5 octets écartés");
+    CHECK(raw_is(5, 5, (const uint8_t[]){0x01, 0x02, 0x03, 0x04, 0x05}), "E_FRAMING: the 5 discarded bytes");
 
-    /* F0, longueur 300 (2C 01) : plus que BSK_FRAME_MAX, en 300 octets */
+    /* F0, length 300 (2C 01): more than BSK_FRAME_MAX, in 300 bytes */
     for (size_t i = 0; i < 300; i++) b[i] = (uint8_t)i;
     memcpy(b, (const uint8_t[]){0xF0, 0x2C, 0x01, 0x02, 0x00}, 5);
     from = g_bench.n;
@@ -641,31 +659,31 @@ static void t_lens_emission(void)
     {
         const want_t w[] = {{BSK_PHY_LENS_CS, t, 1}, {BSK_PHY_LENS_CS, t + 300 * 13 + 200, 0},
                             {BSK_PHY_ERROR, t + 300 * 13 + STALE_US + 1, E_FRAMING}};
-        CHECK(events_are(from, w, 3, "trame trop longue"), "trame de 300 octets : écartée, E_FRAMING 20 ms après, rien d'autre");
+        CHECK(events_are(from, w, 3, "frame too long"), "300-byte frame: discarded, E_FRAMING 20 ms later, nothing else");
     }
-    CHECK(raw_is(300, 256, b), "trame trop longue : 300 octets écartés, les 256 premiers relevés (44 omis)");
+    CHECK(raw_is(300, 256, b), "frame too long: 300 bytes discarded, the first 256 retained (44 omitted)");
 
-    /* 4100 octets sans trame : écartés, rapportés au 4096e (4096 octets écartés) ; les 4 derniers 20 ms après */
+    /* 4100 bytes without a frame: discarded, reported at the 4096th (4096 bytes discarded); the last 4 20 ms later */
     for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7);
     from = g_bench.n;
     t = emit(b, sizeof b);
     {
         const want_t w[] = {{BSK_PHY_LENS_CS, t, 1}, {BSK_PHY_ERROR, t + 4096 * 13, E_FRAMING},
                             {BSK_PHY_LENS_CS, t + 4100 * 13 + 200, 0}, {BSK_PHY_ERROR, t + 4100 * 13 + STALE_US + 1, E_FRAMING}};
-        CHECK(events_are(from, w, 4, "4096 écartés"),
-              "4100 octets : E_FRAMING au 4096e (4096 octets écartés), puis les 4 derniers 20 ms après");
+        CHECK(events_are(from, w, 4, "4096 discarded"),
+              "4100 bytes: E_FRAMING at the 4096th (4096 bytes discarded), then the last 4 20 ms later");
     }
-    CHECK(raw_is(4, 4, b + 4096), "les 4 derniers octets");
+    CHECK(raw_is(4, 4, b + 4096), "the last 4 bytes");
 
     n = r07(b);
     from = g_bench.n;
     t = emit(b, n);
     {
         const want_t w[] = {{BSK_PHY_LENS_CS, t, 1}, {BSK_PHY_FRAME, t + 43 * 13, 0x07}, {BSK_PHY_LENS_CS, t + 43 * 13 + 200, 0}};
-        CHECK(events_are(from, w, 3, "après les 4096 écartés"), "l'émission suivante remonte entière");
+        CHECK(events_are(from, w, 3, "after the 4096 discarded"), "the next transmission comes up whole");
     }
 
-    /* Le Sony : LENS_CS retombée avec son 40e octet, le 55 final après elle */
+    /* The Sony: LENS_CS fallen with its 40th byte, the final 55 after it */
     n = fr_hex(SONY01, b, 64);
     from = g_bench.n;
     t = phy_sim_now();
@@ -673,20 +691,20 @@ static void t_lens_emission(void)
     bench_run_for(100 * MS);
     {
         const want_t w[] = {{BSK_PHY_LENS_CS, t, 1}, {BSK_PHY_LENS_CS, t + 40 * 13, 0}, {BSK_PHY_FRAME, t + 41 * 13, 0x01}};
-        CHECK(events_are(from, w, 3, "le Sony"),
-              "la réponse du Sony au 0x01, son 55 reçu après la retombée de LENS_CS : la trame remonte entière, à son 55");
+        CHECK(events_are(from, w, 3, "the Sony"),
+              "the Sony's reply to the 0x01, its 55 received after LENS_CS drops: the frame comes up whole, at its 55");
         CHECK(g_bench.n - from == 3 && BENCH_EV(from + 2).frame.len == 33 && BENCH_EV(from + 2).frame.msg[32] == 0x00,
-              "ses 33 octets de message");
+              "its 33 message bytes");
     }
 }
 
-/* ─────────────────────────── la fenêtre d'écoute ─────────────────────────── */
+/* ─────────────────────────── the listening window ─────────────────────────── */
 
-/* La réception n'est ouverte que lignes pilotées (bsk_phy.h, bsk_phy_lines) : hors d'elles, un octet reçu est perdu et
- * une erreur du pilote UART n'est pas rapportée ; LENS_CS reste publiée. Ce que la réception tient quand les lignes se
- * relâchent, ou que la retombée de D2 les coupe, n'est jamais rendu, ni pris dans une trame de la fenêtre suivante. Les
- * instants attendus : un octet tous les 13 µs, LENS_CS retombée 200 µs après le dernier (byte_us et lens_cs_tail_us du
- * faux 135, hors tension). */
+/* Reception is open only with lines driven (bsk_phy.h, bsk_phy_lines): outside them, a received byte is lost and a
+ * UART driver error is not reported; LENS_CS stays published. What the reception holds when the lines are released,
+ * or when the D2 drop cuts them, is never returned, nor taken into a frame of the next window. The expected times:
+ * one byte every 13 µs, LENS_CS fallen 200 µs after the last (byte_us and lens_cs_tail_us of the fake 135,
+ * unpowered). */
 static void t_rx_window(void)
 {
     static const uint8_t junk[] = {0x01, 0x02, 0x03};
@@ -694,7 +712,7 @@ static void t_rx_window(void)
     size_t n = r07(b), from;
     uint64_t t, t2;
     long k;
-    printf("fenêtre d'écoute : la réception ouverte lignes pilotées seulement, vidée quand elles se relâchent\n");
+    printf("listening window: the reception open with lines driven only, emptied when they are released\n");
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     phy_sim_mounted();
@@ -705,17 +723,17 @@ static void t_rx_window(void)
     bench_run_for(100 * MS);
     {
         const want_t w[] = {{BSK_PHY_LENS_CS, t, 1}, {BSK_PHY_LENS_CS, t + 43 * 13 + 200, 0}};
-        CHECK(events_are(from, w, 2, "lignes au repos"),
-              "lignes au repos : la réponse au 0x07 perdue, l'E_BUS non rapportée, LENS_CS publiée");
+        CHECK(events_are(from, w, 2, "lines idle"),
+              "lines idle: the reply to the 0x07 lost, the E_BUS not reported, LENS_CS published");
     }
 
-    /* les 8 premiers octets d'une trame lignes au repos, ses 35 derniers lignes pilotées : aucune trame faite des deux ;
-     * les 35 écartés, puis la même trame entière, lue seule et juste */
+    /* the first 8 bytes of a frame with lines idle, its last 35 with lines driven: no frame made of both;
+     * the 35 discarded, then the same frame whole, read alone and correct */
     from = g_bench.n;
     t = phy_sim_now();
     phy_sim_lens_raw(b, 8);
     bench_run_for(1 * MS);
-    CHECK(bsk_phy_lines(true), "les lignes pilotées, 8 octets reçus avant");
+    CHECK(bsk_phy_lines(true), "the lines driven, 8 bytes received before");
     t2 = phy_sim_now();
     phy_sim_lens_raw(b + 8, n - 8);
     phy_sim_lens_raw(b, n);
@@ -726,28 +744,28 @@ static void t_rx_window(void)
                             {BSK_PHY_LENS_CS, t2, 1},      {BSK_PHY_LENS_CS, t2 + 35 * 13 + 200, 0},
                             {BSK_PHY_LENS_CS, t3, 1},      {BSK_PHY_ERROR, t3 + 43 * 13, E_FRAMING},
                             {BSK_PHY_FRAME, t3 + 43 * 13, 0x07}, {BSK_PHY_LENS_CS, t3 + 43 * 13 + 200, 0}};
-        CHECK(events_are(from, w, 8, "le début avant, la suite après"),
-              "8 octets avant les lignes pilotées, 35 après, la trame entière : les 35 écartés, puis la trame entière, "
-              "à son dernier octet");
+        CHECK(events_are(from, w, 8, "the start before, the rest after"),
+              "8 bytes before the lines driven, 35 after, the whole frame: the 35 discarded, then the whole frame, "
+              "at its last byte");
     }
-    CHECK(raw_is(35, 35, b + 8), "l'E_FRAMING : les 35 octets reçus lignes pilotées, aucun d'avant");
+    CHECK(raw_is(35, 35, b + 8), "the E_FRAMING: the 35 bytes received with lines driven, none from before");
     k = (long)g_bench.n - 2;
     CHECK(bench_count_kind(from, BSK_PHY_FRAME) == 1 && BENCH_EV(k).kind == BSK_PHY_FRAME && BENCH_EV(k).frame.len == 35 &&
               !memcmp(BENCH_EV(k).frame.msg, b + 5, 35),
-          "une seule trame, la réponse au 0x07 telle qu'émise");
+          "a single frame, the reply to the 0x07 as sent");
 
-    /* relâchées, ce que la réception tenait (3 octets écartés pas encore rapportés, un début de trame) n'est pas rendu */
+    /* released, what the reception held (3 discarded bytes not yet reported, a frame start) is not returned */
     memcpy(c, junk, sizeof junk);
     memcpy(c + sizeof junk, b, 8);
     phy_sim_lens_raw(c, sizeof junk + 8);
     bench_run_for(1 * MS);
     from = g_bench.n;
-    CHECK(bsk_phy_lines(false), "les lignes relâchées, 3 octets écartés et un début de trame en attente");
+    CHECK(bsk_phy_lines(false), "the lines released, 3 bytes discarded and a frame start pending");
     bench_run_for(100 * MS);
-    CHECK(g_bench.n == from, "100 ms après : rien n'est rendu (%zu événement(s))", g_bench.n - from);
+    CHECK(g_bench.n == from, "100 ms later: nothing is returned (%zu event(s))", g_bench.n - from);
 
-    /* de même à la coupure de la retombée de D2 */
-    CHECK(bsk_phy_lines(true), "les lignes pilotées de nouveau");
+    /* likewise at the cut of the D2 drop */
+    CHECK(bsk_phy_lines(true), "the lines driven again");
     phy_sim_lens_raw(c, sizeof junk + 8);
     bench_run_for(1 * MS);
     from = g_bench.n;
@@ -755,12 +773,12 @@ static void t_rx_window(void)
     phy_sim_d2(false);
     bench_run_for(100 * MS);
     CHECK(g_bench.n == from + 1 && BENCH_EV(from).kind == BSK_PHY_PRESENCE && !BENCH_EV(from).level && BENCH_EV(from).t == t,
-          "D2 retombé, la même attente : l'absence seule, rien de la réception (%zu événement(s))", g_bench.n - from);
+          "D2 dropped, the same wait: the absence alone, nothing from the reception (%zu event(s))", g_bench.n - from);
 }
 
-/* ─────────────────────────── D2 et le verrou ─────────────────────────── */
+/* ─────────────────────────── D2 and the lock ─────────────────────────── */
 
-/* Les événements BSK_PHY_PRESENCE notés depuis `from` : leur nombre, et le dernier. */
+/* The BSK_PHY_PRESENCE events recorded since `from`: their count, and the last one. */
 static size_t presence(size_t from, long *last)
 {
     size_t n = 0;
@@ -770,7 +788,7 @@ static size_t presence(size_t from, long *last)
     return n;
 }
 
-/* Les BSK_PHY_BOUNCE notés depuis `from` : leur nombre, et le dernier. */
+/* The BSK_PHY_BOUNCE events recorded since `from`: their count, and the last one. */
 static size_t bounces(size_t from, long *last)
 {
     size_t n = 0;
@@ -787,7 +805,7 @@ static bool all_rest(void)
            w->vd == PHY_SIM_REST;
 }
 
-/* Tout allumé, comme la SESSION le fait : les deux rails, la VD, les lignes. true : chaque commande acceptée. */
+/* Everything on, as SESSION does it: both rails, the VD, the lines. true: each command accepted. */
 static bool power_up(void)
 {
     bool ok = bsk_phy_rail(BSK_RAIL_LOGIC, true);
@@ -796,48 +814,52 @@ static bool power_up(void)
     return bsk_phy_lines(true) && ok;
 }
 
-/* Chaque commande qui allume refusée, et rien de changé. */
+/* Each command that turns on refused, and nothing changed. */
 static void refused_all(const char *when)
 {
-    CHECK(!bsk_phy_rail(BSK_RAIL_LOGIC, true) && all_rest(), "%s : bsk_phy_rail(logique, on) refusé, rien d'allumé", when);
-    CHECK(!bsk_phy_rail(BSK_RAIL_MOTOR, true) && all_rest(), "%s : bsk_phy_rail(moteur, on) refusé, rien d'allumé", when);
-    CHECK(!bsk_phy_lines(true) && all_rest(), "%s : bsk_phy_lines(true) refusé, lignes au repos", when);
-    CHECK(!bsk_phy_vd(60) && all_rest(), "%s : bsk_phy_vd(60) refusé, VD au repos", when);
+    CHECK(!bsk_phy_rail(BSK_RAIL_LOGIC, true) && all_rest(), "%s: bsk_phy_rail(logic, on) refused, nothing switched on", when);
+    CHECK(!bsk_phy_rail(BSK_RAIL_MOTOR, true) && all_rest(), "%s: bsk_phy_rail(motor, on) refused, nothing switched on", when);
+    CHECK(!bsk_phy_lines(true) && all_rest(), "%s: bsk_phy_lines(true) refused, lines at rest", when);
+    CHECK(!bsk_phy_vd(60) && all_rest(), "%s: bsk_phy_vd(60) refused, VD at rest", when);
     CHECK(bsk_phy_rail(BSK_RAIL_LOGIC, false) && bsk_phy_rail(BSK_RAIL_MOTOR, false) && bsk_phy_lines(false) && bsk_phy_vd(0),
-          "%s : couper, relâcher, arrêter passent", when);
+          "%s: cut, release, stop go through", when);
 }
 
-/* L'objectif inséré et confirmé, présence lue ; tout allumé. */
+/* The lens inserted and confirmed, presence read; everything on. */
 static void inserted(void)
 {
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     phy_sim_d2(true);
     bench_run_for(300 * MS);
-    CHECK(power_up(), "insertion confirmée : rails, VD et lignes acceptés");
+    CHECK(power_up(), "insertion confirmed: rails, VD and lines accepted");
 }
 
+/* XDETECT (D2) is the last contact made: while the lens slides in, the other contacts touch the neighbouring pads.
+ * The lock therefore refuses rails, driven lines and VD until D2 has held 300 ms with no edge, the wait restarting
+ * at each bounce (7_Docs/E-Mount/protocol.md § 1.5; head of include/bsk_phy.h; D2_DEBOUNCE_US in
+ * components/phy/phy_common.h). */
 static void t_presence(void)
 {
     size_t from;
     long last;
     uint64_t t;
-    printf("D2 : insertion après 300 ms d'anti-rebond (v1, control.c:256) ; avant, le verrou refuse tout\n");
+    printf("D2: insertion after 300 ms of debounce (v1, control.c:256); before, the lock refuses everything\n");
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     bench_run_for(1000 * MS);
-    CHECK(presence(0, &last) == 0, "D2 absent depuis le démarrage : rien ne remonte");
-    refused_all("absent depuis le démarrage");
+    CHECK(presence(0, &last) == 0, "D2 absent since boot: nothing is reported");
+    refused_all("absent since boot");
 
     t = phy_sim_now();
     phy_sim_d2(true);
     bench_run(t + 300 * MS - 1);
-    CHECK(presence(0, &last) == 0, "présent depuis 300 ms moins 1 µs : rien encore");
-    refused_all("présent depuis 300 ms moins 1 µs");
+    CHECK(presence(0, &last) == 0, "present for 300 ms minus 1 µs: nothing yet");
+    refused_all("present for 300 ms minus 1 µs");
     bench_run_for(1000 * MS);
     CHECK(presence(0, &last) == 1 && BENCH_EV(last).level && BENCH_EV(last).t == t + 300 * MS,
-          "présent tenu 300 ms : une présence, à 300 ms");
-    CHECK(power_up() && !all_rest(), "insertion confirmée : le verrou est levé, tout s'allume");
+          "present held 300 ms: a presence, at 300 ms");
+    CHECK(power_up() && !all_rest(), "insertion confirmed: the lock is lifted, everything switches on");
 
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
@@ -848,65 +870,65 @@ static void t_presence(void)
     t = phy_sim_now();
     phy_sim_d2(true);
     bench_run(t + 300 * MS - 1);
-    CHECK(presence(0, &last) == 0, "branchement qui rebondit : rien, 300 ms moins 1 µs après le dernier rebond");
-    refused_all("branchement qui rebondit, 300 ms moins 1 µs après le dernier rebond");
+    CHECK(presence(0, &last) == 0, "bouncing plug-in: nothing, 300 ms minus 1 µs after the last bounce");
+    refused_all("bouncing plug-in, 300 ms minus 1 µs after the last bounce");
     bench_run_for(1000 * MS);
     CHECK(presence(0, &last) == 1 && BENCH_EV(last).level && BENCH_EV(last).t == t + 300 * MS,
-          "branchement qui rebondit : une présence, 300 ms après le dernier rebond, aucune absence");
+          "bouncing plug-in: a presence, 300 ms after the last bounce, no absence");
 
     from = g_bench.n;
     phy_sim_d2(false);
     bench_run_for(100 * MS);
     phy_sim_d2(true);
     bench_run_for(100 * MS);
-    CHECK(presence(from, &last) == 1 && !BENCH_EV(last).level, "une retombée brève après l'insertion : une absence");
-    refused_all("100 ms après le retour du contact");
+    CHECK(presence(from, &last) == 1 && !BENCH_EV(last).level, "a brief drop after the insertion: an absence");
+    refused_all("100 ms after the contact returns");
     t = phy_sim_now() - 100 * MS;
     bench_run_for(1000 * MS);
     CHECK(presence(from, &last) == 2 && BENCH_EV(last).level && BENCH_EV(last).t == t + 300 * MS,
-          "puis une présence 300 ms après le retour du contact");
+          "then a presence 300 ms after the contact returns");
 }
 
-/* La retombée tenue coupe tout 2 ms après son premier front, pas avant, dans la PHY même, et remonte à cet instant, hors de
- * la file. */
+/* The sustained drop cuts everything 2 ms after its first edge, not before, in the PHY itself, and comes up at that
+ * time, outside the queue. */
 static void t_drop(void)
 {
     size_t from, sent0;
     long last;
     uint64_t t;
-    printf("D2 retombe et reste absent : coupure 2 ms après, pas avant ; l'absence à cet instant\n");
+    printf("D2 drops and stays absent: cut 2 ms later, not before; the absence at that instant\n");
     inserted();
-    bench_loop(true);                                /* la paire 0x03/0x04 part à chaque front de VD : elle les compte */
+    bench_loop(true);                                /* the 0x03/0x04 pair goes out at each VD edge: it counts them */
     bench_run_for(100 * MS);
-    CHECK(!all_rest() && g_bench.n_sent > 0, "avant : tout allumé, la VD tourne");
+    CHECK(!all_rest() && g_bench.n_sent > 0, "before: everything on, the VD running");
     t = phy_sim_now();
     from = g_bench.n;
     phy_sim_d2(false);
-    CHECK(!all_rest(), "dans l'appel même : rien de coupé, l'échéance de 2 ms est armée");
+    CHECK(!all_rest(), "within the call itself: nothing cut, the 2 ms deadline is armed");
     bench_run(t + DROP - 1);
-    CHECK(!all_rest() && presence(from, &last) == 0, "2 ms moins 1 µs après la retombée : rien de coupé, aucune absence");
+    CHECK(!all_rest() && presence(from, &last) == 0, "2 ms minus 1 µs after the drop: nothing cut, no absence");
     phy_sim_run(t + DROP);
-    CHECK(all_rest(), "à 2 ms, dans la PHY même, avant tout bsk_phy_poll : rails coupés, TXD, BODY_CS et VD au repos");
+    CHECK(all_rest(), "at 2 ms, within the PHY itself, before any bsk_phy_poll: rails cut, TXD, BODY_CS and VD at rest");
     bench_run(t + DROP);
     CHECK(presence(from, &last) == 1 && !BENCH_EV(last).level && BENCH_EV(last).t == t + DROP,
-          "l'absence remonte, une, à l'instant de la coupure : 2 ms après la retombée");
-    CHECK(bounces(from, &last) == 0, "aucun rebond rapporté");
+          "the absence is reported, one, at the instant of the cut: 2 ms after the drop");
+    CHECK(bounces(from, &last) == 0, "no bounce reported");
     from = g_bench.n;
     sent0 = g_bench.n_sent;
     bench_run_for(1000 * MS);
-    CHECK(presence(from, &last) == 0, "rien d'autre en 1 s");
-    CHECK(g_bench.n_sent == sent0, "plus aucun front de VD");
-    refused_all("1 s après la retombée");
+    CHECK(presence(from, &last) == 0, "nothing else in 1 s");
+    CHECK(g_bench.n_sent == sent0, "no VD edge any more");
+    refused_all("1 s after the drop");
 }
 
-/* 2 ms comptées du premier front de retombée ; D2 revenu à l'échéance, rien ; un front pendant les 2 ms ne
- * relance pas l'échéance. Instants exacts, sur l'horloge simulée. */
+/* 2 ms counted from the first drop edge; D2 back at the deadline, nothing; an edge during the 2 ms does not
+ * restart the deadline. Exact times, on the simulated clock. */
 static void t_debounce(void)
 {
     size_t from;
     long last;
     uint64_t t;
-    printf("D2 : 2 ms d'anti-rebond sur la retombée, comptées du premier front\n");
+    printf("D2: 2 ms of debounce on the drop, counted from the first edge\n");
     inserted();
     from = g_bench.n;
     t = phy_sim_now();
@@ -914,17 +936,17 @@ static void t_debounce(void)
     bench_run(t + 1 * MS);
     phy_sim_d2(true);
     bench_run(t + DROP);
-    CHECK(!all_rest() && presence(from, &last) == 0, "absent 1 ms puis revenu : à l'échéance, rien de coupé, aucune présence");
-    CHECK(bounces(from, &last) == 1 && BENCH_EV(last).t == t + DROP, "un rebond rapporté, à l'échéance, 2 ms après la retombée");
+    CHECK(!all_rest() && presence(from, &last) == 0, "absent 1 ms then back: at the deadline, nothing cut, no presence");
+    CHECK(bounces(from, &last) == 1 && BENCH_EV(last).t == t + DROP, "a bounce reported, at the deadline, 2 ms after the drop");
     bench_run_for(1000 * MS);
     CHECK(!all_rest() && presence(from, &last) == 0 && bounces(from, &last) == 1,
-          "1 s après ce rebond : rien de coupé, aucune présence, un seul rebond");
-    CHECK(power_up(), "le verrou n'a pas été posé : chaque commande est acceptée");
+          "1 s after this bounce: nothing cut, no presence, a single bounce");
+    CHECK(power_up(), "the lock was not set: every command is accepted");
 
     inserted();
     from = g_bench.n;
     t = phy_sim_now();
-    phy_sim_d2(false);                               /* fronts de retombée à 0, 600, 1100 et 1600 µs */
+    phy_sim_d2(false);                               /* drop edges at 0, 600, 1100 and 1600 µs */
     for (unsigned k = 1; k <= 3; k++) {
         bench_run(t + k * 500u);
         phy_sim_d2(true);
@@ -932,17 +954,17 @@ static void t_debounce(void)
         phy_sim_d2(false);
     }
     bench_run(t + DROP - 1);
-    CHECK(!all_rest() && presence(from, &last) == 0, "quatre fronts, absent : 2 ms moins 1 µs après le premier, rien");
+    CHECK(!all_rest() && presence(from, &last) == 0, "four edges, absent: 2 ms minus 1 µs after the first, nothing");
     bench_run(t + DROP);
     CHECK(all_rest() && presence(from, &last) == 1 && !BENCH_EV(last).level && BENCH_EV(last).t == t + DROP,
-          "à 2 ms du premier front, pas du dernier : coupé, l'absence à cet instant");
-    CHECK(bounces(from, &last) == 0, "absent à l'échéance : aucun rebond rapporté");
-    refused_all("après des fronts multiples, absent à l'échéance");
+          "at 2 ms from the first edge, not the last: cut, the absence at that instant");
+    CHECK(bounces(from, &last) == 0, "absent at the deadline: no bounce reported");
+    refused_all("after multiple edges, absent at the deadline");
 
     inserted();
     from = g_bench.n;
     t = phy_sim_now();
-    phy_sim_d2(false);                               /* 0 : absent ; 500 : revenu ; 800 : absent ; 1200 : revenu */
+    phy_sim_d2(false);                               /* 0: absent; 500: back; 800: absent; 1200: back */
     bench_run(t + 500);
     phy_sim_d2(true);
     bench_run(t + 800);
@@ -950,104 +972,104 @@ static void t_debounce(void)
     bench_run(t + 1200);
     phy_sim_d2(true);
     bench_run(t + 3 * MS);
-    CHECK(!all_rest() && presence(from, &last) == 0, "fronts multiples, revenu à l'échéance : rien de coupé, aucune présence");
-    CHECK(bounces(from, &last) == 1 && BENCH_EV(last).t == t + DROP, "un rebond, un seul, à 2 ms du premier front");
-    phy_sim_d2(false);                               /* après l'échéance : une nouvelle retombée, une nouvelle échéance */
+    CHECK(!all_rest() && presence(from, &last) == 0, "multiple edges, back at the deadline: nothing cut, no presence");
+    CHECK(bounces(from, &last) == 1 && BENCH_EV(last).t == t + DROP, "a bounce, a single one, at 2 ms from the first edge");
+    phy_sim_d2(false);                               /* after the deadline: a new drop, a new deadline */
     bench_run(t + 3 * MS + DROP - 1);
-    CHECK(!all_rest() && presence(from, &last) == 0, "une retombée après l'échéance : 2 ms moins 1 µs après elle, rien");
+    CHECK(!all_rest() && presence(from, &last) == 0, "a drop after the deadline: 2 ms minus 1 µs after it, nothing");
     bench_run(t + 3 * MS + DROP);
     CHECK(all_rest() && presence(from, &last) == 1 && !BENCH_EV(last).level && BENCH_EV(last).t == t + 3 * MS + DROP,
-          "à 2 ms d'elle : coupé, l'absence");
-    CHECK(bounces(from, &last) == 1, "et pas d'autre rebond");
+          "at 2 ms from it: cut, the absence");
+    CHECK(bounces(from, &last) == 1, "and no other bounce");
 }
 
-/* Pas de rallumage sans nouvelle insertion confirmée. */
+/* No power back on without a new confirmed insertion. */
 static void t_lock(void)
 {
     size_t from;
     long last;
-    printf("verrou : aucune commande n'allume tant que D2 est absent, ni avant l'insertion confirmée\n");
+    printf("lock: no command switches on while D2 is absent, nor before the confirmed insertion\n");
     inserted();
     phy_sim_d2(false);
     from = g_bench.n;
     bench_run_for(5000 * MS);
-    refused_all("5 s après la retombée");
+    refused_all("5 s after the drop");
     phy_sim_d2(true);
     bench_run_for(299 * MS);
-    refused_all("D2 revenu depuis 299 ms");
+    refused_all("D2 back for 299 ms");
     phy_sim_d2(false);
     bench_run_for(1000 * MS);
-    CHECK(presence(from, &last) == 1 && !BENCH_EV(last).level, "un retour de 299 ms : aucune présence, une seule absence");
-    refused_all("après un retour de 299 ms");
+    CHECK(presence(from, &last) == 1 && !BENCH_EV(last).level, "a 299 ms return: no presence, a single absence");
+    refused_all("after a 299 ms return");
     phy_sim_d2(true);
     bench_run_for(300 * MS);
-    CHECK(presence(from, &last) == 2 && BENCH_EV(last).level, "une insertion tenue 300 ms : la présence");
-    CHECK(power_up() && !all_rest(), "puis tout s'allume de nouveau");
+    CHECK(presence(from, &last) == 2 && BENCH_EV(last).level, "an insertion held 300 ms: the presence");
+    CHECK(power_up() && !all_rest(), "then everything switches on again");
 }
 
-/* La présence de la carte (components/phy/phy.c), jouée sur pres_t seule : la tâche lit D2 toutes les 5 ms, l'interruption
- * prend la retombée. Un rebond lu par la tâche juste après la retombée ne lève pas le verrou : l'anti-rebond repart. */
+/* The board's presence (components/phy/phy.c), played on pres_t alone: the task reads D2 every 5 ms, the interrupt
+ * catches the drop. A bounce read by the task just after the drop does not lift the lock: the debounce restarts. */
 static void t_pres_task(void)
 {
     pres_t p = {0};
     bsk_phy_event_t e;
     uint64_t t;
     bool open = false;
-    printf("la présence de la carte : lectures de 5 ms, la retombée par interruption, un rebond après elle\n");
+    printf("presence on the board: 5 ms reads, the drop by interrupt, a bounce after it\n");
     for (t = 0; t < 300 * MS; t += 5 * MS) (void)pres_sample(&p, true, t);
-    CHECK(!p.present, "présent lu de 0 à 295 ms : pas encore");
-    CHECK(pres_sample(&p, true, 300 * MS) && p.present, "la lecture de 300 ms confirme l'insertion");
-    CHECK(pres_next(&p, UINT64_MAX, &e) && e.kind == BSK_PHY_PRESENCE && e.u.present && e.t_us == 300 * MS, "rendue, à 300 ms");
+    CHECK(!p.present, "present read from 0 to 295 ms: not yet");
+    CHECK(pres_sample(&p, true, 300 * MS) && p.present, "the 300 ms read confirms the insertion");
+    CHECK(pres_next(&p, UINT64_MAX, &e) && e.kind == BSK_PHY_PRESENCE && e.u.present && e.t_us == 300 * MS, "returned, at 300 ms");
     pres_drop(&p, 1000 * MS + 1);
-    CHECK(!p.present, "la retombée pose le verrou");
+    CHECK(!p.present, "the drop sets the lock");
     for (t = 1005 * MS; t < 1305 * MS; t += 5 * MS) open = pres_sample(&p, true, t) || open || p.present;
-    CHECK(!open, "présent relu dès 4 ms après la retombée (un rebond), 295 ms durant : le verrou tient");
-    CHECK(pres_sample(&p, true, 1305 * MS) && p.present, "300 ms de lectures « présent » : l'insertion");
-    CHECK(pres_next(&p, UINT64_MAX, &e) && !e.u.present && e.t_us == 1000 * MS + 1, "rendues : l'absence, à l'instant de la retombée décidée");
+    CHECK(!open, "present read again from 4 ms after the drop (a bounce), for 295 ms: the lock holds");
+    CHECK(pres_sample(&p, true, 1305 * MS) && p.present, "300 ms of 'present' reads: the insertion");
+    CHECK(pres_next(&p, UINT64_MAX, &e) && !e.u.present && e.t_us == 1000 * MS + 1, "returned: the absence, at the instant of the decided drop");
     CHECK(pres_next(&p, UINT64_MAX, &e) && e.u.present && e.t_us == 1305 * MS && !pres_next(&p, UINT64_MAX, &e),
-          "puis la présence, et rien d'autre");
+          "then the presence, and nothing else");
 
-    /* Les gestes de detect_isr et drop_expire : un front de retombée objectif présent arme l'échéance,
-     * les suivants non ; elle relit D2. */
-    CHECK(pres_edge(&p, 2000 * MS) == PRES_ARM && p.present, "présent, un front de retombée : l'échéance armée, rien d'autre");
-    CHECK(pres_edge(&p, 2000 * MS + 700) == PRES_WAIT && p.present, "un autre front avant elle : rien, elle n'est pas relancée");
-    (void)pres_sample(&p, false, 2000 * MS + 1000);   /* la tâche lit « absent » pendant les 2 ms */
+    /* The steps of detect_isr and drop_expire: a drop edge with the lens present arms the deadline,
+     * the following ones do not; it rereads D2. */
+    CHECK(pres_edge(&p, 2000 * MS) == PRES_ARM && p.present, "present, a drop edge: the deadline armed, nothing else");
+    CHECK(pres_edge(&p, 2000 * MS + 700) == PRES_WAIT && p.present, "another edge before it: nothing, it is not restarted");
+    (void)pres_sample(&p, false, 2000 * MS + 1000);   /* the task reads "absent" during the 2 ms */
     (void)pres_sample(&p, true, 2000 * MS + 1500);
     CHECK(!pres_expire(&p, false, 2000 * MS + DROP) && p.present && !pres_next(&p, UINT64_MAX, &e),
-          "à l'échéance, D2 revenu : un rebond, le verrou levé, rien à rendre");
-    CHECK(pres_edge(&p, 2100 * MS) == PRES_ARM, "un front après l'échéance : une nouvelle échéance armée");
-    CHECK(pres_expire(&p, true, 2100 * MS + DROP) && !p.present, "à elle, D2 absent : la coupure, le verrou posé");
+          "at the deadline, D2 back: a bounce, the lock lifted, nothing to return");
+    CHECK(pres_edge(&p, 2100 * MS) == PRES_ARM, "an edge after the deadline: a new deadline armed");
+    CHECK(pres_expire(&p, true, 2100 * MS + DROP) && !p.present, "at it, D2 absent: the cut, the lock set");
     CHECK(pres_next(&p, UINT64_MAX, &e) && !e.u.present && e.t_us == 2100 * MS + DROP && !pres_next(&p, UINT64_MAX, &e),
-          "l'absence rendue, à l'instant de l'échéance, une seule");
-    (void)pres_sample(&p, true, 2150 * MS);          /* une insertion commence */
+          "the absence returned, at the instant of the deadline, a single one");
+    (void)pres_sample(&p, true, 2150 * MS);          /* an insertion begins */
     CHECK(pres_edge(&p, 2200 * MS) == PRES_CUT && !p.present && !pres_next(&p, UINT64_MAX, &e),
-          "objectif absent, un front de retombée : la coupure tout de suite, sans échéance, rien de plus à rendre");
+          "lens absent, a drop edge: the cut at once, without deadline, nothing more to return");
     CHECK(!pres_sample(&p, true, 2450 * MS) && !pres_sample(&p, true, 2749 * MS) && pres_sample(&p, true, 2750 * MS),
-          "l'anti-rebond de l'insertion repart de ce front : 300 ms depuis la lecture « présent » qui le suit");
+          "the insertion debounce restarts from this edge: 300 ms from the 'present' read that follows it");
 }
 
-/* La présence n'est jamais perdue : ni par une file pleine, ni par une couche qui ne lit pas. */
+/* Presence is never lost: neither through a full queue, nor through a layer that does not read. */
 static void t_presence_kept(void)
 {
     bsk_phy_event_t e;
     size_t n_bus = 0, n_fault = 0, n_pres = 0;
     bool first = false, alt = true, last = true;
     uint64_t t1, t2;
-    printf("présence : jamais perdue par la file pleine, rendue à son rang, alternée\n");
-    /* La file remplie derrière la retombée par les changements du FAULT d'un rail, qui y passent à toute heure : la
-     * coupure ferme la réception (bsk_phy.h, bsk_phy_lines), une E_BUS n'y entre plus. Celle d'avant, lignes pilotées, y
-     * est. */
+    printf("presence: never lost to a full queue, returned in its place, alternating\n");
+    /* The queue filled behind the drop by the changes of a rail's FAULT, which pass through it at any time: the
+     * cut closes the reception (bsk_phy.h, bsk_phy_lines), and an E_BUS after it does not enter it. The one before,
+     * lines driven, is in it. */
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     phy_sim_mounted();
     (void)bsk_phy_lines(true);
     t1 = phy_sim_now();
-    phy_sim_bus_error();                             /* en file, avant la retombée */
+    phy_sim_bus_error();                             /* queued, before the drop */
     phy_sim_run(t1 + 1 * MS);
     t2 = phy_sim_now() + DROP;
     phy_sim_d2(false);
-    phy_sim_run(t2);                                 /* la retombée décidée */
-    for (int i = 0; i < 1100; i++) phy_sim_rail_fault(BSK_RAIL_MOTOR, i % 2 == 0);   /* EV_CAP = 1024 : la file déborde */
+    phy_sim_run(t2);                                 /* the drop decided */
+    for (int i = 0; i < 1100; i++) phy_sim_rail_fault(BSK_RAIL_MOTOR, i % 2 == 0);   /* EV_CAP = 1024: queue overflows */
     while (bsk_phy_poll(&e)) {
         if (e.kind == BSK_PHY_ERROR) n_bus++;
         if (e.kind == BSK_PHY_FAULT) n_fault++;
@@ -1056,9 +1078,9 @@ static void t_presence_kept(void)
             n_pres++;
         }
     }
-    CHECK(n_pres == 1 && first, "file débordée derrière la retombée : l'absence est rendue, une fois, à son instant");
+    CHECK(n_pres == 1 && first, "queue overflowed behind the drop: the absence is returned, once, at its instant");
     CHECK(n_bus == 0 && n_fault == 1024,
-          "la file a jeté les plus anciens événements, dont l'E_BUS d'avant la retombée (%zu E_BUS, %zu FAULT)", n_bus, n_fault);
+          "the queue dropped the oldest events, including the E_BUS from before the drop (%zu E_BUS, %zu FAULT)", n_bus, n_fault);
 
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
@@ -1068,21 +1090,21 @@ static void t_presence_kept(void)
     phy_sim_bus_error();
     phy_sim_run(t1 + 1 * MS);
     phy_sim_d2(false);
-    phy_sim_run(t1 + 4 * MS);                        /* la retombée décidée à 3 ms */
+    phy_sim_run(t1 + 4 * MS);                        /* the drop decided at 3 ms */
     phy_sim_rail_fault(BSK_RAIL_MOTOR, true);
-    CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_ERROR && e.t_us == t1, "dans l'ordre des instants : l'E_BUS d'avant");
+    CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_ERROR && e.t_us == t1, "in time order: the E_BUS from before");
     CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_PRESENCE && !e.u.present && e.t_us == t1 + 1 * MS + DROP,
-          "puis l'absence");
-    CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_FAULT && e.t_us == t1 + 4 * MS, "puis le FAULT d'après");
+          "then the absence");
+    CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_FAULT && e.t_us == t1 + 4 * MS, "then the FAULT from after");
 
-    /* Rien n'est lu : présent lu, retombée, insertion confirmée, retombée, insertion confirmée, retombée. */
+    /* Nothing is read: present read, drop, insertion confirmed, drop, insertion confirmed, drop. */
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     phy_sim_mounted();
     t1 = phy_sim_now();
     phy_sim_d2(false);
     for (int k = 0; k < 2; k++) {
-        phy_sim_run(phy_sim_now() + DROP);     /* chaque retombée décidée */
+        phy_sim_run(phy_sim_now() + DROP);     /* each drop decided */
         phy_sim_d2(true);
         phy_sim_run(phy_sim_now() + 300 * MS);
         phy_sim_d2(false);
@@ -1091,25 +1113,25 @@ static void t_presence_kept(void)
     n_pres = 0;
     while (bsk_phy_poll(&e))
         if (e.kind == BSK_PHY_PRESENCE) { n_pres++; last = e.u.present; if (n_pres == 1) first = e.t_us == t1 + DROP; }
-    CHECK(n_pres == 1 && !last && first, "trois retombées et deux insertions jamais lues : une absence, la première");
+    CHECK(n_pres == 1 && !last && first, "three drops and two insertions never read: one absence, the first");
 
     l135_init(&L, &P);
     bench_init(lens_sim_135(&L), T0);
     phy_sim_mounted();
     phy_sim_d2(false);
-    phy_sim_run(phy_sim_now() + DROP);         /* la retombée décidée */
+    phy_sim_run(phy_sim_now() + DROP);         /* the drop decided */
     phy_sim_d2(true);
     phy_sim_run(phy_sim_now() + 300 * MS);
     n_pres = 0;
     last = false;
     while (bsk_phy_poll(&e))
         if (e.kind == BSK_PHY_PRESENCE) { alt = alt && e.u.present == (n_pres % 2 == 1); n_pres++; last = e.u.present; }
-    CHECK(n_pres == 2 && alt && last, "une retombée puis une insertion jamais lues : l'absence, puis la présence");
+    CHECK(n_pres == 2 && alt && last, "a drop then an insertion never read: the absence, then the presence");
 }
 
-/* Les FAULT des rails (bsk_phy.h, BSK_PHY_FAULT) : fault_edge (phy_common.h), la prise de l'interruption de la carte, sur
- * les quatre cas de la parité ; puis la PHY simulée qui la joue (phy_sim_rail_fault) : les événements, leur instant,
- * l'état commandé du rail (allumé, coupé, coupé par le verrou de XDETECT), les compteurs. Attendus écrits à la main. */
+/* The rail FAULTs (bsk_phy.h, BSK_PHY_FAULT): fault_edge (phy_common.h), the board's interrupt catch, on the four
+ * parity cases; then the simulated PHY that plays it (phy_sim_rail_fault): the events, their time, the commanded
+ * state of the rail (on, off, cut by the XDETECT lock), the counters. Expected values written by hand. */
 static bool next_fault(bsk_rail_t rail, bool active, bool on, uint64_t t)
 {
     bsk_phy_event_t e;
@@ -1117,70 +1139,73 @@ static bool next_fault(bsk_rail_t rail, bool active, bool on, uint64_t t)
            e.u.fault.on == on && e.t_us == t;
 }
 
+/* A rail FAULT# is a diagnostic, never a cut: each activation is counted even when it ends before the catch reads
+ * it, and each report carries the commanded state of its rail at that instant (include/bsk_phy.h, BSK_PHY_FAULT;
+ * fault_edge, components/phy/phy_common.h). */
 static void t_rail_fault(void)
 {
     fault_t f = {0};
     bsk_phy_event_t e;
     bsk_phy_stats_t st;
     uint64_t t;
-    printf("FAULT des rails : la prise de l'interruption (fault_edge), puis la PHY simulée\n");
-    CHECK(fault_edge(&f, true) == FAULT_ON && f.active && f.n == 1, "inactif, relu actif : activé, compté (1)");
-    CHECK(fault_edge(&f, false) == FAULT_OFF && !f.active && f.n == 1, "actif, relu inactif : retombé, pas compté (1)");
+    printf("rail FAULT: the interrupt catch (fault_edge), then the simulated PHY\n");
+    CHECK(fault_edge(&f, true) == FAULT_ON && f.active && f.n == 1, "inactive, reread active: activated, counted (1)");
+    CHECK(fault_edge(&f, false) == FAULT_OFF && !f.active && f.n == 1, "active, reread inactive: dropped, not counted (1)");
     CHECK(fault_edge(&f, false) == FAULT_PULSE && !f.active && f.n == 2,
-          "inactif, relu inactif : une activation finie avant d'être lue, comptée (2)");
-    CHECK(fault_edge(&f, true) == FAULT_ON && f.active && f.n == 3, "puis activé (3)");
+          "inactive, reread inactive: an activation ended before being read, counted (2)");
+    CHECK(fault_edge(&f, true) == FAULT_ON && f.active && f.n == 3, "then activated (3)");
     CHECK(fault_edge(&f, true) == FAULT_REON && f.active && f.n == 4,
-          "actif, relu actif : retombé puis activé de nouveau, compté (4)");
+          "active, reread active: dropped then activated again, counted (4)");
 
-    l135_init(&L, &P);                               /* hors tension : rien d'autre ne remonte */
+    l135_init(&L, &P);                               /* unpowered: nothing else comes up */
     phy_sim_init(lens_sim_135(&L), T0);
     phy_sim_rail_fault(BSK_RAIL_MOTOR, true);
     CHECK(next_fault(BSK_RAIL_MOTOR, true, false, T0) && !bsk_phy_poll(&e),
-          "rails coupés : le moteur activé, rail coupé, à l'instant, seul");
+          "rails cut: the motor activated, rail cut, at the instant, alone");
     bsk_phy_stats(&st);
-    CHECK(st.fault_motor == 1 && st.fault_logic == 0, "compté : moteur 1, logique 0 (%lu, %lu)", (unsigned long)st.fault_motor,
+    CHECK(st.fault_motor == 1 && st.fault_logic == 0, "counted: motor 1, logic 0 (%lu, %lu)", (unsigned long)st.fault_motor,
           (unsigned long)st.fault_logic);
     phy_sim_mounted();
-    CHECK(bsk_phy_rail(BSK_RAIL_MOTOR, true), "le rail moteur allumé");
+    CHECK(bsk_phy_rail(BSK_RAIL_MOTOR, true), "the motor rail on");
     phy_sim_run(T0 + 1 * MS);
     phy_sim_rail_fault(BSK_RAIL_MOTOR, false);
-    CHECK(next_fault(BSK_RAIL_MOTOR, false, true, T0 + 1 * MS) && !bsk_phy_poll(&e), "rail moteur allumé : retombé, rail allumé");
+    CHECK(next_fault(BSK_RAIL_MOTOR, false, true, T0 + 1 * MS) && !bsk_phy_poll(&e), "motor rail on: dropped, rail on");
     phy_sim_run(T0 + 2 * MS);
-    phy_sim_rail_fault(BSK_RAIL_MOTOR, false);       /* relu inactif : activé et retombé avant la prise */
+    phy_sim_rail_fault(BSK_RAIL_MOTOR, false);       /* reread inactive: activated and cleared before the catch */
     CHECK(next_fault(BSK_RAIL_MOTOR, true, true, T0 + 2 * MS) && next_fault(BSK_RAIL_MOTOR, false, true, T0 + 2 * MS) &&
               !bsk_phy_poll(&e),
-          "une activation brève : activé puis retombé, au même instant");
+          "a brief activation: activated then dropped, at the same instant");
     phy_sim_rail_fault(BSK_RAIL_LOGIC, true);
-    phy_sim_rail_fault(BSK_RAIL_LOGIC, true);        /* relu actif : retombé puis activé de nouveau */
+    phy_sim_rail_fault(BSK_RAIL_LOGIC, true);        /* reread active: cleared then activated again */
     CHECK(next_fault(BSK_RAIL_LOGIC, true, false, T0 + 2 * MS) && next_fault(BSK_RAIL_LOGIC, false, false, T0 + 2 * MS) &&
               next_fault(BSK_RAIL_LOGIC, true, false, T0 + 2 * MS) && !bsk_phy_poll(&e),
-          "le rail logique, coupé (le moteur allumé) : activé, puis retombé et activé de nouveau");
+          "the logic rail, cut (the motor on): activated, then dropped and activated again");
     bsk_phy_stats(&st);
-    CHECK(st.fault_motor == 2 && st.fault_logic == 2, "comptés : moteur 2, logique 2 (%lu, %lu)", (unsigned long)st.fault_motor,
+    CHECK(st.fault_motor == 2 && st.fault_logic == 2, "counted: motor 2, logic 2 (%lu, %lu)", (unsigned long)st.fault_motor,
           (unsigned long)st.fault_logic);
     t = phy_sim_now();
-    phy_sim_d2(false);                               /* le verrou de XDETECT coupe les rails */
+    phy_sim_d2(false);                               /* the XDETECT lock cuts the rails */
     phy_sim_run(t + DROP);
-    CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_PRESENCE && !e.u.present && e.t_us == t + DROP, "la retombée de D2 : coupé");
+    CHECK(bsk_phy_poll(&e) && e.kind == BSK_PHY_PRESENCE && !e.u.present && e.t_us == t + DROP, "the D2 drop: cut");
     phy_sim_rail_fault(BSK_RAIL_MOTOR, false);
     CHECK(next_fault(BSK_RAIL_MOTOR, true, false, t + DROP) && next_fault(BSK_RAIL_MOTOR, false, false, t + DROP) &&
               !bsk_phy_poll(&e),
-          "après la coupure du verrou : le rail moteur coupé");
+          "after the lock's cut: the motor rail cut");
     bsk_phy_stats(&st);
     CHECK(st.fault_motor == 3 && st.fault_logic == 2 && st.evq_drop == 0 && st.tx_wait_us == 0 && st.tx_timeout == 0,
-          "moteur 3, logique 2, les autres compteurs à zéro (%lu, %lu)", (unsigned long)st.fault_motor,
+          "motor 3, logic 2, the other counters at zero (%lu, %lu)", (unsigned long)st.fault_motor,
           (unsigned long)st.fault_logic);
 }
 
-/* La broche FAULT# de la carte vue par fault_settle (phy_common.h), à la place de ses registres (fault_isr de phy.c) : son
- * niveau, le statut de son front, posé par chaque front et effacé à l'entrée de la prise et par `again`, et des fronts
- * placés avant le n-ième accès de la prise (une relecture du niveau ou du statut), comptés depuis le premier front. La prise
- * est celle du service d'interruption des GPIO d'ESP-IDF : tant que le statut est posé, il l'efface, puis appelle
- * l'interruption (pin_isr). */
+/* The board's FAULT# pin as seen by fault_settle (phy_common.h), in place of its registers (fault_isr of phy.c): its
+ * level, its edge status, set by each edge and cleared on entry to the catch and by `again`, and edges placed before
+ * the n-th access of the catch (a reread of the level or of the status), counted from the first edge. The catch is
+ * that of the ESP-IDF GPIO interrupt service: while the status is set, it clears it, then calls the interrupt
+ * (pin_isr). */
 static struct {
-    bool     low, status;     /* low : FAULT# à 0, actif */
-    unsigned k;               /* les accès faits depuis le premier front */
-    unsigned at;              /* un second front, avant l'accès `at` ; ~0u : aucun */
+    bool     low, status;     /* low: FAULT# at 0, active */
+    unsigned k;               /* the accesses made since the first edge */
+    unsigned at;              /* a second edge, before access `at`; ~0u: none */
 } pin;
 
 static void pin_access(void)
@@ -1207,8 +1232,8 @@ static bool pin_again(bsk_rail_t rail)
     return true;
 }
 
-/* Un front hors de toute prise (le second, s'il y en a un, avant l'accès `at`), puis les prises qu'il fait faire : leur
- * nombre. */
+/* An edge outside any catch (the second, if there is one, before access `at`), then the catches it causes: their
+ * count. */
 static unsigned pin_front(fault_t *f, unsigned at)
 {
     unsigned n = 0;
@@ -1224,34 +1249,33 @@ static unsigned pin_front(fault_t *f, unsigned at)
     return n;
 }
 
-/* Le fantôme (ticket #590) : un second front après l'effacement du statut à l'entrée de la prise, avant la relecture du
- * niveau, est vu dans ce niveau ; son statut ne relance pas une prise de plus, où le niveau n'aurait pas changé et que
- * fault_edge compterait encore. Attendus écrits à la main : une activation, chaque fois. */
+/* A second edge after the status is cleared on entry to the catch, before the level is reread, is seen in that level;
+ * its status must not trigger one more catch, where the level would not have changed and fault_edge would count a
+ * phantom activation. Expected values written by hand: one activation, each time. */
 static void t_fault_settle(void)
 {
     fault_t f = {0};
     unsigned n;
-    printf("FAULT des rails : la prise de la carte relit le niveau tant qu'un front arrive pendant elle (fault_settle)\n");
+    printf("rail FAULT: the board's catch rereads the level as long as an edge arrives during it (fault_settle)\n");
     pin.low = false;
     n = pin_front(&f, 0);
     CHECK(n == 1 && f.n == 1 && !f.active,
-          "activé, retombé avant la relecture du niveau : une prise, une activation (%u prises, %lu)", n, (unsigned long)f.n);
+          "activated, dropped before the level reread: one catch, one activation (%u catches, %lu)", n, (unsigned long)f.n);
     n = pin_front(&f, 1);
     CHECK(n == 1 && f.n == 2 && !f.active,
-          "activé, retombé entre la relecture du niveau et celle du statut : une prise, une activation de plus, inactif "
-          "(%u prises, %lu)", n, (unsigned long)f.n);
+          "activated, dropped between the level reread and the status reread: one catch, one more activation, inactive "
+          "(%u catches, %lu)", n, (unsigned long)f.n);
     n = pin_front(&f, ~0u);
-    CHECK(n == 1 && f.n == 3 && f.active, "activé seul : une prise, une activation, actif (%u prises, %lu)", n,
+    CHECK(n == 1 && f.n == 3 && f.active, "activated alone: one catch, one activation, active (%u catches, %lu)", n,
           (unsigned long)f.n);
     n = pin_front(&f, ~0u);
-    CHECK(n == 1 && f.n == 3 && !f.active, "puis retombé : une prise, rien de compté, inactif (%u prises, %lu)", n,
+    CHECK(n == 1 && f.n == 3 && !f.active, "then dropped: one catch, nothing counted, inactive (%u catches, %lu)", n,
           (unsigned long)f.n);
 }
 
 int main(void)
 {
-    signal(SIGALRM, too_long);
-    alarm(GARDE_S);
+    duration_guard_arm();
     l135_params_default(&P);
     t_valid();
     t_malformed();
@@ -1270,6 +1294,6 @@ int main(void)
     t_pres_task();
     t_rail_fault();
     t_fault_settle();
-    printf("test_phy : %d vérifications, %d échec(s)\n", checks, fails);
+    printf("test_phy: %d checks, %d failure(s)\n", checks, fails);
     return fails ? 1 : 0;
 }

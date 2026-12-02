@@ -1,84 +1,77 @@
 #!/usr/bin/env bash
-# SOURCE: les règles de repérage en tête de sim/test/mutants.sh (le code seul, la fonction nommée par le bloc)
-# AUTHOR: engineer
-# DATE: 2026-10-02
-# STATUS: actif — joué par 4_Firmware/run.sh (étape 5, avant les mutants)
-# La preuve, sur une source jouet, que mutants.sh cherche le texte original sur le code seul, dans la fonction nommée.
+# The test of mutants.sh's anchoring rules (at the top of sim/test/mutants.sh): on a toy source, the original text of
+# a block is looked for on the code only, in the function the block names. Run by 4_Firmware/run.sh, before the
+# mutants.
 #
-# Joue une copie de sim/test/mutants.sh dans un arbre jouet (répertoire temporaire, rien n'est écrit dans le dépôt) :
-# le script se place par son propre chemin, il y lit les programmes.sh, mutations.txt et mutations_std.txt du jouet.
-# Le jouet : un() et deux() portent les deux mêmes lignes, x() deux paires jumelles que seul un commentaire distingue,
-# trois() tient sur une ligne, BASE est une macro ; le programme imprime les quatre valeurs, ce qui dit laquelle est mutée.
-# 1. une ancre de deux lignes de code, nommée dans un(), retrouve sa ligne, et son mutant est tué, quand les
-#    commentaires de la source ont changé : un commentaire de fin de ligne réécrit, un commentaire de deux lignes inséré
-#    entre les deux lignes de l'ancre, un `//` ajouté ; la même ancre, la source d'avant puis celle d'après ;
-# 2. la même ancre nommée dans deux() mute deux() et laisse un() ; sans fonction, présente deux fois dans le fichier,
-#    elle est refusée ;
-# 3. une ancre qui n'apparaît qu'une fois dans le texte de x(), mais deux fois dans son code (un commentaire séparait ses
-#    deux lignes de leurs jumelles), est refusée ;
-# 4. une fonction inconnue du fichier est refusée ; une ancre dans une fonction, sans la nommer, est refusée ;
-# 5. une macro, hors de toute fonction, se mute sans fonction ; une fonction d'une ligne se mute ; une ancre qui déborde
-#    de l'accolade fermante de sa fonction n'y est pas trouvée, refusée ;
-# 6. une ancre qui contient un commentaire est refusée ;
-# 7. une mutation qui ne change qu'un commentaire, ou que des blancs de fin de ligne et des lignes vides, est refusée ;
-# 8. un mutant tué par la garde de durée du programme (sa ligne, sortie 1) est dit tué par elle, et compté à part ; un
-#    mutant tué par une vérification ne l'est pas.
+# Runs a copy of sim/test/mutants.sh in a toy tree (temporary directory, nothing is written into the repository): the
+# script locates itself by its own path, and reads there the toy's programs.sh, mutations.txt and mutations_std.txt.
+# The toy: one() and two() carry the same two lines, x() two twin pairs that only a comment tells apart, three() fits on
+# one line, BASE is a macro; the program prints the four values, which tells which one is mutated.
+# 1. an anchor of two code lines, named in one(), finds its line, and its mutant is killed, when the comments of the
+#    source have changed: a trailing comment rewritten, a two-line comment inserted between the two lines of the
+#    anchor, a `//` added; the same anchor, on the source before then on the source after;
+# 2. the same anchor named in two() mutates two() and leaves one(); without a function, present twice in the file, it
+#    is refused;
+# 3. an anchor that appears only once in the text of x(), but twice in its code (a comment separated its two lines from
+#    their twins), is refused;
+# 4. a function unknown to the file is refused; an anchor inside a function, without naming it, is refused;
+# 5. a macro, outside any function, is mutated without a function; a one-line function is mutated; an anchor that
+#    overflows the closing brace of its function is not found there, refused;
+# 6. an anchor that contains a comment is refused;
+# 7. a mutation that changes only a comment, or only trailing blanks and empty lines, is refused;
+# 8. a mutant killed by the program's duration guard (the mechanism of the real programs, sim/test/duration_guard.h, 1 s
+#    of processor time in this toy; its line, exit 1) is reported as killed by it, and counted apart; a mutant killed by
+#    a check is not.
 set -euo pipefail
-ICI=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 J="$T/firmware"
-mkdir -p "$J/include" "$J/components/jouet" "$J/sim/test"
-cp "$ICI/mutants.sh" "$J/sim/test/mutants.sh"
+mkdir -p "$J/include" "$J/components/toy" "$J/sim/test"
+cp "$HERE/mutants.sh" "$J/sim/test/mutants.sh"
+cp "$HERE/duration_guard.h" "$J/sim/test/duration_guard.h"
 : > "$J/sim/test/mutations_std.txt"
-cat > "$J/sim/test/programmes.sh" <<'FIN'
-programme_sources() {
-    LIENS=()
+cat > "$J/sim/test/programs.sh" <<'EOF'
+program_sources() {
+    LINKS=()
     case $2 in
-        test_jouet) SOURCES=("$1/components/jouet/jouet.c" "$1/sim/test/test_jouet.c") ;;
+        test_toy) SOURCES=("$1/components/toy/toy.c" "$1/sim/test/test_toy.c") ;;
         *) return 1 ;;
     esac
 }
-programme_includes() { INCLUDES=(-I"$1/include"); }
-programme_args() { ARGS=(); }
-FIN
-cat > "$J/sim/test/test_jouet.c" <<'FIN'
+program_includes() { INCLUDES=(-I"$1/include"); }
+program_args() { ARGS=(); }
+EOF
+cat > "$J/sim/test/test_toy.c" <<'EOF'
 #define _POSIX_C_SOURCE 200809L
-#include <signal.h>
 #include <stdio.h>
-#include <unistd.h>
-int un(void);
+#undef GUARD_S
+#define GUARD_S 1
+#include "duration_guard.h"
+int one(void);
 int x(void);
-int deux(void);
-int trois(void);
-static void too_long(int sig)
-{
-    static const char m[] = "  ECHEC : le programme ne termine pas en 1 s (boucle sans fin)\n";
-    (void)sig;
-    (void)!write(1, m, sizeof m - 1);
-    _exit(1);
-}
+int two(void);
+int three(void);
 int main(void)
 {
-    signal(SIGALRM, too_long);
-    alarm(1);
-    if (un() == 1 && x() == 1 && deux() == 1 && trois() == 1) return 0;
-    printf("  ECHEC jouet : un=%d x=%d deux=%d trois=%d (1 attendu)\n", un(), x(), deux(), trois());
+    duration_guard_arm();
+    if (one() == 1 && x() == 1 && two() == 1 && three() == 1) return 0;
+    printf("  FAILURE toy: one=%d x=%d two=%d three=%d (1 expected)\n", one(), x(), two(), three());
     return 1;
 }
-FIN
+EOF
 
-# deux() porte les deux mêmes lignes que un() ; trois() tient sur une ligne ; BASE est hors de toute fonction
-source_avant() {
-    cat > "$J/components/jouet/jouet.c" <<'FIN'
+# two() carries the same two lines as one(); three() fits on one line; BASE is outside any function
+source_before() {
+    cat > "$J/components/toy/toy.c" <<'EOF'
 #define BASE 1
-int un(void);
+int one(void);
 int x(void);
-int deux(void);
-int trois(void);
-int un(void)
+int two(void);
+int three(void);
+int one(void)
 {
-    int a = 1;    /* commentaire d'avant */
+    int a = 1;    /* comment before */
     return a;
 }
 int x(void)
@@ -86,143 +79,143 @@ int x(void)
     int v = 0, w;
     w = 0;
     v = 1;
-    w = 0;        /* un commentaire entre les deux lignes */
+    w = 0;        /* a comment between the two lines */
     v = 1;
     return v + w;
 }
-int deux(void)
+int two(void)
 {
     int a = 1;
     return a;
 }
-int trois(void) { return BASE; }
-FIN
+int three(void) { return BASE; }
+EOF
 }
 
-source_apres() {
-    cat > "$J/components/jouet/jouet.c" <<'FIN'
+source_after() {
+    cat > "$J/components/toy/toy.c" <<'EOF'
 #define BASE 1
-int un(void);
+int one(void);
 int x(void);
-int deux(void);
-int trois(void);
-int un(void)
+int two(void);
+int three(void);
+int one(void)
 {
-    int a = 1;              /* commentaire réécrit, aligné ailleurs */
-    /* un commentaire de deux lignes,
-       inséré entre les deux lignes de l'ancre */
-    return a;   // et un autre, en fin de ligne
+    int a = 1;              /* comment rewritten, aligned elsewhere */
+    /* a two-line comment,
+       inserted between the two lines of the anchor */
+    return a;   // and another, at the end of the line
 }
 int x(void)
 {
     int v = 0, w;
     w = 0;
     v = 1;
-    w = 0;        /* un commentaire entre les deux lignes */
+    w = 0;        /* a comment between the two lines */
     v = 1;
     return v + w;
 }
-int deux(void)
+int two(void)
 {
     int a = 1;
     return a;
 }
-int trois(void) { return BASE; }
-FIN
+int three(void) { return BASE; }
+EOF
 }
 
-# jouer <attendu : 0 ou 1> <motif attendu dans la sortie> <description> : joue la copie sur le mutations.txt du jouet
-echecs=0
-jouer() {
+# play <expected: 0 or 1> <pattern expected in the output> <description>: runs the copy on the toy's mutations.txt
+failures=0
+play() {
     local st=0
-    # traces, page, version : le programme jouet n'en lit aucun (programme_args lui en donne zéro)
-    MUTANTS_PROCS=1 bash "$J/sim/test/mutants.sh" "$T" "$T" "$T" > "$T/sortie" 2>&1 || st=$?
-    if [ "$st" -eq "$1" ] && grep -qF -- "$2" "$T/sortie"; then
-        echo "   $3 : « $2 »"
+    # traces, page, version, protocol: the toy program reads none of them (program_args gives it zero)
+    MUTANTS_PROCS=1 bash "$J/sim/test/mutants.sh" "$T" "$T" "$T" "$T" > "$T/out" 2>&1 || st=$?
+    if [ "$st" -eq "$1" ] && grep -qF -- "$2" "$T/out"; then
+        echo "   $3: '$2'"
     else
-        echo "   ÉCHEC $3 : sortie $st (attendu $1), « $2 » attendu dans :"
-        sed 's/^/      /' "$T/sortie"
-        echecs=$((echecs + 1))
+        echo "   FAILURE $3: exit $st (expected $1), '$2' expected in:"
+        sed 's/^/      /' "$T/out"
+        failures=$((failures + 1))
     fi
 }
 
-# mute <fonction ou vide> <original> <muté> : un bloc d'une ligne de code dans mutations.txt
+# mute <function or empty> <original> <mutated>: a block of one code line in mutations.txt
 mute() {
-    { echo "@ test_jouet | components/jouet/jouet.c${1:+ | $1}"
-      echo "= une mutation du jouet"
+    { echo "@ test_toy | components/toy/toy.c${1:+ | $1}"
+      echo "= a mutation of the toy"
       printf -- '- %s\n' "$2"
       printf -- '+ %s\n' "$3"; } > "$J/sim/test/mutations.txt"
 }
 
-cat > "$J/sim/test/mutations.txt" <<'FIN'
-@ test_jouet | components/jouet/jouet.c | un
-= deux lignes de code, des commentaires autour et entre elles
+cat > "$J/sim/test/mutations.txt" <<'EOF'
+@ test_toy | components/toy/toy.c | one
+= two code lines, comments around and between them
 -     int a = 1;
 -     return a;
 +     int a = 1;
 +     return a + 1;
-FIN
-source_avant
-jouer 0 "un=2 x=1 deux=1 trois=1" "1. la source d'avant : l'ancre trouvée dans un, le mutant tué"
-source_apres
-jouer 0 "un=2 x=1 deux=1 trois=1" "1. les commentaires changés : la même ancre trouvée dans un, le mutant tué"
+EOF
+source_before
+play 0 "one=2 x=1 two=1 three=1" "1. the source before: the anchor found in one, the mutant killed"
+source_after
+play 0 "one=2 x=1 two=1 three=1" "1. the comments changed: the same anchor found in one, the mutant killed"
 
-sed -i 's/jouet\.c | un$/jouet.c | deux/' "$J/sim/test/mutations.txt"
-jouer 0 "un=1 x=1 deux=2 trois=1" "2. le même texte, présent dans un et deux, nommé dans deux : deux muté, un intact"
-sed -i 's/jouet\.c | deux$/jouet.c/' "$J/sim/test/mutations.txt"
-jouer 1 "le texte original apparaît 2 fois dans le fichier (il en faut 1)" "2. le même texte sans fonction : refusé"
+sed -i 's/toy\.c | one$/toy.c | two/' "$J/sim/test/mutations.txt"
+play 0 "one=1 x=1 two=2 three=1" "2. the same text, present in one and two, named in two: two mutated, one intact"
+sed -i 's/toy\.c | two$/toy.c/' "$J/sim/test/mutations.txt"
+play 1 "the original text appears 2 times in the file (1 required)" "2. the same text without a function: refused"
 
-cat > "$J/sim/test/mutations.txt" <<'FIN'
-@ test_jouet | components/jouet/jouet.c | x
-= deux lignes que seul un commentaire distinguait de leurs jumelles : une fois dans le texte, deux dans le code
+cat > "$J/sim/test/mutations.txt" <<'EOF'
+@ test_toy | components/toy/toy.c | x
+= two lines that only a comment told apart from their twins: once in the text, twice in the code
 -     w = 0;
 -     v = 1;
 +     w = 0;
 +     v = 2;
-FIN
-jouer 1 "le texte original apparaît 2 fois dans la fonction x (il en faut 1)" "3. une ancre ambiguë dans sa fonction : refusée"
+EOF
+play 1 "the original text appears 2 times in the function x (1 required)" "3. an ambiguous anchor in its function: refused"
 
-mute quatre "    int a = 1;" "    int a = 2;"
-jouer 1 "fonction inconnue : quatre" "4. une fonction inconnue du fichier : refusée"
+mute four "    int a = 1;" "    int a = 2;"
+play 1 "unknown function: four" "4. a function unknown to the file: refused"
 mute "" "    return v + w;" "    return v;"
-jouer 1 "le texte original est dans la fonction x, que le bloc doit nommer" "4. une ancre dans une fonction, sans la nommer : refusée"
+play 1 "the original text is in the function x, which the block must name" "4. an anchor inside a function, without naming it: refused"
 
 mute "" "#define BASE 1" "#define BASE 2"
-jouer 0 "un=1 x=1 deux=1 trois=2" "5. hors de toute fonction (une macro), sans fonction : trouvée dans le fichier, le mutant tué"
-mute trois "int trois(void) { return BASE; }" "int trois(void) { return BASE + 1; }"
-jouer 0 "un=1 x=1 deux=1 trois=2" "5. une fonction d'une ligne : l'ancre trouvée, le mutant tué"
-cat > "$J/sim/test/mutations.txt" <<'FIN'
-@ test_jouet | components/jouet/jouet.c | un
-= une ancre qui déborde de l'accolade fermante de sa fonction
+play 0 "one=1 x=1 two=1 three=2" "5. outside any function (a macro), without a function: found in the file, the mutant killed"
+mute three "int three(void) { return BASE; }" "int three(void) { return BASE + 1; }"
+play 0 "one=1 x=1 two=1 three=2" "5. a one-line function: the anchor found, the mutant killed"
+cat > "$J/sim/test/mutations.txt" <<'EOF'
+@ test_toy | components/toy/toy.c | one
+= an anchor that overflows the closing brace of its function
 -     return a;
 - }
 - int x(void)
 +     return a + 1;
 + }
 + int x(void)
-FIN
-jouer 1 "le texte original apparaît 0 fois dans la fonction un (il en faut 1)" "5. une ancre qui déborde de sa fonction : refusée"
+EOF
+play 1 "the original text appears 0 times in the function one (1 required)" "5. an anchor that overflows its function: refused"
 
-mute x "    w = 0;        /* un commentaire entre les deux lignes */" "    w = 1;        /* un commentaire entre les deux lignes */"
-jouer 1 "le texte original ou muté contient un commentaire" "6. une ancre qui contient un commentaire : refusée"
-mute un "    return a;" "    return a; // muté"
-jouer 1 "le texte original ou muté contient un commentaire" "7. un texte muté qui n'ajoute qu'un commentaire : refusé"
+mute x "    w = 0;        /* a comment between the two lines */" "    w = 1;        /* a comment between the two lines */"
+play 1 "the original or mutated text contains a comment" "6. an anchor that contains a comment: refused"
+mute one "    return a;" "    return a; // mutated"
+play 1 "the original or mutated text contains a comment" "7. a mutated text that only adds a comment: refused"
 
-cat > "$J/sim/test/mutations.txt" <<'FIN'
-@ test_jouet | components/jouet/jouet.c | un
-= seuls des blancs de fin de ligne et une ligne vide changent
+cat > "$J/sim/test/mutations.txt" <<'EOF'
+@ test_toy | components/toy/toy.c | one
+= only trailing blanks and an empty line change
 -     return a;
 +     return a;   
 +
-FIN
-jouer 1 "le texte muté ne change pas le code" "7. un texte muté qui n'ajoute que des blancs de fin et une ligne vide : refusé"
+EOF
+play 1 "the mutated text does not change the code" "7. a mutated text that only adds trailing blanks and an empty line: refused"
 
-mute un "    return a;" "    while (a) {} return a;"
-jouer 0 "tué    #1 test_jouet par la garde de durée" "8. un mutant qui ne rend plus la main : tué par la garde de durée, dit tel"
-jouer 0 "tués : 1 (dont 1 par la garde de durée)" "8. le compte des tués par la garde"
-mute un "    return a;" "    return a + 1;"
-jouer 0 "tué    #1 test_jouet, 1 échec(s)" "8. un mutant tué par une vérification : sans la garde"
-jouer 0 "tués : 1 (dont 0 par la garde de durée)" "8. le compte, sans la garde"
+mute one "    return a;" "    while (a) {} return a;"
+play 0 "killed   #1 test_toy by the duration guard" "8. a mutant that never returns: killed by the duration guard, reported as such"
+play 0 "killed: 1 (of which 1 by the duration guard)" "8. the count of those killed by the guard"
+mute one "    return a;" "    return a + 1;"
+play 0 "killed   #1 test_toy, 1 failure(s)" "8. a mutant killed by a check: without the guard"
+play 0 "killed: 1 (of which 0 by the duration guard)" "8. the count, without the guard"
 
-[ "$echecs" -eq 0 ] || { echo "test_mutants : $echecs échec(s)"; exit 1; }
-echo "test_mutants : le repérage des mutants se fait sur le code seul, dans la fonction nommée"
+[ "$failures" -eq 0 ] || { echo "test_mutants: $failures failure(s)"; exit 1; }
+echo "test_mutants: mutants are located on the code only, in the named function"

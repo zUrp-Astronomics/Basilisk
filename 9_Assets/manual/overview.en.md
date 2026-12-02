@@ -3,22 +3,38 @@ date: 2026-10-26
 status: publication candidate
 ---
 
-## Dix-huit millimètres. Démerde-toi avec ça.
+## Eighteen millimetres. Deal with it.
 
-La monture Sony E laisse 18 mm entre la baïonnette et le capteur. Basilisk y case le fût, les contacts, le contrôleur et le port USB, en gardant de la place pour la caméra astro. Une idée discutable. Un objet très satisfaisant.
+The Sony E mount leaves 18 mm between the bayonet and the sensor. Basilisk fits the barrel, the contacts, the controller and the USB port into that space, while keeping room for the astro camera. A questionable idea. A very satisfying object.
 
-Il joue le boîtier photo pour un objectif E-mount : alimentation, mise au point et diaphragme avec un seul câble USB-C. Le pilotage passe par Ekos/INDI, ASCOM ou le banc web de cette page. L'objectif fournit ses limites de mise au point ; la carte mémorise une position de référence. Aucun moteur à sangler au fût, aucune courroie à tendre.
+It plays the camera body for an E-mount lens: power, focus and aperture over a single USB-C cable. Control goes through Ekos/INDI, ASCOM or the web bench on this page. The lens supplies its focus limits; the board remembers a reference position. No motor to strap to the barrel, no belt to tension.
 
-## Ce que vous construisez
+## What you build
 
-Un adaptateur matériel ouvert autour d'un ESP32-C3, d'une carte en anneau, d'un boîtier imprimé et du fût métallique d'une bague Meike. Le projet part de Pinefeat ; la carte, le firmware et les fichiers de fabrication sont dans ce dépôt.
+An open hardware adapter built around an ESP32-C3, a ring-shaped board, a printed enclosure and the metal barrel of a Meike extension tube. The project starts from Pinefeat; the board, the firmware and the fabrication files are in this repository.
 
-Le boîtier est conçu pour les caméras planétaires Player One hexagonales non refroidies : Mars-C, Mars-C II, Mars-M II, Mars 662M ; Neptune-C, Neptune-M, Neptune-C II, Neptune 664C ; Uranus-C et Uranus-M ; Saturn-C SQR et Saturn-M SQR. Les modèles refroidis sortent de cette conception. L'adaptation aux ZWO et ToupTek n'est pas établie.
+The enclosure is designed for the uncooled hexagonal Player One planetary cameras: Mars-C, Mars-C II, Mars-M II, Mars 662M; Neptune-C, Neptune-M, Neptune-C II, Neptune 664C; Uranus-C and Uranus-M; Saturn-C SQR and Saturn-M SQR. Cooled models are outside this design. Adaptation to ZWO and ToupTek has not been established.
 
-Le travail au banc documenté ici porte sur un Samyang AF 135 F1.8 FE et un Sony FE 24–105 mm F4 G OSS. La [référence E-mount](../../7_Docs/E-Mount/README.md) distingue les observations et les déductions concernant les autres objectifs. Décrire un protocole ne certifie pas une compatibilité.
+The bench work documented here involves a Samyang AF 135 F1.8 FE and a Sony FE 24–105 mm F4 G OSS. The [E-mount reference](../../7_Docs/E-Mount/README.md) separates observations from deductions about other lenses. Describing a protocol does not certify compatibility.
 
-## Des pièces aux étoiles
+## From parts to stars
 
-[Assemblage](assembly.fr.md) couvre la carte, les pièces imprimées et l'interface caméra. [Installation](setup.fr.md) relie le firmware à vos logiciels. [Utilisation](usage.fr.md) couvre le focus, le diaphragme, la marque et le diagnostic.
+[Assembly](assembly.en.md) covers the board, the printed parts and the camera interface. [Setup](setup.en.md) connects the firmware to your software. [Usage](usage.en.md) covers focus, aperture, the mark and diagnostics.
 
-Le [manuel du dépôt](../../7_Docs/MANUEL.md) détaille aussi la conception et le travail hors ligne. Les fichiers sont là pour construire, examiner et adapter. Le résultat compte ; l'atelier est le prix d'entrée.
+The [repository manual](../../7_Docs/MANUAL.md) also details the design and offline work. The files are there to build, examine and adapt. The result is what counts; the workshop is the price of admission.
+
+## Words used here
+
+- **Ekos**: the imaging suite of KStars. It drives equipment through INDI.
+- **INDI**: the open protocol and driver system for astronomy equipment, mostly on Linux.
+- **ASCOM**: the driver standard for astronomy equipment on Windows.
+- **Pinefeat**: the maker of a Canon EF lens controller. Basilisk starts from that design and answers its USB commands, so drivers written for it can talk to this board.
+- **Moonlite**: a telescope focuser whose serial protocol many astronomy programs speak. Basilisk answers it too.
+- **Focuser**: what astronomy software calls anything that moves focus on command, usually a motor on a telescope. Here no motor is added: the lens's own does the work.
+- **Web Serial**: the browser feature that lets a page open a serial port.
+- **Homing**: the run a lens makes at start-up to find its mechanical references.
+- **Pogo pin**: a spring-loaded contact. Ten of them press on the lens's contacts.
+- **M1/M2**: the two positions of the Custom switch on the Samyang AF 135.
+- **HASL**: hot-air solder levelling, a board finish.
+- **QFN**: a chip package with no legs, its pads under its edges. **0402**: a passive part of 1.0 × 0.5 mm. Neither is a beginner's first solder joint.
+- **PC-CF**: polycarbonate loaded with carbon fibre, a printing filament.

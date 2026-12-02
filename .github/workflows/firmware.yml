@@ -1,44 +1,34 @@
-# SOURCE: ticket #612 — le firmware construit sur GitHub ; ticket #617 — publié sur la release d'un tag v*.*.* ;
-#         ticket #626 — la release porte aussi le zip de flash qui garde la marque ;
-#         ticket #628 — les actions passent sous Node 24 (checkout@v7, upload-artifact@v7, download-artifact@v8,
-#         action-gh-release@v3) ; ticket #630 — le site sert le bouton d'installation de la page produit (commentaire
-#         seul) ; ticket #633 — la release porte aussi la page de banc ; ticket #670 — les fichiers de la release et le
-#         manifeste portent la version, le tag sans son « v » (norme de l'org)
-# AUTHOR: engineer
-# DATE: 2026-10-20
-# STATUS: actif, actions sous Node 24 — ne tourne que sur GitHub ; la forge ne lit que .gitea/workflows/
+# The firmware built on GitHub, and published on the release of a v*.*.* tag. It runs only on GitHub; the forge reads
+# only .gitea/workflows/.
 #
-# ⚠ ON CHANGE L'UN, ON CHANGE L'AUTRE. Le job `build` est la copie du job `firmware-build` de .gitea/workflows/ci.yml :
-# même image (espressif/idf:v5.3.2), même 4_Firmware/build.sh, même artefact (firmware-esp32c3). Il n'en diffère que
-# par le runner : actions/checkout et ubuntu-latest + `container:`, sans les contournements de Gitea (clone manuel
-# avec le jeton, node posé pour upload-artifact, `runs-on: shell`). Une image, un script ou un artefact changés
-# là-bas se changent ici dans le même commit, et inversement.
+# Change one, change the other. The `build` job is the copy of the `firmware-build` job of .gitea/workflows/ci.yml:
+# same image (espressif/idf:v5.3.2), same 4_Firmware/build.sh, same artifact (firmware-esp32c3). It differs from it
+# only by the runner: actions/checkout and ubuntu-latest + `container:`, without Gitea's workarounds (manual clone
+# with the token, node installed for upload-artifact, `runs-on: shell`). An image, a script or an artifact changed
+# there is changed here in the same commit, and the other way round.
 #
-# Aucun test : les suites tournent sur la forge (décision de l'humain).
+# No test: the suites run on the forge.
 #
-# La publication suit la norme de l'org (celle d'ESPHome, WLED, Tasmota). Son seul déclencheur est la poussée d'un tag
-# v*.*.* ; le tag est posé par Starfleet, sous le compte de l'humain (un tag poussé avec le GITHUB_TOKEN ne
-# déclencherait rien). Une poussée de branche construit seulement. La release s'appelle comme le tag (v1.0.1) ; ses
-# fichiers portent la version, le tag sans son « v » (1.0.1), comme le "version" du manifeste : la norme de l'org,
-# <produit>_<version>_<cible> (ticket #670 ; la v1.0.0 s'en écartait). Le job `release`, sur le tag :
-#   1. renomme l'image fusionnée de l'artefact, basilisk_FW-v<PROJECT_VER>-esp32c3-full.bin, en
-#      basilisk_<version>_esp32c3.bin, et écrit à côté manifest.json (4_Firmware/manifest.py, format ESP Web Tools ;
-#      le site le copie avec l'image pour le bouton d'installation de la page produit, ticket #630). manifest.json
-#      garde ce nom à chaque release : le site retient pour l'installation la release qui le porte ;
-#   2. met dans basilisk_<version>_esp32c3_flash.zip (ticket #626), à plat et tels quels, les fichiers de l'artefact qui
-#      flashent sans effacer la marque : flash_args, les trois .bin qu'il liste, flash.sh, flash.cmd. Le zip se fait
-#      ici, sur l'artefact téléchargé : le job `build` n'en sait rien ;
-#   3. copie telle quelle la page de banc du commit tagué, 5_App/emount-bench.html, en
-#      basilisk_<version>_bench.html (ticket #633). Le site la reconnaît au suffixe exact _bench.html, dans la release
-#      qu'il retient pour l'installation, celle qui porte manifest.json ; deux *_bench.html dans une release, et il
-#      n'en publie aucun : celui-ci est le seul ;
-#   4. crée la release du tag, à son nom, avec ces quatre fichiers et eux seuls ;
-#   5. réveille le site de l'org (dispatch zurp-catalog, secret d'org ZURP_SITE_DISPATCH) : une release créée avec le
-#      GITHUB_TOKEN ne déclenche pas zurp-site.yml. Le site copie alors manifest.json et l'image de la dernière release
-#      et sert le bouton d'installation de la page produit ; il y copiera aussi le banc, quand il le publie (ticket
-#      site #105).
-# La procédure de flash, sur ces fichiers, est dans README.md § Flash.
-# Un run en échec se relance depuis GitHub.
+# Publication follows the org's norm (that of ESPHome, WLED, Tasmota). Its only trigger is the push of a v*.*.* tag,
+# pushed from a maintainer's account: a tag pushed with the GITHUB_TOKEN would trigger nothing. A branch push only
+# builds. The release is named like the tag (v1.0.1); its files carry the version, the tag without its "v" (1.0.1),
+# like the "version" of the manifest: the org's norm, <product>_<version>_<target>. The `release` job, on the tag:
+#   1. renames the artifact's merged image, basilisk_FW-v<PROJECT_VER>-esp32c3-full.bin, to
+#      basilisk_<version>_esp32c3.bin, and writes manifest.json beside it (4_Firmware/manifest.py, ESP Web Tools
+#      format; the site copies it with the image for the install button of the product page). manifest.json keeps
+#      that name at every release: the site takes, for the installation, the release that carries it;
+#   2. puts into basilisk_<version>_esp32c3_flash.zip, flat and as they are, the artifact's files that flash without
+#      erasing the mark: flash_args, the three .bin it lists, flash.sh, flash.cmd. The zip is made here, on the
+#      downloaded artifact: the `build` job knows nothing of it;
+#   3. copies as is the bench page of the tagged commit, 5_App/emount-bench.html, to basilisk_<version>_bench.html.
+#      The site recognises it by the exact suffix _bench.html, in the release it takes for the installation, the one
+#      that carries manifest.json; with two *_bench.html in a release it publishes none, so this one is the only one;
+#   4. creates the tag's release, under its name, with these four files and only them;
+#   5. wakes the org's site (dispatch zurp-catalog, org secret ZURP_SITE_DISPATCH): a release created with the
+#      GITHUB_TOKEN does not trigger zurp-site.yml. The site then copies manifest.json and the image of the latest
+#      release and serves the install button of the product page; it copies the bench as well once it publishes it.
+# The flash procedure, on these files, is in README.md § Flash.
+# A failed run is rerun from GitHub.
 name: Firmware
 
 on:
@@ -59,9 +49,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      # Comme sur la forge, git est déclaré sûr : le dépôt monté n'appartient pas à root, l'utilisateur du conteneur.
-      # L'image fixe IDF_PATH mais son entrypoint (qui source export.sh) est court-circuité par le runner : on charge
-      # l'environnement ESP-IDF nous-mêmes.
+      # As on the forge, git is declared safe: the mounted repository does not belong to root, the container's user.
+      # The image sets IDF_PATH, but the runner bypasses its entrypoint (which sources export.sh): the step loads the
+      # ESP-IDF environment itself.
       - name: Build ESP-IDF (firmware, esp32c3)
         run: |
           git config --global --add safe.directory '*'
@@ -86,46 +76,46 @@ jobs:
       TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
-      - name: La version, le tag sans son « v »
+      - name: The version, the tag without its leading v
         run: echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           name: firmware-esp32c3
           path: artefact
-      - name: L'image renommée et son manifest.json
+      - name: The renamed image and its manifest.json
         run: |
           set -euo pipefail
           images=(artefact/*-esp32c3-full.bin)
           if [ ${#images[@]} -ne 1 ] || [ ! -f "${images[0]}" ]; then
-            echo "::error::il faut une image fusionnée …-esp32c3-full.bin dans l'artefact, une seule"
+            echo "::error::the artifact must hold one merged image …-esp32c3-full.bin, and only one"
             exit 1
           fi
           mkdir release
           cp "${images[0]}" "release/basilisk_${VERSION}_esp32c3.bin"
           python3 4_Firmware/manifest.py "$VERSION" "basilisk_${VERSION}_esp32c3.bin" > release/manifest.json
           cat release/manifest.json
-      # Les noms des .bin sont pris dans flash_args, qui les place : le zip porte ce que le script écrit, rien d'autre.
-      # Chaque fichier est vérifié présent AVANT zip : zip saute un nom absent (avertissement) et rend 0, il publierait
-      # un zip partiel (revue de la PR #627).
-      - name: Le zip qui garde la marque
+      # The names of the .bin are taken from flash_args, which places them: the zip carries what the script writes,
+      # nothing else. Each file is checked present before zip: zip skips a missing name (a warning) and returns 0, so
+      # it would publish a partial zip.
+      - name: The zip that keeps the mark
         run: |
           set -euo pipefail
           bins=$(awk 'NR > 1 && NF == 2 { print $2 }' artefact/flash_args)
           if [ "$(echo "$bins" | wc -l)" -ne 3 ]; then
-            echo "::error::flash_args doit lister trois fichiers : bootloader, table de partitions, application"
+            echo "::error::flash_args must list three files: bootloader, partition table, application"
             exit 1
           fi
           for f in flash_args flash.sh flash.cmd $bins; do
             if [ ! -f "artefact/$f" ]; then
-              echo "::error::$f manque dans l'artefact : pas de zip partiel"
+              echo "::error::$f is missing from the artifact: no partial zip"
               exit 1
             fi
           done
           (cd artefact && zip -X -j "../release/basilisk_${VERSION}_esp32c3_flash.zip" \
             flash_args flash.sh flash.cmd $bins)
           unzip -l "release/basilisk_${VERSION}_esp32c3_flash.zip"
-      # cp échoue si la page manque : pas de release sans son banc.
-      - name: Le banc
+      # cp fails if the page is missing: no release without its bench.
+      - name: The bench page
         run: |
           set -euo pipefail
           cp 5_App/emount-bench.html "release/basilisk_${VERSION}_bench.html"
@@ -138,7 +128,7 @@ jobs:
             release/basilisk_${{ env.VERSION }}_esp32c3_flash.zip
             release/basilisk_${{ env.VERSION }}_bench.html
           fail_on_unmatched_files: true
-      - name: Le dispatch au site
+      - name: The dispatch to the site
         env:
           GH_TOKEN: ${{ secrets.ZURP_SITE_DISPATCH }}
         run: gh api repos/zUrp-Astronomics/zurp-astronomics.github.io/dispatches -f event_type=zurp-catalog

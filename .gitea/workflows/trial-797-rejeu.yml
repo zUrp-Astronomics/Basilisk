@@ -1,13 +1,14 @@
-# Le rejeu des cas du banc de fuzzing (4_Firmware/sim/fuzz/README.md) sur le compilateur de la CI : l'image et l'outillage
-# du job `firmware` de ci.yml (ubuntu:24.04, gcc 13 de noble), les harnais compilés avec les options de la suite
-# (-std=c11 -Wall -Wextra -Wpedantic -Werror -O2) et la ligne de sanitizers de 4_Firmware/run.sh (SAN), puis chaque cas
-# rangé sous 4_Firmware/sim/fuzz/cas/ rejoué deux fois (sorties comparées, verdict attendu), puis une courte campagne de
-# chaque harnais. Il ne juge pas le projet : le banc est hors de la suite et de la CI. Celui de F1 (#797) ; F2 (#799) a
-# le sien, trial-799-rejeu.yml, qui joue aussi le harnais de la SESSION.
+# The replay of the fuzzing bench's cases (4_Firmware/sim/fuzz/README.md) on the CI's compiler: the image and tooling
+# of the `firmware` job of ci.yml (ubuntu:24.04, gcc 13 of noble), the harnesses compiled with the suite's options
+# (-std=c11 -Wall -Wextra -Wpedantic -Werror -O2) and the sanitizer line of 4_Firmware/run.sh (SAN), then each case
+# stored under 4_Firmware/sim/fuzz/cases/ replayed twice (outputs compared, expected verdict), then a short campaign of
+# each harness. It does not judge the project: the bench is outside the suite and the CI. This one plays the seven
+# targets called alone; trial-799-rejeu.yml also plays the SESSION harness, and trial-801-rejeu.yml the
+# host and command harnesses as well.
 #
-# Relancer : `ci_trial` (workflow: trial-797-rejeu.yml), ou Actions > « essai-fuzz-rejeu » > Run workflow.
+# Rerun: Actions > "essai-fuzz-rejeu" > Run workflow.
 #
-# ⚠ `name:` ne commence pas par `CI` : ses statuts ne tombent pas sous le glob `CI / *` exigé par la protection de `main`.
+# `name:` does not start with `CI`: its statuses do not fall under the glob `CI / *` that the protection of `main` requires.
 name: essai-fuzz-rejeu
 
 on: workflow_dispatch
@@ -21,15 +22,15 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Outillage (git, gcc), comme le job `firmware`
+      - name: Tooling (git, gcc), like the `firmware` job
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends ca-certificates git gcc libc6-dev >/dev/null
           gcc --version | head -n 1
-      # La récupération du job `firmware` de ci.yml (voir là-bas pourquoi le jeton passe par un en-tête).
-      - name: Récupérer le commit essayé
+      # The fetch of the `firmware` job of ci.yml (the reason the token goes through a header is given there).
+      - name: Fetch the tried commit
         env:
           FORGE_TOKEN: ${{ github.token }}
         run: |
@@ -39,22 +40,22 @@ jobs:
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           recup() { git -c http.extraHeader="$auth" -c protocol.version=2 fetch -q --no-tags --depth=1 origin "$1"; }
           if ! recup "$GITHUB_SHA"; then
-            echo "récupération par sha refusée par la forge ; repli sur la ref ${GITHUB_REF}"
+            echo "fetch by sha refused by the forge; falling back to the ref ${GITHUB_REF}"
             recup "$GITHUB_REF"
           fi
           obtenu=$(git rev-parse FETCH_HEAD)
           if [ "$obtenu" != "$GITHUB_SHA" ]; then
-            echo "commit récupéré ${obtenu} ≠ commit essayé ${GITHUB_SHA}" >&2
+            echo "fetched commit ${obtenu} ≠ tried commit ${GITHUB_SHA}" >&2
             exit 1
           fi
           git checkout -q --detach FETCH_HEAD
           git log -1 --oneline
-      - name: Les harnais compilés par gcc 13
-        run: bash 4_Firmware/sim/fuzz/fuzz.sh construit /tmp/fz
-      - name: Chaque cas rangé, rejoué deux fois
-        run: bash 4_Firmware/sim/fuzz/fuzz.sh rejoue-tout /tmp/fz
-      - name: Une courte campagne de chaque harnais (1000 cas, graine 1)
+      - name: The harnesses compiled by gcc 13
+        run: bash 4_Firmware/sim/fuzz/fuzz.sh build /tmp/fz
+      - name: Each stored case, replayed twice
+        run: bash 4_Firmware/sim/fuzz/fuzz.sh replay-all /tmp/fz
+      - name: A short campaign of each harness (1000 cases, seed 1)
         run: |
-          for c in rx lens_rx bench sht40 journal climat rtc; do
-            /tmp/fz/fuzz_$c campagne 1 1000 /tmp | grep -E '^(BILAN|ECHEC)'
+          for c in rx lens_rx bench sht40 journal climate rtc; do
+            /tmp/fz/fuzz_$c campaign 1 1000 /tmp | grep -E '^(SUMMARY|FAILURE)'
           done

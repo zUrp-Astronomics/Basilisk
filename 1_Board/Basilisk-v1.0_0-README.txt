@@ -1,26 +1,32 @@
 Basilisk Focuser - Main board v1.0
+Français : Basilisk-v1.0_0-README.fr.txt
 zUrp Astronomics - lordzurp.dev@gmail.com
-Projet : https://github.com/zUrp-Astronomics/basilisk
+Project : https://github.com/zUrp-Astronomics/basilisk
 
-FICHIERS
-  1-Schematics.pdf   schéma
-  2-Views.png        vues dessus / dessous / 3D
-  3-Gerber.zip       Gerbers RS-274X + perçages Excellon
-  4-BoM.xlsx         nomenclature, références LCSC
-  5-PnP.xlsx         placement, coordonnées en mm
+FILES (each name starts with Basilisk-v1.0_; details in README.md)
+  1-Schematics.pdf     schematic
+  1-Schematics.png     schematic, as an image
+  2-view_top.png       top view (rendered blue; the mask to order is black)
+  2-view_bot.png       bottom view (same)
+  2-view_3D.png        3D view (same)
+  2-view_3D.step.zip   3D model of the assembled board, STEP
+  3-Gerber.zip         RS-274X Gerbers + Excellon drill files
+  4-BoM.xlsx           bill of materials, LCSC part numbers
+  5-PnP.xlsx           placement, coordinates in mm
 
 PCB
-  Couches      : 2
-  Dimensions   : 50.87 x 36.3 mm, contour en anneau (voir GKO)
-  Épaisseur    : 1.0 mm
-  Cuivre       : 1 oz
-  Vernis       : noir      Sérigraphie : blanc
-  Finition     : HASL ROHS
+  Layers       : 2
+  Dimensions   : 50.87 x 36.3 mm, ring-shaped outline (see GKO)
+  Thickness    : 1.0 mm
+  Copper       : 1 oz
+  Solder mask  : black     Silkscreen : white
+  Finish       : HASL ROHS
 
-ASSEMBLAGE
-  Face         : dessus uniquement
-  Composants   : 23 lignes BoM, 70 placements
-  Non montés   : 10
+ASSEMBLY
+  Side         : top only
+  Components   : 23 BoM lines, 70 placements
+  Not fitted   : CN2 (see below)
 
-POINT D'ATTENION
-CN2 n'est pas cablé, remplacé par P1-P10 (pogo-pin unitaire)
+POINT OF ATTENTION
+CN2 is in the placement file only: it is not fitted as a separate connector.
+Its 10 contacts are P1-P10 (single pogo pin), which are fitted and in the BoM.

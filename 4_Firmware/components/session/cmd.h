@@ -1,11 +1,8 @@
-/* SOURCE: spec de l'atelier § 4.1 et § 4.2 — la boîte de commandes et le bouton du fût
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — en-tête privé de la SESSION, inclus par session.c et cmd.c seuls
- *
- * bsk_session_command (bsk_session.h) admet ou refuse chaque commande d'après l'état de la session, rend ses accusés
- * dans la file du superviseur, délègue GOTO, MOVE et STOP à MOUVEMENT, la marque à mark.c, le rôle de la bague à ring.c,
- * et demande au superviseur les transitions (ci-dessous). Le bouton du fût dépose son goto par la même boîte. */
+/* Private interface between the command box (cmd.c) and the session supervisor (session.c), both
+ * on the session task; public command/acknowledgement rules are in bsk_session.h. CMD_APERTURE_SET goes through
+ * session_aperture (ring.h, the barrel ring's path too). CMD_RING_SET is not served here: the ring
+ * role follows its switch, read on 0x05 (ring.c). The barrel button submits its goto through the
+ * same box. */
 #ifndef BSK_SESSION_CMD_H
 #define BSK_SESSION_CMD_H
 
@@ -14,53 +11,57 @@
 
 #include "bsk_session.h"
 
-/* ─────────────────────────── fournis par session.c ─────────────────────────── */
+/* Provided by session.c. */
 
+/* Current lifecycle state. */
 bsk_session_state_t session_state(void);
+/* Error that put the session in FAULT; E_OK after OFF or POWERING. */
 bsk_err_t session_last_error(void);
+/* Session time in microseconds: event and deadline time, not a fresh clock read. */
 uint64_t session_now(void);
 
-/* La consigne d'ouverture posée telle quelle dans le 0x03 de la boucle, tenue pour chaque paire suivante. */
+/* Retain this aperture code in loop 0x03 until replaced. */
 void session_aperture_hold(uint16_t code);
 
-/* Le dernier accusé déposé dans la file, qui en a au moins un. */
+/* Last queued acknowledgement; caller must know the queue is nonempty. */
 const bsk_ack_t *session_ack_last(void);
 
-/* Les transitions que demande la boîte : CMD_ATTACH (OFF n'est plus tenu, le compteur d'échecs à zéro, POWERING si D2 est
- * présent), CMD_DETACH (OFF, tenu), CMD_CLEAR_FAULT (OFF non tenu, depuis FAULT seulement), et q en RESTORING (READY). */
+/* Lifecycle transitions requested by command admission: attach releases OFF hold and restarts if
+ * present; detach holds OFF; clear-fault acts only from FAULT; stopping restoration enters
+ * READY. */
 void session_attach(void);
 void session_detach(void);
 void session_clear_fault(void);
 void session_restore_stop(void);
 
-/* ─────────────────────────── appelés par session.c ─────────────────────────── */
+/* Called by session.c. */
 
-/* Un 0x05 reçu à t (µs), après MOUVEMENT : le relâchement du bouton du fût, décidé par mark_button, et ce qu'il fait. */
+/* Process a received 0x05 at t microseconds after MOTION; mark_button supplies any completed
+ * barrel gesture. */
 void cmd_button(uint64_t t);
 
-/* CMD_LENS_CUSTOM en vol, la requête finie : son accusé final, la requête lue (bsk_txn_ack). Vrai si elle l'était. À
- * n'appeler qu'en READY, où aucune autre requête n'est en vol. */
+/* Poll and consume the pending Custom transaction from S_WATCH (READY and RESTORING). Return true
+ * only when its final result was handled. None can be pending in RESTORING: Custom is admitted in
+ * READY only, and RESTORING follows a startup whose cmd_forget ended the previous one. */
 bool cmd_custom_poll(void);
 
-/* Avec la session, après l'arrêt de la boucle (bsk_txn_loop(false)) : CMD_LENS_CUSTOM en vol finie par ACK_FAILED,
- * E_ABORTED ; émise et sans réponse, elle désynchronise le canal (cmd.c, cu). Un geste de marque en vol ne l'est pas : son
- * écriture est dans la file du magasin, son résultat le finit (cmd_mark_poll). */
+/* After stopping the transaction loop, abandon Custom but keep pending mark writes alive. */
 void cmd_forget(void);
 
-/* Au bsk_session_init, avant l'oubli de la session : aucun geste de marque ni CMD_LENS_CUSTOM en vol, CMD_LENS_CUSTOM
- * désynchronisée levée (le reset de la carte coupe les rails, phy.c). */
+/* Board initialization only, after rail cutoff; clear all pending operation state. */
 void cmd_init(void);
 
-/* Les deux rails coupés (to_off) : CMD_LENS_CUSTOM désynchronisée levée (cmd.c). Appelée là seulement : l'oubli de la
- * session sans coupure (la reprise) ne la lève pas. */
+/* Clear CUSTOM desynchronization only after both rails are cut. Forgetting a powered session is
+ * insufficient. */
 void cmd_rails_cut(void);
 
-/* À chaque pas, après mark_poll, dans tout état : le geste de marque en vol fini par le résultat de son écriture, ou à son
- * échéance (BSK_STORE_WRITE_MS après son dépôt) atteinte à `now` ; ACK_COMPLETED rangé, ACK_FAILED E_STORE sinon ; pour
- * l'appui long, sa ligne `* btn`. */
+/* Call after mark_poll in every session state, including OFF, to complete the pending mark
+ * gesture with its write result or at its deadline (BSK_STORE_WRITE_MS after submission). With no
+ * gesture pending, a write result arriving after its deadline is consumed without an
+ * acknowledgement. */
 void cmd_mark_poll(uint64_t now);
 
-/* L'échéance du geste de marque en vol, UINT64_MAX sans lui (bsk_session_next). */
+/* Pending mark-operation deadline, or UINT64_MAX; used by bsk_session_next. */
 uint64_t cmd_mark_due(void);
 
 #endif

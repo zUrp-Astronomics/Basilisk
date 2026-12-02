@@ -1,22 +1,19 @@
 #!/usr/bin/env bash
-# SOURCE: 6_Driver/indi/README.md (§ Ce que la CI démontre)
-# AUTHOR: engineer
-# DATE: 2026-10-19
-# STATUS: actif — joué par le job `indi` de la CI (ticket #645) ; se lance depuis n'importe quel répertoire
-# Ce que la CI démontre du driver, dans build-test/ à côté de ce script (recréé à chaque fois) :
-#   1. le driver de ce répertoire est l'amont nommé, puis patches/fixes, puis patches/basilisk : les deux séries,
-#      retirées de ses fichiers dans l'ordre inverse, rendent les fichiers d'indilib au commit nommé (leurs identifiants
-#      de blob git) ; appliquées sur eux, elles rendent ses fichiers, octet pour octet ;
-#   2. chaque série suit le style d'indilib : les lignes qu'elle touche passent astyle avec les options du README
-#      d'indilib, comme son scripts/check-codestyle.sh ;
-#   3. les trois états compilés sans avertissement (l'amont, l'amont et les correctifs, le driver de ce répertoire)
-#      et joués par test/test_driver.py contre un faux contrôleur Pinefeat, puis le driver contre une fausse carte
-#      Basilisk.
-# Prérequis : git, g++, pkg-config, libindi-dev 2.x, astyle, python3. Ne lit rien hors de ce répertoire.
+# What the CI demonstrates of the driver (README.md § What the CI demonstrates), in build-test/ beside this script
+# (recreated each time). Run by the `indi` job of the CI; it runs from any directory.
+#   1. the driver of this directory is the named upstream, then patches/fixes, then patches/basilisk: the two series,
+#      removed from its files in reverse order, give back indilib's files at the named commit (their git blob
+#      identifiers); applied on them, they give back its files, byte for byte;
+#   2. each series follows indilib's style: the lines it touches pass astyle with the options of indilib's README, as
+#      its scripts/check-codestyle.sh does;
+#   3. the three states compiled without warnings (upstream, upstream and the fixes, the driver of this directory)
+#      and played by test/test_driver.py against a fake Pinefeat controller, then the driver against a fake Basilisk
+#      board.
+# Requires git, g++, pkg-config, libindi-dev 2.x, astyle, python3. Reads nothing outside this directory.
 set -euo pipefail
 ICI=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-# L'amont visé (UPSTREAM.md) : indilib/indi au commit de la v2.2.5, drivers/focuser/pinefeat_cef.{h,cpp}
+# The upstream targeted (UPSTREAM.md): indilib/indi at the commit of v2.2.5, drivers/focuser/pinefeat_cef.{h,cpp}
 UPSTREAM_COMMIT=1dd9b34f24df6fd74ed45be17823fc937e192b47
 UPSTREAM_BLOB_CPP=8ba29fef695e36f8c2267e27fbfea8a28556e03b
 UPSTREAM_BLOB_H=4d99784cafa6f8375a65a096b11f42e1dc200449
@@ -28,7 +25,7 @@ rm -rf "$work"
 mkdir -p "$work"
 f=drivers/focuser
 
-# Un arbre d'indilib réduit au driver : un dépôt git, pour que git apply et astyle y lisent les chemins des patchs
+# A tree of indilib reduced to the driver: a git repository, so that git apply and astyle read the patches' paths there
 arbre() {
     mkdir -p "$work/$1/$f"
     git -C "$work/$1" init -q
@@ -36,7 +33,7 @@ arbre() {
     git -C "$work/$1" config user.name test
 }
 
-echo "── 1. Les séries sur l'amont ${UPSTREAM_COMMIT}"
+echo "── 1. The series on upstream ${UPSTREAM_COMMIT}"
 arbre upstream
 cp "$ICI/pinefeat_cef.h" "$ICI/pinefeat_cef.cpp" "$work/upstream/$f/"
 mapfile -t fixes < <(ls "$ICI"/patches/fixes/*.patch)
@@ -46,15 +43,15 @@ for ((i = ${#fixes[@]} - 1; i >= 0; i--)); do git -C "$work/upstream" apply -R "
 for x in cpp:$UPSTREAM_BLOB_CPP h:$UPSTREAM_BLOB_H; do
     obtenu=$(git -C "$work/upstream" hash-object "$f/pinefeat_cef.${x%%:*}")
     if [ "$obtenu" != "${x#*:}" ]; then
-        echo "pinefeat_cef.${x%%:*} sans les séries : blob $obtenu, l'amont est ${x#*:}" >&2
+        echo "pinefeat_cef.${x%%:*} without the series: blob $obtenu, upstream is ${x#*:}" >&2
         exit 1
     fi
 done
 git -C "$work/upstream" add -A && git -C "$work/upstream" commit -q -m upstream
-echo "ok   sans les deux séries, les fichiers sont ceux de l'amont (blobs $UPSTREAM_BLOB_CPP, $UPSTREAM_BLOB_H)"
+echo "ok   without the two series, the files are upstream's (blobs $UPSTREAM_BLOB_CPP, $UPSTREAM_BLOB_H)"
 
-# Chaque série appliquée par git am, commit par commit, sur l'état qui la précède ; le style vérifié sur les lignes
-# qu'elle touche (scripts/check-codestyle.sh d'indilib : les fonctions modifiées, passées à astyle)
+# Each series applied by git am, commit by commit, on the state that precedes it; the style checked on the lines it
+# touches (indilib's scripts/check-codestyle.sh: the modified functions, passed through astyle)
 serie() {
     local nom=$1 avant=$2; shift 2
     cp -r "$work/$avant" "$work/$nom"
@@ -68,25 +65,25 @@ serie() {
             | sed -e '/diff --git/,+3d;/^@@/d;/^-/d;s/^+/ /' | cut -d' ' -f2- > "$diff"
         # shellcheck disable=SC2086
         if ! astyle $ASTYLE_OPTIONS -n < "$diff" | diff -u "$diff" - > "$diff.style"; then
-            echo "$nom : pinefeat_cef.$x hors du style d'indilib" >&2
+            echo "$nom: pinefeat_cef.$x is not in indilib's style" >&2
             cat "$diff.style" >&2
             exit 1
         fi
     done
-    echo "ok   $nom : $# patch(s) appliqués par git am, style d'indilib"
+    echo "ok   $nom: $# patch(es) applied by git am, indilib's style"
 }
 serie fixes upstream "${fixes[@]}"
 serie final fixes "${basilisk[@]}"
 for x in h cpp; do
     if ! cmp -s "$work/final/$f/pinefeat_cef.$x" "$ICI/pinefeat_cef.$x"; then
-        echo "l'amont, puis les deux séries, ne rendent pas pinefeat_cef.$x de ce répertoire" >&2
+        echo "upstream, then the two series, do not give the pinefeat_cef.$x of this directory" >&2
         diff -u "$ICI/pinefeat_cef.$x" "$work/final/$f/pinefeat_cef.$x" >&2 || true
         exit 1
     fi
 done
-echo "ok   l'amont, puis les correctifs, puis l'extension : les fichiers de ce répertoire"
+echo "ok   upstream, then the fixes, then the extension: the files of this directory"
 
-echo "── 2. Les trois états compilés sans avertissement (libindi $(pkg-config --modversion libindi))"
+echo "── 2. The three states compiled without warnings (libindi $(pkg-config --modversion libindi))"
 for etat in upstream fixes final; do
     # shellcheck disable=SC2046
     g++ -std=c++17 -O1 -Wall -Wextra -Werror $(pkg-config --cflags libindi) -o "$work/$etat.bin" \
@@ -94,7 +91,7 @@ for etat in upstream fixes final; do
 done
 echo "ok   upstream.bin, fixes.bin, final.bin"
 
-echo "── 3. Les trois états joués"
+echo "── 3. The three states played"
 echec=0
 for jeu in "upstream pinefeat" "fixes pinefeat" "final pinefeat" "final basilisk"; do
     set -- $jeu

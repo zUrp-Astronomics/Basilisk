@@ -1,10 +1,11 @@
-/* SOURCE: include/bsk_host.h (bsk_host_stacks) — ticket #528
- * AUTHOR: engineer
- * DATE: 2026-10-08
- * STATUS: actif — compilé par les programmes de la suite qui compilent host.c, hors test_host (sim/test/programmes.sh)
+/* bsk_host_stacks and bsk_host_heap (include/bsk_host.h) for the host programs that compile host.c, except test_host
+ * (sim/test/programs.sh).
  *
- * Les marges de pile de `DEBUG` : sur l'hôte, aucune tâche, aucune pile mesurée ; toutes à zéro. test_host pose les
- * siennes pour vérifier leur place dans la ligne. */
+ * The stack margins and heap of `DEBUG`: on the host, no task, no measured stack, no board heap. test_host sets its
+ * own to check their place in the line. */
 #include "bsk_host.h"
 
 void bsk_host_stacks(bsk_host_stacks_t *s) { *s = (bsk_host_stacks_t){0}; }
+
+/* The heap of `DEBUG`: on the host, no board heap; constant values, which test_host135 reads in their place. */
+void bsk_host_heap(bsk_host_heap_t *m) { *m = (bsk_host_heap_t){.free_now = 200000, .free_min = 150000}; }

@@ -1,9 +1,5 @@
-/* SOURCE: spec de l'atelier § 1 (R1) et § 2 — le code commun aux deux PHY
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — C pur, sans ESP-IDF : compilé pour la carte et par les tests hôte
- *
- * Le codec de trame, la réception en flux, la présence de D2 et les événements des FAULT (voir phy_common.h). */
+/* The PHY logic common to the board and the simulated PHY: the frame codec, the streaming
+ * receiver and the presence bookkeeping. Contracts are in phy_common.h. */
 #include "phy_common.h"
 
 #include <string.h>
@@ -15,11 +11,10 @@ uint16_t fr_sum(const uint8_t *frame, size_t len)
     return s;
 }
 
-size_t fr_encode(uint8_t cls, uint8_t seq, const uint8_t *msg, size_t n, uint8_t *out, size_t cap)
+size_t fr_encode(uint8_t cls, uint8_t seq, const uint8_t *msg, size_t n, uint8_t *out)
 {
     size_t len = n + BSK_FRAME_OVERHEAD;
     uint16_t s;
-    if (len > cap) return 0;
     out[0] = 0xF0;
     out[1] = (uint8_t)len;
     out[2] = (uint8_t)(len >> 8);
@@ -53,7 +48,7 @@ fr_scan_t fr_scan(const uint8_t *b, size_t n, bsk_frame_t *f, size_t *len)
 {
     size_t l;
     if (b[0] != 0xF0) return FR_BAD;
-    if (n < 3) return FR_SHORT;                         /* le champ de longueur n'est pas encore lisible */
+    if (n < 3) return FR_SHORT;
     l = (size_t)b[1] | (size_t)b[2] << 8;
     if (l < BSK_FRAME_OVERHEAD + 1 || l > BSK_FRAME_MAX) return FR_BAD;
     if (l > n) return FR_SHORT;
@@ -61,7 +56,6 @@ fr_scan_t fr_scan(const uint8_t *b, size_t n, bsk_frame_t *f, size_t *len)
     return fr_decode(b, l, f) == E_OK ? FR_OK : FR_BAD;
 }
 
-/* `k` octets de `b` ajoutés au relevé `r` : comptés tous, recopiés tant qu'il a de la place. */
 static void raw_add(bsk_phy_raw_t *r, const uint8_t *b, size_t k)
 {
     size_t c = BSK_PHY_RAW_MAX - r->len;
@@ -100,14 +94,16 @@ bool rx_next(rx_t *r, uint64_t now, bsk_phy_event_t *e)
             frame = true;
             break;
         }
-        if (st == FR_SHORT && !stale) break;           /* rien n'est jeté : la suite est attendue */
-        pos++;                                          /* écarté, ou périmé */
+        /* Keep an incomplete candidate until its remaining bytes arrive or it expires. */
+        if (st == FR_SHORT && !stale) break;
+        pos++;
     }
-    raw_add(&r->junk, r->b, pos);                       /* hors du tampon : jamais rejugés */
+    raw_add(&r->junk, r->b, pos);
     consume(r, pos);
     e->t_us = now;
     if (r->junk.n && (frame || stale || r->junk.n == RX_CAP)) {
-        e->kind = BSK_PHY_ERROR;                        /* les octets écartés, avant la trame qui les suit */
+        /* Report accumulated junk before delivering the valid frame that follows it. */
+        e->kind = BSK_PHY_ERROR;
         e->u.err = E_FRAMING;
         e->u.raw = r->junk;
         r->junk.n = r->junk.len = 0;
@@ -152,7 +148,8 @@ uint64_t pres_deadline(const pres_t *p) { return p->raw && !p->present ? p->sinc
 
 bool pres_next(pres_t *p, uint64_t before, bsk_phy_event_t *e)
 {
-    bool drop = p->drop;                             /* tenue avec une insertion, la retombée la précède */
+    /* If both are pending, removal precedes insertion. */
+    bool drop = p->drop;
     if (drop ? p->drop_t > before : !p->ins || p->ins_t > before) return false;
     e->kind = BSK_PHY_PRESENCE;
     e->t_us = drop ? p->drop_t : p->ins_t;
@@ -167,9 +164,10 @@ uint8_t fault_events(fault_ev_t k, bsk_rail_t rail, bool on, uint64_t t, bsk_phy
     e[0] = (bsk_phy_event_t){.kind = BSK_PHY_FAULT, .t_us = t};
     e[0].u.fault.rail = rail;
     e[0].u.fault.on = on;
-    e[0].u.fault.active = k != FAULT_OFF && k != FAULT_REON;   /* le premier : l'activation, sauf après une retombée */
+    /* An inferred reactivation first reports the preceding deactivation. */
+    e[0].u.fault.active = k != FAULT_OFF && k != FAULT_REON;
     if (k != FAULT_PULSE && k != FAULT_REON) return 1;
     e[1] = e[0];
-    e[1].u.fault.active = !e[0].u.fault.active;               /* le second, au même instant */
+    e[1].u.fault.active = !e[0].u.fault.active;
     return 2;
 }

@@ -1,5 +1,6 @@
 # The bench captures — how to read them
 
+[Français](traces.fr.md)
 
 ## 0. What this document is
 

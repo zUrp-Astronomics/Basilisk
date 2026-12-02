@@ -1,43 +1,27 @@
-/* SOURCE: composant led — le PWM de la LED de statut sur la carte
- * AUTHOR: engineer
- * DATE: 2026-10-10
- * STATUS: actif — la carte seule (LEDC d'ESP-IDF 5.3.2) ; joué par aucun test hôte : le rendu sur la carte v1.0
- *         (ESP32-C3) n'est pas vérifié ; ticket #574 : la cible esp32c3 ; ticket #606 : la carte v1.0 seule
- *
- * Le rendu de l'intensité de bsk_led_eval sur la LED de la carte (LED1 et LED2 de la carte v1.0), par le LEDC. */
-
-/* Pièges :
- *   - le timer et le canal LEDC sont distincts de ceux de la VD (LEDC_TIMER_0, LEDC_CHANNEL_0, phy.c), même mode basse
- *     vitesse, le seul du C3 (4 timers, 6 canaux) : le timer de la VD peut être reconfiguré à chaque session
- *     (bsk_phy_vd) sans toucher la LED ;
- *   - 14 bits à 2 kHz (32,8 MHz, sous les 80 MHz de l'APB) : un pas de 0,006 % du rapport cyclique, pour un plafond
- *     faible (à 1 %, la respiration de 10 à 50 % va de 16 à 82 pas). 14 bits est la résolution maximale des timers du
- *     LEDC du C3 (SOC_LEDC_TIMER_BIT_WIDTH, ESP-IDF 5.3.2) ;
- *   - le sens de la broche (pins.h) est porté par le LEDC (output_invert), pas par le calcul : un rapport cyclique nul est
- *     la LED éteinte ;
- *   - sur le C3, les timers basse vitesse partagent une seule source ; LEDC_AUTO_CLK prend l'APB (80 MHz) en premier
- *     (LEDC_LL_GLOBAL_CLOCKS), qui sert la LED (diviseur 625) comme la VD à 60 Hz en 13 bits (41666) : pas de conflit.
- *     Les diviseurs du LEDC sont à l'échelle de 256 (8 bits de fraction) : 625 vaut 2,44, 41666 vaut 162,76, sous le
- *     plafond du registre de diviseur (18 bits, 1023,99). Lu dans les sources d'ESP-IDF 5.3.2, non vérifié sur la carte ;
- *   - un LEDC qui refuse sa configuration laisse la LED éteinte, sans rien d'autre : la LED ne décide rien. */
+/* The board's status LED: PIN_LED driven by LEDC PWM at the level bsk_led_eval computes, on the session
+ * task. It uses an LEDC timer and channel separate from VD's; both still share the C3 clock domain. The
+ * 14-bit resolution preserves low-brightness steps. A configuration failure disables the LED without
+ * stopping lens control. */
 #include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_timer.h"
 
 #include "bsk_led.h"
 #include "bsk_session.h"
-#include "pins.h"   /* PIN_LED, LED_ACTIVE_LOW */
+#include "pins.h"
 
 #define LED_TIMER   LEDC_TIMER_1
 #define LED_CHANNEL LEDC_CHANNEL_1
 #define LED_MODE    LEDC_LOW_SPEED_MODE
 #define LED_RES     LEDC_TIMER_14_BIT
 #define LED_HZ      2000u
-#define LED_MAX     ((1u << 14) - 1u)
+#define LED_MAX     ((1u << LED_RES) - 1u)   /* LEDC_TIMER_<n>_BIT equals n (hal/ledc_types.h, ESP-IDF 5.3.2). */
 
 static bool     ok;
-static uint32_t duty = UINT32_MAX;     /* le rapport cyclique posé ; aucun avant le premier */
-static uint64_t next;                  /* la prochaine évaluation */
+/* Cache the applied duty; UINT32_MAX forces the first update. */
+static uint32_t duty = UINT32_MAX;
+static uint64_t next;
 
 static void put(uint16_t v)
 {
@@ -67,7 +51,9 @@ void bsk_led_board_init(void)
         .flags = {.output_invert = LED_ACTIVE_LOW},
     };
     ok = ledc_timer_config(&t) == ESP_OK && ledc_channel_config(&c) == ESP_OK;
-    bsk_led_init(now);
+    /* The accessor only reads a state kept by ESP-IDF's tick hook, which samples the SOF bit (driver/usb_serial_jtag.h).
+     * The USB Serial/JTAG console of sdkconfig.defaults links that hook whether or not this code reads it. */
+    bsk_led_init(now, usb_serial_jtag_is_connected);
     next = now;
     bsk_led_board_service(now);
 }
@@ -77,7 +63,8 @@ void bsk_led_board_service(uint64_t now_us)
     bsk_status_t st;
     if (now_us < next) return;
     next += BSK_LED_TICK_US;
-    if (next <= now_us) next = now_us + BSK_LED_TICK_US;   /* en retard : pas de rattrapage, la cadence reprend d'ici */
+    /* Skip missed evaluations rather than replaying obsolete LED samples. */
+    if (next <= now_us) next = now_us + BSK_LED_TICK_US;
     bsk_session_status(&st);
     put(bsk_led_eval(&st, now_us));
 }

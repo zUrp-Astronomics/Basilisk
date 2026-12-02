@@ -1,9 +1,4 @@
-# SOURCE: spec de l'atelier § 7 — bench_core
-# AUTHOR: engineer
-# DATE: 2026-10-03
-# STATUS: actif
-#
-# Le filtre de fil, dernier avant la PHY.
+# The bench_core component: the allowlist every frame to the lens passes (bsk_bench_core.h).
 idf_component_register(
     SRCS "bench_core.c"
     INCLUDE_DIRS "../../include"

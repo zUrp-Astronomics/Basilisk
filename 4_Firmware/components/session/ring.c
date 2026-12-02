@@ -1,59 +1,55 @@
-/* SOURCE: composant session — la bague de l'objectif (voir ring.h)
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — C pur, sans ESP-IDF : compilé aussi par les tests hôte
- *
- * Le rôle de la bague et, en rôle ouverture, la consigne d'ouverture qu'elle pilote ; une ligne de journal par geste.
- *
- * Invariant : le bit du 0x04 est posé si et seulement si r.role == RING_APERTURE (role et ring_forget seuls écrivent
- * l'un et l'autre). */
+/* The lens ring (ring.h). Invariant: the 0x04 body-AF bit is set exactly when role ==
+ * RING_APERTURE; role() and ring_forget update both together. */
 #include "ring.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "bsk_journal.h"
+#include "bsk_session.h"
 #include "bsk_txn.h"
 #include "lens_rx.h"
 
-#define BODY_AF_OFF 3u        /* offset 3 du 0x04 */
-#define BODY_AF_BIT 0x02u     /* le « mode AF du boîtier » : posé, l'objectif lâche le focus ; indépendant du bit AF du 0x03 */
-#define SW_MF       0x02u     /* offset 62, bit 1 : position MF */
-#define PULSES      2         /* unités de la somme de l'offset 60 par tiers */
-#define PAUSE_US    400000u   /* une pause clôt le geste */
-#define PUB_US      1000000u  /* sans changement de l'ouverture publiée depuis 1 s, les impulsions reprennent (aperture) */
-#define CAP_PER_S   3u        /* décision de l'humain : 3 tiers par seconde au plus */
-#define GESTURE_N   4096u     /* un geste est clos à son 4096e 0x05 non nul (aperture) */
+#define BODY_AF_OFF 3u        /* 0x04 data offset, excluding type. */
+/* Body AF-mode bit releases lens focus control; independent of the 0x03 AF hold bit. */
+#define BODY_AF_BIT 0x02u
+#define SW_MF       0x02u     /* 0x05 offset 62 bit 1 selects MF. */
+#define PULSES      2         /* Signed offset-60 units per third-stop. */
+#define PAUSE_US    400000u   /* Silence interval ending a gesture. */
+#define PUB_US      1000000u  /* Suppress pulse input after a reported aperture change. */
+#define CAP_PER_S   3u        /* Maximum pulse-driven third-stops per second. */
+#define GESTURE_N   4096u     /* Bound gesture accumulators under a continuous nonzero stream. */
 
-/* Les crans d'un tiers (f/1.0 à f/45), en codes 256(Av+16) : lround(256 × (2·log2(f) + 16)). La SESSION ne parle qu'en
- * codes objectif : le cran le plus proche est cherché en codes, pas en f/. La même échelle est en f/ x10 dans la couche
- * HOTE (host.c, thirds), le nom usuel d'une ouverture relue : les deux sont confrontées cran par cran à une liste écrite
- * à la main (test_session_script, t_thirds). */
-static const uint16_t THIRDS[] = {0x1000, 0x1046, 0x1087, 0x10F9, 0x115B, 0x11B2, 0x1200, 0x1246, 0x12A5, 0x12F9, 0x135B, 0x139D,
-                                  0x1400, 0x1457, 0x14A5, 0x14F9, 0x1550, 0x15A8, 0x1600, 0x1657, 0x16A5, 0x16EB, 0x1767, 0x179D,
-                                  0x1800, 0x1857, 0x18A5, 0x18EB, 0x194A, 0x19B7, 0x1A00, 0x1A57, 0x1AA5, 0x1AFC};
+/* Third-stop scale (f/1.0 to f/45) in lens codes 256(Av+16): the code column of SESSION's shared
+ * scale (BSK_APERTURE_THIRDS, bsk_session.h). Search in code space to keep floating point out of
+ * SESSION. */
+#define CODE(code, fnum) code,
+static const uint16_t THIRDS[] = {BSK_APERTURE_THIRDS(CODE)};
+#undef CODE
 #define N_THIRDS (sizeof THIRDS / sizeof THIRDS[0])
 
-_Static_assert(BODY_AF_OFF < BSK_TXN_LOOP04_LEN - 1, "le bit est dans le 0x04");
+_Static_assert(BODY_AF_OFF < BSK_TXN_LOOP04_LEN - 1, "the bit is in the 0x04");
 
 static struct {
     bsk_ring_t role;
-    bool       said[3];       /* le journal a dit l'offset 62, 64, 66 dans cette session */
-    uint8_t    last[3];       /* ... cette valeur */
+    /* First-value/change suppression for the optional offsets logged by watch(). */
+    bool       said[3];
+    uint8_t    last[3];
 
-    /* le geste, oublié à chaque bascule de rôle */
-    int32_t    accum;         /* la somme de même sens, pas encore un tiers */
-    int32_t    gesture;       /* la somme signée de l'offset 60 sur le geste */
-    uint32_t   thirds;        /* ... les tiers qui ont changé la consigne pendant lui */
-    uint32_t   frames;        /* ... les 0x05 non nuls qu'il a comptés */
-    uint32_t   capped;        /* ... les tiers que le cap a perdus */
-    uint64_t   third_us;      /* le dernier tiers appliqué ; ni le geste ni la session ne l'oublient (0 au
-                                 démarrage : READY, où la bague agit, vient des secondes plus tard) */
-    uint64_t   last_us;       /* la dernière impulsion */
-    uint16_t   pub_code;      /* la dernière ouverture publiée, 0 : aucune */
-    bool       pub;           /* l'objectif publie son ouverture : les impulsions attendent */
-    uint64_t   pub_us;        /* ... depuis ce changement */
-    bool       quiet;         /* l'offset 60 est revenu à 0 depuis le dernier mouvement de focus (ou avant READY) */
+    int32_t    accum;         /* Same-direction pulse remainder below one third-stop. */
+    int32_t    gesture;
+    uint32_t   thirds;        /* Third-stops that actually changed the target. */
+    uint32_t   frames;
+    uint32_t   capped;
+    /* Timestamp of the last rate-admitted step attempt; preserved across gestures, role changes
+     * and sessions. */
+    uint64_t   third_us;
+    uint64_t   last_us;
+    uint16_t   pub_code;
+    bool       pub;
+    uint64_t   pub_us;
+    /* Offset 60 returned to zero after the last period with turn disabled. */
+    bool       quiet;
 } r;
 
 static void gesture_forget(void)
@@ -76,8 +72,8 @@ static void role(bsk_ring_t v)
     bsk_journal_ring(v == RING_APERTURE);
 }
 
-/* Un tiers : le cran le plus proche de la consigne, puis le suivant (dir > 0, on ferme) ou le précédent (on ouvre),
- * bornés à la table ; session_aperture borne à la plage. Vrai si la consigne a changé. */
+/* Use the nearest conventional third-stop as the starting point. Count only changes surviving
+ * the shared aperture clamp. */
 static bool step(int dir)
 {
     int cur = session_aperture_target();
@@ -90,7 +86,8 @@ static bool step(int dir)
     return session_aperture_target() != cur;
 }
 
-/* La fin du geste, close par la pause ou par un changement de sens : sa ligne, et le suivant repart. */
+/* Finish only the summary counters; callers decide whether to discard the pulse remainder. The
+ * hard gesture bound preserves that remainder. */
 static void gesture_end(void)
 {
     bsk_journal_gesture(r.gesture, r.thirds, r.frames, r.capped);
@@ -100,31 +97,16 @@ static void gesture_end(void)
     r.capped = 0;
 }
 
-/* La bague en rôle ouverture, à chaque 0x05.
- * L'offset 60 est compté à sa valeur signée : le 135 n'y publie qu'un drapeau ±1, le Tamron F051 un compte de fronts
- * (7_Docs/E-Mount/protocol.md § 7.5). PULSES unités de même sens font un tiers, le reste est gardé ; un changement de
- * sens repart de zéro, la pause clôt le geste et jette le reste.
- * Le cap : deux tiers appliqués par la bague sont séparés d'au moins 1/CAP_PER_S s. Un tiers dû avant est PERDU, pas
- * différé : retiré de la somme, compté dans la ligne du geste. Rien n'est appliqué sur un 0x05 sans impulsion : la bague
- * arrêtée, l'ouverture s'arrête. Le cap court à travers gestes, bascules et sessions : il borne la bague, pas un geste.
- * L'ouverture publiée et CMD_APERTURE_SET n'y passent pas.
- * La borne : un geste est clos à son GESTURE_N-ième 0x05 non nul, sa ligne écrite comme à la pause, et le suivant repart
- * de là ; le reste de la somme (accum) et le cap (third_us) n'en sont pas touchés, et la pause jette ce reste même quand
- * la borne a déjà clos le geste : la consigne suit les mêmes tiers qu'un geste non borné. Sans elle, un flux continu à +127 ferait déborder la somme signée (int32_t, un comportement
- * indéfini) après 2^31 / 127 trames, 78 h à 60 Hz. Bornés, la somme tient en 128 × GESTURE_N, et thirds, frames et
- * capped en 64 × GESTURE_N (au plus (1 + 128) / PULSES tiers dus par trame). GESTURE_N 0x05 non nuls, c'est plus d'une
- * minute de bague tournée dans un sens sans pause de 400 ms, à 60 Hz, quand le cap parcourt les 34 crans de la table en
- * moins de 12 s : la borne ne coupe qu'un flux défectueux, jamais un geste.
- * La suspension : une ouverture publiée qui change fait taire les impulsions PUB_US. Elle défend un objectif qui publie
- * les deux pour le même geste : le Samyang AF 16 F2.8 P. Il pose ±1 à l'offset 60 à chaque front de bague, dans toutes
- * les configurations du commutateur, et, en position APERTURE avec le bit AF du boîtier, publie aux offsets 17-19
- * l'ouverture tirée du même compte de fronts (7_Docs/E-Mount/samyang.md § 5.5). Sans elle, un front ferait un pas par
- * l'ouverture publiée et un autre par l'offset 60. Le 135 n'a jamais les deux à la fois (ouverture publiée en position
- * APERTURE seulement, et l'offset 60 y vaut alors 0, samyang.md § 5.4, § 5.5), ni les autres Samyang lus
- * (§ 5.5), ni le F051 (offsets 17-19 jamais écrits, tamron.md § 2.5). */
+/* Offset 60 is a signed pulse count on some lenses, not merely +/-1. Discard rate-capped steps
+ * instead of deferring them, so aperture stops when the ring stops.
+ * Bound summary counters under continuous input without losing the pulse remainder or rate
+ * history. Reversal/pause still discard the remainder even after a summary boundary.
+ * A Samyang can publish a changed aperture and ring pulses for the same gesture
+ * (7_Docs/E-Mount/samyang.md § 5.5). A changed reported aperture therefore suppresses pulses for
+ * PUB_US to avoid double-counting; its first value only establishes a baseline. */
 static void aperture(const lens_rx_t *l, uint64_t t)
 {
-    if (l->ap_ring && r.pub_code && l->ap_ring != r.pub_code) {   /* l'ouverture publiée, crue si elle change */
+    if (l->ap_ring && r.pub_code && l->ap_ring != r.pub_code) {
         r.pub = true;
         r.pub_us = t;
         session_aperture(l->ap_ring);
@@ -145,7 +127,7 @@ static void aperture(const lens_rx_t *l, uint64_t t)
                 r.third_us = t;
                 r.thirds += step(r.accum);
             } else {
-                r.capped++;                                       /* perdu, pas différé */
+                r.capped++;
             }
             r.accum -= r.accum > 0 ? PULSES : -PULSES;
         }
@@ -156,7 +138,6 @@ static void aperture(const lens_rx_t *l, uint64_t t)
     }
 }
 
-/* Une ligne par offset qui change, jamais une par trame. */
 static void watch(unsigned i, bool have, uint8_t off, uint8_t v)
 {
     if (!have || (r.said[i] && r.last[i] == v)) return;
@@ -169,7 +150,8 @@ void ring_init(void) { memset(&r, 0, sizeof r); }
 
 void ring_forget(void)
 {
-    r.role = RING_UNKNOWN;                         /* le geste avec lui : role() l'oublie à la première bascule */
+    /* The next known role transition clears gesture state; preserve cross-session rate timing. */
+    r.role = RING_UNKNOWN;
     bsk_txn_loop04(BODY_AF_OFF, BODY_AF_BIT, 0);
     memset(r.said, 0, sizeof r.said);
 }
@@ -177,15 +159,15 @@ void ring_forget(void)
 void ring_frame(uint8_t type, uint64_t t, bool turn)
 {
     const lens_rx_t *l = lens_rx();
-    /* Jamais le 0x06 : ses offsets 32 à 38 sont la trace de vitesse du focus, pas la bague (l'expression est de
-     * weiziqian, https://github.com/weiziqian/E-mount-protocol-RE) ; le Sony les rend non nuls quand on tourne sa bague
-     * en AF (son asservissement tremble), et un tiers partait sans geste à son démarrage. */
+    /* Do not interpret 0x06 velocity-history bytes as ring input: Sony AF activity makes them
+     * nonzero, which would step the aperture unintentionally. Ring input comes only from 0x05
+     * (7_Docs/PROTOCOL.md § 2; weiziqian's E-mount-protocol-RE). */
     if (type != 0x05) return;
     watch(0, l->have62, 62, l->o62);
     watch(1, l->have64, 64, l->o64);
     watch(2, l->have66, 66, l->o66);
     if (l->have62) role(l->o62 & SW_MF ? RING_FOCUS : RING_APERTURE);
-    if (!turn) r.quiet = false;                   /* la garde du mouvement de focus (ring.h) */
+    if (!turn) r.quiet = false;
     else if (!l->move) r.quiet = true;
     if (r.role == RING_APERTURE && r.quiet) aperture(l, t);
 }

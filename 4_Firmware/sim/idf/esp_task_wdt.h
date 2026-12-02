@@ -1,4 +1,4 @@
-/* L'ESP-IDF simulé de test_store (sim/test/test_store.c) : le chien de garde des tâches, sans effet. */
+/* The simulated ESP-IDF of test_store (sim/test/test_store.c): the task watchdog, without effect. */
 #ifndef SIM_IDF_ESP_TASK_WDT_H
 #define SIM_IDF_ESP_TASK_WDT_H
 

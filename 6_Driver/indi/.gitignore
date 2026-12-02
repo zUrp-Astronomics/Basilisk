@@ -1,6 +1,3 @@
-# SOURCE: le build du driver INDI (build.sh, cmake)
-# AUTHOR: engineer
-# DATE: 2026-10-03
-# STATUS: actif
+# The outputs of the INDI driver's scripts: build.sh (cmake) and test.sh.
 build/
 build-test/

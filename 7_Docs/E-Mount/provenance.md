@@ -1,5 +1,7 @@
 # Evidence and publication boundary
 
+[Français](provenance.fr.md)
+
 ## Evidence is scoped
 
 | Source | What it establishes | What it does not establish |

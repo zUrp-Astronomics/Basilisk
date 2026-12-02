@@ -1,15 +1,8 @@
-/* SOURCE: spec de l'atelier § 3.1 et § 8 — SESSION
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — C pur, sans ESP-IDF : compilé aussi par les tests hôte ; ticket #674 : la position de reprise (restore.h) ;
- *         ticket #685 : la reprise ne coupe jamais les rails (son paramètre de coupure retiré) ; ticket #689 : un délai qui
- *         suit une action de la carte se compte depuis l'instant réel de l'action (settle) ; ticket #691 : les fenêtres de la
- *         poignée de main aussi, et une commande agit à son instant réel (bsk_session_real)
- *
- * Le superviseur de la session (bsk_session.h), en machine à états explicite : une variable d'état publiée
- * (bsk_session_state_t), une étape dans l'état (step_t, interne), des transitions nommées (to_off, to_powering,
- * to_identifying, to_homing, to_ready, to_recovering, to_fault). Les bornes ne sont pas mesurées : l'objectif les publie
- * dans son 0x06, offsets 7-10. */
+/* The SESSION supervisor: the lens lifecycle (OFF, POWERING, IDENTIFYING, HOMING, READY, RESTORING,
+ * RECOVERING, FAULT), the private steps that sequence each state, and the order in which the
+ * submodules (init, motion, ring, mark, cmd, restore) run on each event and deadline. The published
+ * state is separate from the private step; bsk_session.h defines the caller's clock and command
+ * contracts. */
 #include "bsk_session.h"
 
 #include <string.h>
@@ -30,86 +23,85 @@
 #define MS 1000u
 
 #define RAIL_MS        50u
-#define HS_LOW_MS      15u    /* l'état 1 de l'objectif se réinitialise après 10 ms */
+#define HS_LOW_MS      15u    /* Lens state-1 reset timing used by the startup sequence. */
 #define HS_HOLD_MS     3u
 #define AF_STOP_MS     100u
 #define MAX_FAILS      4
 #define VD_HZ          60u
-#define ACK_CAP        8u     /* bsk_session.h : au plus quatre accusés non lus */
-#define AP_OFF         3u     /* la consigne d'ouverture : offsets 3-4 et 5-6 du 0x03, octet de type exclu */
-#define AP_F18         0x11B2u /* f/1,8, la consigne de chaque session */
-#define STEP_EVENTS    64u    /* les événements de PHY traités par pas, au plus (audit M10) */
-#define MARK_WAIT_MS   500u   /* la lecture de la marque attendue au plus ; choisie, non mesurée (le magasin de la carte lit
-                                 un u32 en NVS ; SESSION lui rend la main à chaque tour) */
+#define ACK_CAP        8u
+/* Two aperture fields in 0x03 data offsets 3-4 and 5-6, excluding type. */
+#define AP_OFF         3u
+#define AP_F18         0x11B2u /* Initial aperture target, f/1.8; clamped after range decoding. */
+#define STEP_EVENTS    64u
+/* Selected mark-read wait budget, not a measured NVS latency bound. */
+#define MARK_WAIT_MS   500u
 
-static const uint8_t HOME10[] = {0x10, 0x08};   /* bit 3 : la mise au point seule */
+static const uint8_t HOME10[] = {0x10, 0x08};   /* Bit 3 requests focus-only homing. */
 
-/* La poignée de main, sur les niveaux de LENS_CS : BODY_CS basse 15 ms, haute, LENS_CS attendue haute (déjà haute
- * comprise), 3 ms, BODY_CS basse, LENS_CS attendue basse, puis le 0x01 ; une échéance manquée mène aussi au 0x01, qui
- * tranche. Le niveau est lu au POWERING, puis suivi par ses changements : PHY ne publie que des fronts, et un Sony resté
- * alimenté tient LENS_CS haute avant la poignée de main. */
+/* TRANSACTION's builders do not check their bounds (bsk_txn.h): the aperture target, offsets
+ * AP_OFF to AP_OFF + 3, lies within 0x03; the homing 0x10 fits in a message. */
+_Static_assert(AP_OFF + 3 < BSK_TXN_LOOP03_LEN - 1, "the aperture setpoint is in the 0x03");
+_Static_assert(sizeof HOME10 <= BSK_MSG_MAX, "the homing 0x10 fits in a message");
+
+/* Handshake: BODY_CS low 15 ms, high, wait for LENS_CS high, 3 ms, BODY_CS low, wait for LENS_CS
+ * low, then 0x01. It observes LENS_CS levels, read at POWERING then tracked by edges, not only
+ * new edges: a powered Sony can already hold it high. Either wait times out into 0x01
+ * initialization, whose result decides whether communication works. */
 typedef enum {
     S_NONE,
-    /* POWERING */
-    S_RAIL_LOGIC,   /* rail logique posé : 50 ms */
-    S_RAIL_MOTOR,   /* rail moteur posé : 50 ms */
-    S_HS_LOW,       /* poignée de main : BODY_CS basse, 15 ms */
-    S_HS_UP,        /* BODY_CS haute : LENS_CS attendue haute */
-    S_HS_HOLD,      /* LENS_CS haute : 3 ms */
-    S_HS_DOWN,      /* BODY_CS basse : LENS_CS attendue basse */
-    /* IDENTIFYING */
-    S_INIT,         /* une requête de l'init en vol (init.h) */
-    S_FIRST05,      /* boucle lancée après l'init : premier 0x05, sans échec */
-    S_PROBE05,      /* sonde standard : un 0x05 */
-    /* HOMING */
-    S_HOME_PAUSE,   /* 0x1C émis : 100 ms */
-    S_HOME10,       /* 0x10 08 en vol */
-    S_STILL,        /* immobilité */
-    /* IDENTIFYING ou HOMING, la fin du démarrage */
-    S_MARK,         /* la lecture de la marque attendue */
-    /* READY, RESTORING */
-    S_WATCH,        /* détecteur de perte armé */
-    /* RECOVERING */
-    S_REC_WAIT,     /* attente entre deux essais */
+    S_RAIL_LOGIC,
+    S_RAIL_MOTOR,
+    S_HS_LOW,
+    S_HS_UP,        /* BODY_CS high; wait for LENS_CS high. */
+    S_HS_HOLD,      /* Hold after observing LENS_CS high. */
+    S_HS_DOWN,      /* BODY_CS low; wait for LENS_CS low. */
+    S_INIT,
+    S_FIRST05,      /* Loop started; wait for a usable first 0x05. */
+    S_PROBE05,
+    S_HOME_PAUSE,   /* Pause after requesting stop before startup homing. */
+    S_HOME10,
+    S_STILL,
+    S_MARK,
+    S_WATCH,        /* Stream monitoring: READY/RESTORING stream loss, FAULT staleness only. */
+    S_REC_WAIT,
 } step_t;
 
 static struct {
     bsk_session_params_t p;
     bsk_session_state_t  state;
     step_t               step;
-    uint64_t             now;         /* l'heure historique : celle de l'événement ou de l'échéance traités (run) */
-    uint64_t             real;        /* l'instant réel du pas, `now_us` de bsk_session_step, ou d'une commande entre deux
-                                         pas (bsk_session_real) */
-    uint64_t             due;         /* échéance de l'étape, UINT64_MAX sinon */
+    uint64_t             now;         /* Historical event/deadline time advanced by run(). */
+    /* Real-time sample for the current step or inter-step command, supplied by bsk_session_real. */
+    uint64_t             real;
+    uint64_t             due;         /* Current step deadline, or UINT64_MAX. */
     bool                 vd_on;
-    bool                 lens_cs;     /* lue au POWERING, puis suivie par BSK_PHY_LENS_CS */
-    uint64_t             hs_body_up;  /* poignée de main : BODY_CS levée, à l'instant réel (acted), pour le journal */
-    uint64_t             hs_up_us;    /* LENS_CS vue haute, après BODY_CS levée */
-    int                  fails;       /* échecs comptés consécutifs */
+    bool                 lens_cs;     /* Initial physical level, then updated by LENS_CS events. */
+    /* acted() timestamp of BODY_CS rise, for handshake diagnostics. */
+    uint64_t             hs_body_up;
+    /* Observed LENS_CS rise latency after BODY_CS, in microseconds; zero when already high. */
+    uint64_t             hs_up_us;
+    int                  fails;
     bsk_err_t            last_error;
 
-    uint16_t             ap;          /* la consigne d'ouverture posée dans le 0x03 */
-    uint64_t             t05, t06;    /* S_WATCH : le dernier 0x05, le dernier 0x06 lus, ou l'entrée dans l'état */
+    uint16_t             ap;
+    /* Last accepted 0x05/0x06 timestamps, initially S_WATCH entry time. */
+    uint64_t             t05, t06;
 
-    /* cette session : oublié par forget(), avec ce que l'objectif a publié (lens_rx.h) */
-    still_t  home_still;              /* l'immobilité du homing de démarrage (S_STILL) */
+    still_t  home_still;
 
-    /* D2 et CMD_DETACH */
-    bool     present;                 /* dernier état de D2 rapporté par PHY */
-    bool     held;                    /* CMD_DETACH : OFF tenu jusqu'au prochain CMD_ATTACH */
+    bool     present;
+    bool     held;                    /* Explicit OFF hold from DETACH, cleared by ATTACH. */
 
-    /* les accusés, dans l'ordre (bsk_session_ack) */
     bsk_ack_t acks[ACK_CAP];
     unsigned  ack_head, ack_n;
 
-    /* DEBUG (bsk_session_debug), à zéro au démarrage de la carte : les événements de PHY datés avant le précédent */
-    uint64_t  ev_t;                   /* l'instant du dernier événement reçu */
+    /* Board-lifetime diagnostics for PHY timestamps arriving out of order. */
+    uint64_t  ev_t;
     uint32_t  ev_back, ev_back_us;
 } s;
 
-/* Les transitions, publiées dans l'instantané et au journal ; celles de MOUVEMENT le sont par motion.c. La sortie de
- * RESTORING et sa cause s'écrivent après la ligne de la transition : sous le plafond de 30 lignes par seconde, la
- * transition passe avant son détail (le démarrage du 135 sous LOG ON en écrit 29 dans sa première seconde). */
+/* Log the state transition before its restoration detail, so a limited journal retains the
+ * context first. */
 static void enter(bsk_session_state_t st)
 {
     bool left = s.state == SESSION_RESTORING && st != SESSION_RESTORING;
@@ -118,9 +110,7 @@ static void enter(bsk_session_state_t st)
     if (left) bsk_journal_restore_end(st == SESSION_READY ? restore_cause() : bsk_state_name((uint8_t)st));
 }
 
-/* La consigne d'ouverture, un code 256(Av+16) petit-boutiste, deux fois (offsets 3-4 et 5-6 du 0x03) : le F051 lit l'une
- * ou l'autre selon le bit 7 de l'offset 7. Tenue par TRANSACTION pour chaque paire suivante. Non bornée ici : bornée à la
- * plage du 0x08 par session_aperture (cmd.c) ; celle de chaque session, f/1,8, l'est à la réponse au 0x08 (on_frame). */
+/* Write both aperture fields: the documented F051 chooses between them using another mode bit. */
 void session_aperture_hold(uint16_t code)
 {
     s.ap = code;
@@ -129,24 +119,27 @@ void session_aperture_hold(uint16_t code)
 
 uint16_t session_aperture_target(void) { return s.ap; }
 
-/* Rien de collant d'une session à l'autre. */
+/* Forget lens-session state in dependency order: stop transactions before resolving held
+ * operations, clear decoded identity before recomputing recognition. Keep board-lifetime state,
+ * pending store writes, recovery position and CUSTOM desynchronization according to their
+ * owners' contracts. */
 static void forget(void)
 {
     bsk_txn_loop(false);
     lens_rx_forget();
     motion_forget();
-    ring_forget();                    /* le rôle et le bit du 0x04 */
-    mark_forget();                    /* la clé, le sens, l'appui en cours */
+    ring_forget();
+    mark_forget();
     session_aperture_hold(AP_F18);
-    init_forget();                    /* le reset soft, l'init faite, la reconnaissance */
-    cmd_forget();                     /* CMD_LENS_CUSTOM en vol, ACK_FAILED */
+    init_forget();
+    cmd_forget();
 }
 
-/* ─────────────────────────── les accusés ─────────────────────────── */
 
-static void ack(uint32_t seq, bsk_ack_result_t r, bsk_err_t why)
+/* MOTION and command admission queue their acknowledgements here (motion.h). */
+void session_ack(uint32_t seq, bsk_ack_result_t r, bsk_err_t why)
 {
-    if (s.ack_n == ACK_CAP) {                       /* hors contrat (bsk_session.h) : le plus ancien est perdu */
+    if (s.ack_n == ACK_CAP) {
         s.ack_head = (s.ack_head + 1) % ACK_CAP;
         s.ack_n--;
     }
@@ -154,47 +147,31 @@ static void ack(uint32_t seq, bsk_ack_result_t r, bsk_err_t why)
     s.ack_n++;
 }
 
-/* motion.h : MOUVEMENT rend ici les accusés de ses commandes. */
-void session_ack(uint32_t seq, bsk_ack_result_t r, bsk_err_t why) { ack(seq, r, why); }
-
-/* cmd.h : le goto du bouton lit son premier accusé, le dernier déposé. */
+/* board_goto reads its synchronous admission acknowledgement without draining the host queue. */
 const bsk_ack_t *session_ack_last(void) { return &s.acks[(s.ack_head + s.ack_n - 1) % ACK_CAP]; }
 
-/* ─────────────────────────── transitions ─────────────────────────── */
 
-/* Une échéance qui borne une attente (de l'objectif : un flux, l'immobilité ; du magasin), ou l'attente entre deux
- * essais : comptée sur l'heure historique, si bien qu'un événement daté avant elle est à l'heure, même lu par un pas en
- * retard (run, bsk_session_step). Les fenêtres de la poignée de main se comptent depuis BODY_CS (settle). */
+/* Response waits follow event time, so late consumption does not turn an on-time reply into a
+ * timeout. Use settle for delays following board actions. */
 static void wait_for(step_t st, uint32_t ms)
 {
     s.step = st;
     s.due = s.now + (uint64_t)ms * MS;
 }
 
-/* L'instant réel d'une action de la carte sur l'objectif : le début du pas qui l'exécute, ou l'heure historique si elle est
- * plus tardive (un événement daté après le début du pas, que l'action suit). Le temps passé dans le pas avant l'action
- * n'est pas compté, comme pour la fenêtre de la paire (txn.c, on_time). Une commande déposée entre deux pas agit à son
- * instant réel (bsk_session_real), pas à celui du dernier pas : un CMD_ATTACH allume le rail logique quand il arrive. */
+/* Later of event/deadline time and the caller's real-time sample; not a fresh clock read. */
 static uint64_t acted(void) { return s.now > s.real ? s.now : s.real; }
 
-/* Un délai minimal du matériel ou du protocole qui suit une action de la carte (RAIL_MS après un rail, HS_LOW_MS après
- * BODY_CS basse, HS_HOLD_MS de BODY_CS haute tenue, AF_STOP_MS après le 0x1C) : compté depuis l'instant réel de l'action,
- * jamais depuis l'heure historique. Un pas en retard rattrape ses échéances une à une (run) : un délai posé depuis une
- * échéance passée échoirait aussitôt, et l'action suivante partirait dans le même pas (audit du 2026-10-23, R-02 : 150 ms
- * sans pas après le rail logique, et rail moteur, lignes, BODY_CS basse puis haute partaient au même instant).
- * Les deux fenêtres de la poignée de main (handshake_ms, après BODY_CS levée puis rabaissée) aussi : l'objectif ne voit
- * le signal qu'à son mouvement réel. Comptées depuis l'heure historique, un pas en retard de plus de 500 ms levait BODY_CS
- * et la rabaissait dans le même pas, `never_high` sans que l'objectif ait eu le moindre délai (ticket #691). Elles restent
- * des fenêtres : un front de LENS_CS daté avant leur échéance est à l'heure, même lu par un pas en retard (run). */
+/* Do not base rail/handshake delays on an expired historical deadline: catch-up could otherwise
+ * toggle successive outputs without the intended wait. */
 static void settle(step_t st, uint32_t ms)
 {
     s.step = st;
     s.due = acted() + (uint64_t)ms * MS;
 }
 
-/* TXD, BODY_CS et VD au repos (haute impédance, tirées bas), avant que les rails ne soient coupés : une ligne haute vers
- * un objectif non alimenté l'alimenterait. Relâchée, BODY_CS retombe : une poignée de main interrompue ne la laisse pas
- * haute. Les lignes ne sont pilotées de nouveau qu'une fois les deux rails établis (S_RAIL_MOTOR). */
+/* Release signal lines before cutting rails to avoid back-powering the lens. BODY_CS returns low
+ * even if handshake is interrupted; drive lines again only after both rails have settled. */
 static void lines_rest(void)
 {
     bsk_phy_lines(false);
@@ -202,12 +179,9 @@ static void lines_rest(void)
     s.vd_on = false;
 }
 
-/* D2 absent : lignes au repos, rails coupés, session oubliée, compteur à zéro, la position de reprise effacée
- * (l'objectif retiré, ou un geste de l'hôte : le prochain démarrage n'est pas une reprise), CMD_LENS_CUSTOM
- * désynchronisée levée. */
 static void to_off(void)
 {
-    motion_leave(E_ABORTED);          /* la retombée de D2, ou CMD_CLEAR_FAULT et CMD_DETACH (rien en vol) */
+    motion_leave(E_ABORTED);
     restore_drop();
     enter(SESSION_OFF);
     s.step = S_NONE;
@@ -216,25 +190,23 @@ static void to_off(void)
     lines_rest();
     bsk_phy_rail(BSK_RAIL_MOTOR, false);
     bsk_phy_rail(BSK_RAIL_LOGIC, false);
-    cmd_rails_cut();                  /* CMD_LENS_CUSTOM désynchronisée levée (cmd.h) */
+    cmd_rails_cut();
     s.fails = 0;
     s.last_error = E_OK;
 }
 
-/* Oubli, rail logique, 50 ms, rail moteur, 50 ms, VD, puis la poignée de main ; les lignes pilotées après la VD, rails
- * établis. Un rail, la VD ou les lignes refusés par le verrou de XDETECT (bsk_phy.h) ne sont pas lus ici : la retombée qui
- * l'a posé remonte en BSK_PHY_PRESENCE au pas suivant, et mène en OFF (on_event). */
+/* A removal may make PHY reject activation. Its retained presence event will drive SESSION to
+ * OFF; these calls do not infer removal from individual return values. */
 static void to_powering(void)
 {
     enter(SESSION_POWERING);
-    s.last_error = E_OK;              /* la raison d'un FAULT quitté par CMD_ATTACH ne vaut plus */
+    s.last_error = E_OK;
     forget();
-    s.lens_cs = bsk_phy_lens_cs();    /* déjà haute, aucun front ne le dira */
+    s.lens_cs = bsk_phy_lens_cs();
     bsk_phy_rail(BSK_RAIL_LOGIC, true);
     settle(S_RAIL_LOGIC, RAIL_MS);
 }
 
-/* Le 0x01, dans la milliseconde qui suit la poignée de main ; l'init (init.h) en vol. */
 static void to_identifying(void)
 {
     enter(SESSION_IDENTIFYING);
@@ -243,7 +215,6 @@ static void to_identifying(void)
     init_start(s.now);
 }
 
-/* Le homing du pilote : 0x1C, 100 ms, 0x10 08, immobilité. */
 static void to_homing(void)
 {
     enter(SESSION_HOMING);
@@ -251,11 +222,12 @@ static void to_homing(void)
     settle(S_HOME_PAUSE, AF_STOP_MS);
 }
 
-/* Un flux est arrêté à son dernier message plus lost_ms, plus 1 µs : constaté après lost_ms passés sans lui. */
+/* Use +1 microsecond because loss requires strictly more than lost_ms without a report. */
 static uint64_t lost_us(void) { return (uint64_t)s.p.lost_ms * MS + 1; }
 
-/* L'échéance du détecteur de perte : celle du premier des deux flux qui s'arrêterait, tant qu'elle n'est pas passée ;
- * passée (ce flux arrêté, ses données oubliées), celle de l'autre, la perte. */
+/* Schedule the earlier stream expiry first; after invalidating that stream, wait for the other.
+ * Both expired is link loss in READY or RESTORING. FAULT has no link loss: both expired only
+ * invalidate their data (fault_silent). */
 static void watch_due(void)
 {
     uint64_t d05 = s.t05 + lost_us(), d06 = s.t06 + lost_us();
@@ -263,11 +235,12 @@ static void watch_due(void)
     s.due = lo > s.now ? lo : hi;
 }
 
-/* Le détecteur de perte, armé en READY et en RESTORING, nulle part ailleurs. Chaque flux a son échéance, réarmée à chaque
- * 0x05 ou 0x06 lu (on_frame). À l'armement, elles partent de l'entrée, jamais de la dernière télémétrie : elle précède
- * toujours l'entrée, et plus vieille que lost_ms (une fin de démarrage à l'échéance du homing), elle ferait échoir le
- * détecteur dans le passé. Un flux arrêté lost_ms dans l'état rend ses données invalides (lens_rx_stale), l'autre
- * courant ; une perte n'est constatée qu'après lost_ms passés dans l'état sans 0x05 ni 0x06. */
+/* Stream monitoring, armed in READY, RESTORING and FAULT. Each stream's deadline is rearmed by
+ * every 0x05 or 0x06 read (on_frame), and starts from this entry time: startup telemetry always
+ * precedes entry (by up to MARK_WAIT_MS and still.c's gap), so counting from it could expire
+ * before lost_ms in the state, or in the past. Expiring one stream invalidates its data
+ * (lens_rx_stale); link loss requires lost_ms in READY or RESTORING without 0x05 or 0x06. FAULT
+ * has no link loss: both streams stopped only invalidate their data (fault_silent). */
 static void watch(void)
 {
     s.step = S_WATCH;
@@ -275,7 +248,6 @@ static void watch(void)
     watch_due();
 }
 
-/* READY : le compteur revient à zéro. */
 static void to_ready(void)
 {
     enter(SESSION_READY);
@@ -283,12 +255,25 @@ static void to_ready(void)
     watch();
 }
 
-/* FAULT, terminal : la boucle et la VD restent ce qu'elles étaient ; seule la retombée de D2 en sort ici. */
+/* FAULT has no automatic retry deadline and leaves loop/VD configuration unchanged. Removal or
+ * explicit host lifecycle commands can leave it. Its only deadlines are the streams': what a
+ * stopped stream carried is not published as true while the lens is silent. */
 static void to_fault(bsk_err_t why)
 {
     s.last_error = why;
     enter(SESSION_FAULT);
-    s.step = S_NONE;
+    watch();
+}
+
+/* Both streams expired in FAULT. Expiring at the same instant, neither has been invalidated by the
+ * other's deadline, so both are invalidated here. No state, rail, line or lens traffic follows,
+ * and no failure is counted: an automatic restart would loop forever on a lens whose homing fails.
+ * The next frame rearms the deadline of its stream (on_frame). */
+static void fault_silent(void)
+{
+    lens_rx_stale(0x06);
+    lens_rx_stale(0x05);
+    mark_frame(0x05);
     s.due = UINT64_MAX;
 }
 
@@ -298,55 +283,50 @@ static void to_recovering(void)
     wait_for(S_REC_WAIT, s.p.retry_wait_ms);
 }
 
-/* Un échec compté ; au 4e consécutif, FAULT avec E_LOST. */
 static void fail_counted(void)
 {
     if (++s.fails >= MAX_FAILS) to_fault(E_LOST);
     else to_recovering();
 }
 
-/* La fin d'un démarrage (l'init faite, ou le homing du pilote immobile) : la lecture de la marque de la clé courante
- * attendue (le magasin est asynchrone), et la position et les bornes d'un 0x06 (S_MARK, advance), MARK_WAIT_MS au plus,
- * dans l'état où elle est ; à l'échéance, pas de marque. */
 static void boot_end(void) { wait_for(S_MARK, MARK_WAIT_MS); }
 
-/* La lecture de la marque rendue ou échue : READY, ou RESTORING vers la position de reprise ou la marque, sur le trajet
- * que trace restore.h, où une perte est un échec compté comme en READY. `nomark` : le jeton du journal s'il n'y a ni
- * l'une ni l'autre (`nomark`, `storeer` la lecture en erreur, ou `timeout` à l'échéance de la lecture). */
+/* A mark-read timeout still considers any available mark/recovery target; it only supplies the
+ * skip reason if no target exists. Enter the state before logging the plan or skip detail. */
 static void boot_decide(const char *nomark)
 {
     if (!restore_plan()) {
         to_ready();
-        restore_skip(nomark);                       /* après la transition (enter) */
+        restore_skip(nomark);
         return;
     }
     enter(SESSION_RESTORING);
-    watch();                                        /* la perte, comme en READY : un échec compté (on_due) */
-    restore_start(s.now);                           /* après la transition : la ligne `* restore`, le premier goto */
+    watch();
+    restore_start(s.now);
 }
 
-/* La sonde standard : un 0x05 est arrivé. Servi quelle que soit sa marque. */
 static void served(void)
 {
-    if (init_done()) boot_end();                  /* pas de second homing */
+    /* Successful initialization already homed; do not repeat it. */
+    if (init_done()) boot_end();
     else to_homing();
 }
 
-/* Après une init commencée par un 0x01 répondu : l'objectif parle (un 0x01 muet ne mène jamais ici). */
+/* This probe follows a successful initial 0x01, so a completely silent lens cannot reach it. */
 static void probe(void)
 {
-    wait_for(S_PROBE05, s.p.probe05_ms);            /* un 0x05 déjà reçu sert tout de suite (advance) ;
-                                                       sinon un échec compté à l'échéance */
+    /* An existing valid 0x05 satisfies the probe immediately; only probe timeout counts as
+     * failure. */
+    wait_for(S_PROBE05, s.p.probe05_ms);
 }
 
-/* Ce que l'init (init.h) dit de faire après une réponse ; INIT_ASKING : une requête de l'init en vol, rien. */
 static void on_init(init_next_t n)
 {
     switch (n) {
-    case INIT_END:                                  /* la boucle lancée, premier 0x05 attendu */
+    case INIT_END:
         wait_for(S_FIRST05, s.p.first05_ms);
         break;
-    case INIT_FAIL:                                 /* muet après le reset soft */
+    case INIT_FAIL:
         fail_counted();
         break;
     case INIT_HOME_FAILED:
@@ -357,21 +337,25 @@ static void on_init(init_next_t n)
     }
 }
 
-/* HOMING : l'immobilité après le 0x10 08 mène à la fin du démarrage (still.h, le suivi du homing). */
 static void still_check(void)
 {
     if (still(&s.home_still, s.now)) boot_end();
 }
 
-/* ─────────────────────────── les réponses ─────────────────────────── */
 
-/* Appelée en S_INIT ou en S_HOME10 seulement (asking). */
+/* Called only for S_INIT or S_HOME10, as selected by asking(). */
 static void on_reply(bool ok, const bsk_frame_t *r, bsk_err_t why)
 {
     if (s.step == S_INIT) {
+        /* TRANSACTION ended the request on a frame of its type, so this is the init's own 0x08.
+         * r is its last reply when !ok, possibly another session's. */
+        if (ok && r->msg[0] == 0x08) {
+            lens_rx_08(r);
+            session_aperture(s.ap);
+        }
         on_init(init_reply(ok, r, why, s.now));
     } else if (ok && !lens_rx_full(r)) {
-        fail_counted();                              /* 0x10 08 sans son résultat : comme sans réponse */
+        fail_counted();
     } else if (ok && lens_rx_home_failed(r)) {
         to_fault(E_HOME_FAILED);
     } else if (ok) {
@@ -379,7 +363,7 @@ static void on_reply(bool ok, const bsk_frame_t *r, bsk_err_t why)
         wait_for(S_STILL, s.p.still_ms);
         still_check();
     } else {
-        fail_counted();                              /* 0x10 sans réponse en 20 s */
+        fail_counted();
     }
 }
 
@@ -388,7 +372,6 @@ static bool asking(void)
     return s.step == S_INIT || s.step == S_HOME10;
 }
 
-/* ─────────────────────────── les échéances ─────────────────────────── */
 
 static void on_due(void)
 {
@@ -402,7 +385,7 @@ static void on_due(void)
             bsk_phy_vd(VD_HZ);
             s.vd_on = true;
         }
-        bsk_phy_lines(true);                        /* rails établis ; TXD routée avant le 0x01 */
+        bsk_phy_lines(true);
         bsk_phy_body_cs(false);
         settle(S_HS_LOW, HS_LOW_MS);
         break;
@@ -411,7 +394,7 @@ static void on_due(void)
         s.hs_body_up = acted();
         settle(S_HS_UP, s.p.handshake_ms);
         break;
-    case S_HS_UP:                                   /* LENS_CS jamais haute : le 0x01 tranchera */
+    case S_HS_UP:
         bsk_journal_handshake(BSK_HS_NEVER_HIGH, 0);
         bsk_phy_body_cs(false);
         to_identifying();
@@ -420,67 +403,75 @@ static void on_due(void)
         bsk_phy_body_cs(false);
         settle(S_HS_DOWN, s.p.handshake_ms);
         break;
-    case S_HS_DOWN:                                 /* LENS_CS restée haute : le 0x01 aussi */
+    case S_HS_DOWN:
         bsk_journal_handshake(BSK_HS_STUCK_HIGH, s.hs_up_us);
         to_identifying();
         break;
-    case S_FIRST05:                                 /* pas un échec */
+    case S_FIRST05:
         probe();
         break;
-    case S_PROBE05:                                 /* compté */
+    case S_PROBE05:
         fail_counted();
         break;
     case S_HOME_PAUSE:
         s.step = S_HOME10;
         s.due = UINT64_MAX;
-        (void)bsk_txn_request(HOME10, sizeof HOME10, s.p.home_ms, s.now);   /* FAILED se lit au pas suivant */
+        /* Immediate request failure is consumed by advance's transaction-result path. */
+        (void)bsk_txn_request(HOME10, sizeof HOME10, s.p.home_ms, s.now);
         break;
-    case S_STILL:                                   /* l'objectif ne s'immobilise pas */
+    case S_STILL:
         if (still(&s.home_still, s.now)) boot_end();
         else fail_counted();
         break;
-    case S_MARK:                                    /* la lecture n'est pas rendue (pas de marque), ou pas de 0x06 */
+    case S_MARK:
         boot_decide("timeout");
         break;
     case S_WATCH:
-        if (s.now < s.t05 + lost_us()) {   /* le 0x06 arrêté, le 0x05 court */
+        if (s.now < s.t05 + lost_us()) {
             lens_rx_stale(0x06);
             watch_due();
             break;
         }
-        if (s.now < s.t06 + lost_us()) {   /* le 0x05 arrêté, le 0x06 court */
+        if (s.now < s.t06 + lost_us()) {
             lens_rx_stale(0x05);
-            mark_frame(0x05);                       /* la clé de la marque, sans 0x05 : aucune */
+            /* Recompute the mark key after invalidating 0x05 so a stale focal key is not
+             * published. */
+            mark_frame(0x05);
             watch_due();
             break;
         }
-        motion_leave(E_LOST);                       /* perte : la session est oubliée, échec compté ; un goto en vol */
+        if (s.state == SESSION_FAULT) {
+            fault_silent();
+            break;
+        }
+        motion_leave(E_LOST);
         forget();
         fail_counted();
         break;
-    /* La reprise ne coupe jamais les rails (décision de l'humain du 2026-10-23 : le rail allumé et le flux 0x04 sont le
-     * dernier vivant, la bague continue à piloter le focus ; une perte de télémétrie n'est pas une sécurité) : elle repart
-     * de POWERING, qui repose les lignes au même niveau. */
+    /* Telemetry loss does not cut rails: it is not a hardware-removal event, and the powered lens
+     * keeps its ring driving focus. Retry through POWERING without forcing a power cycle; the
+     * physical interlock still owns removal cutoff. */
     case S_REC_WAIT:
         to_powering();
         break;
-    default:                                        /* S_NONE, S_INIT, S_HOME10 : sans échéance, jamais échus */
+    default:
         break;
     }
 }
 
-/* Un pas de la machine à l'instant s.now : une condition remplie, une réponse, ou une échéance. */
+/* Perform one available transition at historical session time; run() repeats until no immediate
+ * progress remains. */
 static bool advance(void)
 {
-    if (s.state == SESSION_OFF && s.present && !s.held) {   /* D2 présent ; pas après CMD_DETACH */
+    if (s.state == SESSION_OFF && s.present && !s.held) {
         to_powering();
         return true;
     }
     bsk_txn_tick(s.now);
-    motion_q_end(s.now);                            /* le 0x1C d'un q retenu jusqu'au 0x04 : parti, ou pas */
+    motion_q_end(s.now);
     switch (s.step) {
     case S_HS_UP:
-        if (s.lens_cs) {                            /* 0 : déjà haute, vue avant BODY_CS levée */
+        if (s.lens_cs) {
             s.hs_up_us = s.now > s.hs_body_up ? s.now - s.hs_body_up : 0;
             settle(S_HS_HOLD, HS_HOLD_MS);
             return true;
@@ -505,32 +496,34 @@ static bool advance(void)
             return true;
         }
         break;
-    case S_MARK:                                    /* la lecture de la marque rendue, et un 0x06 : */
-        mark_poll();                                /* le premier 0x05 après l'init arrive avant le 0x06 de sa paire */
+    case S_MARK:
+        /* The first 0x05 can precede its paired 0x06; require the latter before planning a
+         * measured-range return. */
+        mark_poll();
         if (!mark_loading() && lens_rx()->have06) {
             boot_decide(mark_failed() ? "storeer" : "nomark");
             return true;
         }
         break;
     case S_WATCH:
-        if (s.state == SESSION_RESTORING) {             /* restore.h : le dépassement arrivé, ou la sortie */
+        if (s.state == SESSION_RESTORING) {
             restore_step_t r = restore_track(s.now);
             if (r == RESTORE_END) to_ready();
             if (r != RESTORE_WAIT) return true;
         }
-        if (cmd_custom_poll()) return true;             /* la réponse à CMD_LENS_CUSTOM, en READY */
+        if (cmd_custom_poll()) return true;
         break;
     default:
         if (asking() && (bsk_txn_state() == TXN_DONE || bsk_txn_state() == TXN_FAILED)) {
             bool ok = bsk_txn_state() == TXN_DONE;
-            bsk_err_t why = bsk_txn_error();        /* la cause, en FAILED : lue avant l'accusé (bsk_txn.h) */
+            bsk_err_t why = bsk_txn_error();
             bsk_txn_ack();
             on_reply(ok, bsk_txn_reply(), why);
             return true;
         }
         break;
     }
-    if (motion_expire(s.now)) return true;          /* -> STALLED (motion.c) */
+    if (motion_expire(s.now)) return true;
     if (s.now >= s.due) {
         on_due();
         return true;
@@ -540,7 +533,7 @@ static bool advance(void)
 
 static uint64_t next_due(void)
 {
-    uint64_t t = bsk_txn_next();                    /* les trames de la paire aussi */
+    uint64_t t = bsk_txn_next();
     if (motion_due() < t) t = motion_due();
     return s.due < t ? s.due : t;
 }
@@ -557,24 +550,22 @@ static void run(uint64_t t)
     if (t > s.now) s.now = t;
 }
 
-/* ─────────────────────────── les événements de PHY ─────────────────────────── */
 
-/* La trame est décodée par lens_rx.c ; la SESSION lit ce qu'elle a publié (lens_rx.h). Un 0x07 n'y change rien : l'identité
- * et la reconnaissance ne se font que dans l'init (init.h). */
 static void on_frame(const bsk_frame_t *f, uint64_t t)
 {
     uint8_t type = lens_rx_frame(f);
-    mark_frame(type);                               /* le sens, la clé */
-    if (type == 0x08) session_aperture(s.ap);       /* la consigne de départ, f/1,8, ramenée à la plage connue */
+    mark_frame(type);
     if (s.step == S_WATCH && (type == 0x05 || type == 0x06)) {
         if (type == 0x05) s.t05 = t;
         else s.t06 = t;
         watch_due();
     }
     if (s.step == S_STILL && (type == 0x05 || type == 0x06)) still_check();
-    ring_frame(type, t, s.state == SESSION_READY && !motion_busy());   /* la bague servie en READY hors mouvement */
+    ring_frame(type, t, s.state == SESSION_READY && !motion_busy());
     motion_frame(type, s.now);
-    if (type == 0x05) cmd_button(t);                /* après MOUVEMENT : une commande finie sur cette trame */
+    /* Process button release after movement, allowing a command completed by this frame to clear
+     * admission first. */
+    if (type == 0x05) cmd_button(t);
 }
 
 static void on_event(const bsk_phy_event_t *e)
@@ -583,15 +574,16 @@ static void on_event(const bsk_phy_event_t *e)
     if (e->kind == BSK_PHY_FRAME) bsk_journal_rx(&e->u.frame, e->t_us);
     else if (e->kind == BSK_PHY_ERROR) bsk_journal_error(e->u.err, &e->u.raw, e->t_us);
     switch (e->kind) {
-    case BSK_PHY_PRESENCE:                          /* le démarrage est dans advance() */
-        bsk_journal_xdetect(e->u.present, e->t_us);  /* avant la ligne `* session` qu'il cause */
+    case BSK_PHY_PRESENCE:
+        bsk_journal_xdetect(e->u.present, e->t_us);
         s.present = e->u.present;
         if (!s.present && s.state != SESSION_OFF) to_off();
         break;
-    case BSK_PHY_BOUNCE:                            /* le journal seul, rien ne change */
+    case BSK_PHY_BOUNCE:
         bsk_journal_xdetect_bounce(e->t_us);
         break;
-    case BSK_PHY_FAULT:                             /* le journal seul, rien ne change (décision Q1 de l'humain) */
+    /* Rail fault reports are diagnostic only; they do not trigger a session power decision. */
+    case BSK_PHY_FAULT:
         bsk_journal_rail_fault(e->u.fault.rail, e->u.fault.active, e->u.fault.on, e->t_us);
         break;
     case BSK_PHY_LENS_CS:
@@ -605,7 +597,6 @@ static void on_event(const bsk_phy_event_t *e)
     }
 }
 
-/* ─────────────────────────── bsk_session.h ─────────────────────────── */
 
 void bsk_session_params_default(bsk_session_params_t *p)
 {
@@ -628,7 +619,7 @@ void bsk_session_init(const bsk_session_params_t *p)
 {
     memset(&s, 0, sizeof s);
     s.p = *p;
-    s.state = SESSION_OFF;   /* rien n'est émis, lignes au repos, VD arrêtée (bsk_phy_init les a laissées ainsi) */
+    s.state = SESSION_OFF;
     s.due = UINT64_MAX;
     restore_init(p->keep, p->warm);
     motion_init();
@@ -640,9 +631,8 @@ void bsk_session_init(const bsk_session_params_t *p)
     bsk_txn_late_clear();
 }
 
-/* La PHY de la carte date une trame à son traitement et un front à son interruption, si bien qu'une trame peut entrer
- * dans la file avant un front daté plus tôt. Un événement daté avant le
- * précédent est compté, avec le plus grand écart vu, pour DEBUG ; rien d'autre n'en change. */
+/* Frame processing and ISR edge timestamps can enter the queue out of chronological order.
+ * Record count and largest backward gap for DEBUG without sorting or rewriting event timestamps. */
 static void ev_order(uint64_t t)
 {
     if (t < s.ev_t) {
@@ -652,48 +642,44 @@ static void ev_order(uint64_t t)
     s.ev_t = t;
 }
 
-/* Au plus STEP_EVENTS événements de PHY par pas : un flux de trames plus rapide que leur traitement (une tempête de 0x02
- * d'un Sony sous LOG ALL) ne retient pas le pas, qui rend la main à HOTE et à la LED. Le reste attend le pas suivant, une
- * milliseconde plus tard sur la carte, et ce qui est échu après le dernier événement traité aussi : une échéance n'est
- * jamais jugée avant un événement plus ancien (une réponse resterait derrière l'échéance de sa requête). La file de la
- * carte en tient 32 : un pas la vide, sauf si la PHY la remplit pendant qu'il la lit. La position de reprise est tenue
- * d'abord, en READY : ce que le pas précédent a lu (un 0x06, le goto du bouton) et une commande de mouvement déposée
- * depuis y sont avant tout ce que ce pas peut constater ; une perte ne l'est que 2 s (lost_ms) après la dernière trame
- * lue, jamais dans le pas qui la suit. */
+/* Limit each step's PHY work so HOST and LED regain control. If the budget is exhausted, defer
+ * run(now_us) too: unread events must have a chance to satisfy pending deadlines.
+ * Save recovery intent before processing events that may report loss and forget the session.
+ * Clock semantics are in bsk_session.h; ev_order only measures backward timestamps, it does not
+ * sort them. */
 void bsk_session_step(uint64_t now_us)
 {
     bsk_phy_event_t e;
     unsigned n = 0;
-    s.real = now_us;         /* les délais qui suivent une action de la carte se comptent depuis lui (settle) */
+    s.real = now_us;
     if (s.state == SESSION_READY) restore_note();
-    bsk_txn_real(now_us);    /* la fenêtre de la paire se juge contre lui (bsk_txn.h) */
+    bsk_txn_real(now_us);
     while (n < STEP_EVENTS && bsk_phy_poll(&e)) {
         n++;
         ev_order(e.t_us);
-        run(e.t_us);         /* ce qui est échu avant l'événement */
-        if (e.t_us > s.now) s.now = e.t_us;
+        /* Run work due before the event; s.now is at least e.t_us on return. */
+        run(e.t_us);
         on_event(&e);
         run(e.t_us);
     }
     if (n < STEP_EVENTS) run(now_us);
-    mark_poll();             /* ce que le magasin a rendu */
-    cmd_mark_poll(s.now);    /* le geste de marque en vol : rangé, raté, ou à son échéance */
+    mark_poll();
+    /* Resolve persistence completion after collecting STORE results, even outside READY. */
+    cmd_mark_poll(s.now);
 }
 
 void bsk_session_real(uint64_t now_us) { s.real = now_us; }
 
 uint64_t bsk_session_next(void)
 {
-    uint64_t d = s.state == SESSION_OFF && s.present && !s.held ? s.now : next_due();   /* après une commande */
-    if (cmd_mark_due() < d) d = cmd_mark_due();     /* jugée en fin de pas (bsk_session_step), hors de run */
+    uint64_t d = s.state == SESSION_OFF && s.present && !s.held ? s.now : next_due();
+    /* Mark-command deadlines are serviced at step end, outside run(). */
+    if (cmd_mark_due() < d) d = cmd_mark_due();
     return d < s.now ? s.now : d;
 }
 
-/* L'instantané. La marque : celle de l'objectif et de la focale courants, une fois relue. L'ouverture, en unités
- * objectif : le code relu au 0x05, la plage de la réponse au 0x08 ; sans 0x08, pas d'ouverture ; lens_rx ne publie que
- * des codes du domaine, 0 sinon (lens_rx.h). CAP_LIMITS_REPORTED : les bornes sont celles que l'objectif annonce dans son
- * 0x06, jamais mesurées ; posé dès qu'un 0x06 est lu dans la session, retiré quand leur flux s'arrête (lens_rx_stale) ;
- * il dit un 0x06 lu, la position mesurée (led.c), pas des bornes connues, que dit limits_valid. */
+/* Validity is part of bsk_status_t's contract. In particular, CAP_LIMITS_REPORTED advertises a
+ * decoded position sample, not a usable tightened range; LED consumes it independently of READY. */
 void bsk_session_status(bsk_status_t *st)
 {
     const lens_rx_t *l = lens_rx();
@@ -703,15 +689,15 @@ void bsk_session_status(bsk_status_t *st)
     st->moving = motion_moving();
     st->held = s.held;
     st->position_valid = s.state == SESSION_READY && l->have06;
-    st->focus_position = l->pos;                      /* 0 sans 0x06 */
-    st->limits_valid = l->lim;                        /* bornes connues : un 0x06 lu, un intervalle valide */
-    st->focus_min = l->fmin;                          /* valides avec limits_valid (bsk_contract.h) ; 0 sans elles */
+    st->focus_position = l->pos;
+    st->limits_valid = l->lim;
+    st->focus_min = l->fmin;
     st->focus_max = l->fmax;
-    st->lens_id_product = l->lens_type2;              /* le LensType2 du 0x07 ; 0 sans lui */
-    st->aperture_current = l->ap;                     /* 0 sans 0x05, ou hors du domaine */
-    st->aperture_min = l->ap_min;                     /* 0 sans 0x08 */
+    st->lens_id_product = l->lens_type2;
+    st->aperture_current = l->ap;
+    st->aperture_min = l->ap_min;
     st->aperture_max = l->ap_max;
-    st->capabilities = l->have08 ? CAP_APERTURE | CAP_APERTURE_READBACK : 0;
+    st->capabilities = l->have08 ? CAP_APERTURE : 0;
     if (l->have06) st->capabilities |= CAP_LIMITS_REPORTED;
     memcpy(st->lens_name, l->name, sizeof st->lens_name);
     st->last_error = s.last_error;
@@ -724,9 +710,9 @@ void bsk_session_status(bsk_status_t *st)
     st->mark_clears = mark_clears();
     st->stop_unconfirmed = motion_unconfirmed();
     st->ring = (uint8_t)ring_role();
-    /* bits 0-1 de l'offset 62, 03 MF, 01 AF ; autre valeur (00 sans offset 62), inconnu. Offset 64, bit 4 : le
-     * stabilisateur. */
-    st->mf = (l->o62 & 3) == 3 ? BSK_YES : (l->o62 & 3) == 1 ? BSK_NO : BSK_UNKNOWN;
+    /* Offset 62 bits 0-1: 3 MF, 1 AF; another value, or a last 0x05 without offset 62, unknown.
+     * Offset 64 bit 4: stabilizer, unknown if the last 0x05 lacks it. */
+    st->mf = !l->have62 ? BSK_UNKNOWN : (l->o62 & 3) == 3 ? BSK_YES : (l->o62 & 3) == 1 ? BSK_NO : BSK_UNKNOWN;
     st->oss = !l->have64 ? BSK_UNKNOWN : l->o64 & 0x10 ? BSK_YES : BSK_NO;
 }
 
@@ -747,7 +733,6 @@ void bsk_session_debug(bsk_session_debug_t *d)
     d->nvs = bsk_store_nvs();
 }
 
-/* ─────────────────────────── cmd.h : ce que la boîte de commandes lit et demande ─────────────────────────── */
 
 bsk_session_state_t session_state(void) { return s.state; }
 bsk_err_t session_last_error(void) { return s.last_error; }
@@ -756,25 +741,24 @@ uint64_t session_now(void) { return s.now; }
 void session_attach(void)
 {
     s.held = false;
-    s.fails = 0;                                /* à tout démarrage demandé */
-    restore_drop();                             /* un démarrage demandé n'est pas une reprise : la marque */
-    if (s.present) to_powering();               /* D2 absent : OFF, le démarrage part avec D2 (advance) */
+    s.fails = 0;
+    /* An explicit restart chooses the stored mark, not the interrupted movement's recovery
+     * target. */
+    restore_drop();
+    if (s.present) to_powering();
 }
 
-/* OFF tenu jusqu'au prochain CMD_ATTACH. */
 void session_detach(void)
 {
     to_off();
     s.held = true;
 }
 
-/* OFF non tenu, puis POWERING si D2 (advance). */
 void session_clear_fault(void)
 {
     if (s.state == SESSION_FAULT) to_off();
 }
 
-/* q en RESTORING : READY, le 0x1C parti ou non. */
 void session_restore_stop(void)
 {
     restore_stop();

@@ -1,11 +1,14 @@
-"""Faux miroir de l'archive Ubuntu, pour l'essai du repli d'apt_update (.gitea/essai_apt/essai.sh).
+"""Fake mirror of the Ubuntu archive, for the trial of apt_update's fallback (.gitea/essai_apt/essai.sh).
 
-Il écoute sur 127.0.0.1:80, où /etc/hosts envoie les hôtes de l'archive, relaie chaque requête à l'archive
-réelle, par le proxy http qu'apt aurait pris (le cache du runner) ou, sans proxy, aux adresses résolues AVANT
-le détournement, et altère un octet de ce qu'il sert sous dists/<suite>/main/binary-amd64/ (index et
-by-hash). L'InRelease est le vrai, signé : ses hachés ne correspondent plus à l'index reçu. C'est le Hash Sum mismatch du 2026-10-24 (noble-updates/main, run 2823).
+It listens on 127.0.0.1:80, where /etc/hosts sends the archive hosts, relays each request to the real archive, through
+the http proxy apt would have taken (the runner's cache) or, without a proxy, to the addresses resolved before the
+diversion, and alters one byte of what it serves under dists/<suite>/main/binary-amd64/ (indexes and by-hash). The
+InRelease is the real one, signed: its hashes do not match the altered index, which is the Hash Sum mismatch of an
+inconsistent mirror.
 
-usage : python3 miroir.py <suite> <proxy hôte:port | DIRECT> <hôte>=<adresse> [<hôte>=<adresse>...]
+The line `miroir : servi altéré …` it writes to stderr is read by essai.sh, which looks for `servi altéré` in it.
+
+usage: python3 miroir.py <suite> <proxy host:port | DIRECT> <host>=<address> [<host>=<address>...]
 """
 import http.client
 import http.server
@@ -21,7 +24,7 @@ class Relais(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         hote = self.headers.get('Host', '').split(':')[0]
         if hote not in AMONT:
-            self.send_error(502, f'hôte non relayé : {hote}')
+            self.send_error(502, f'host not relayed: {hote}')
             return
         entetes = {'Host': hote, 'User-Agent': self.headers.get('User-Agent', '')}
         if PROXY:

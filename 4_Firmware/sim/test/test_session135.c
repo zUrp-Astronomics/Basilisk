@@ -1,30 +1,22 @@
-/* SOURCE: la spec de l'atelier (SESSION, TRANSACTION, MOUVEMENT, RESTORING) ; traces/sy135-2026-09-20-astro-normal.txt
- * AUTHOR: engineer
- * DATE: 2026-09-27
- * STATUS: actif — joué par 4_Firmware/run.sh (job `firmware` de la CI), argument : le répertoire des traces (traces/)
+/* SESSION and TRANSACTION against the unchanged fake 135: startup, lines at rest, MOTION and the command box, the
+ * XDETECT interlock, the journal, RESTORING, resends, loss and recovery, the ring according to the lens's Custom
+ * switch. Run by 4_Firmware/run.sh; its argument is the directory of the lens traces (4_Firmware/traces).
  *
- * SESSION et TRANSACTION contre le faux 135 inchangé : le démarrage, les lignes au repos, MOUVEMENT et la boîte de
- * commandes, le verrou de XDETECT, le journal, RESTORING, les renvois, la perte et la reprise, la bague selon le
- * commutateur Custom de l'objectif.
+ * The session runs as is on top of the simulated PHY (sim/phy_sim.c) and the fake 135 (sim/lens135.c), both
+ * unchanged. To see what it does on the wire without touching the simulated PHY, the program is linked with --wrap
+ * (sim/test/programs.sh): bsk_phy_send, bsk_phy_body_cs, bsk_phy_rail, bsk_phy_vd, bsk_phy_lines and bsk_phy_poll go
+ * through the __wrap_ functions below, which record and then call the real one; after each command, the lines rule
+ * is checked on the state the simulated PHY records (phy_sim_wires).
  *
- * La session tourne telle quelle au-dessus de la PHY simulée (sim/phy_sim.c) et du faux 135
- * (sim/lens135.c), inchangés. Pour voir ce qu'elle fait sur le fil sans toucher à la PHY simulée, le
- * programme est lié avec --wrap (sim/test/programmes.sh) : bsk_phy_send, bsk_phy_body_cs, bsk_phy_rail,
- * bsk_phy_vd, bsk_phy_lines et bsk_phy_poll passent par les __wrap_ ci-dessous, qui notent puis appellent la vraie ;
- * après chaque commande, la règle des lignes est vérifiée sur l'état que la PHY simulée en note (phy_sim_wires).
- *
- * Ce qui est comparé aux traces (traces/sy135-2026-09-20-astro-normal.txt, lignes citées dans
- * TRACE_TX) : le message des requêtes d'init, type et corps ; ni la séquence ni la somme. Écarts
- * attendus et déclarés : le 0x3F, absent des traces ; aucune trame 0x40 (décision de l'humain) là où la trace
- * montre 'V' (:258), 'F' 0x32 et 'M' ; l'octet 1 du 0x08, 06 au lieu du 02 de la trace (décision de l'humain :
- * le bit 0x04 d'un boîtier moderne en plus ; :228). */
-#define _POSIX_C_SOURCE 200809L   /* alarm, la garde de durée */
+ * What is compared with the trace astro-normal.txt (its lines are cited in TRACE_TX; the trace is frozen captured
+ * data): the message of the init requests, type and body; neither the sequence number nor the checksum. Declared
+ * deviations, by design: the 0x3F, absent from the trace; no 0x40 frame where the trace shows 'V' (line 258),
+ * 'F' 0x32 and 'M'; byte 1 of the 0x08, 06 instead of the trace's 02 (the 0x04 bit of a modern body set; line 228). */
+#define _POSIX_C_SOURCE 200809L   /* setitimer, the duration guard */
 
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "bsk_bench_core.h"
 #include "bsk_journal.h"
@@ -36,51 +28,38 @@
 #include "store_sim.h"
 
 #define MS 1000u
-#define DROP (2 * MS)   /* les 2 ms de la retombée, écrites à la main (un mutant de D2_DROP_US rougit) */
+#define DROP (2 * MS)   /* the 2 ms of the drop, written by hand (a mutant of D2_DROP_US turns red) */
 #define T0 (1000u * MS)
 
 static int checks, fails;
 
-/* Une machine qui ne rend plus la main est un échec, pas un plantage : la garde de durée le dit comme
- * une vérification (sortie 1), et mutants.sh le compte tué. */
-/* La garde de durée, en secondes : 10 ; la passe sous sanitizers de 4_Firmware/run.sh, qui ralentissent le programme
- * (16 s sous ASan, audit R6), et les mutants en -O0 (sim/test/mutants.sh) la relèvent (-DGARDE_S). */
-#ifndef GARDE_S
-#define GARDE_S 10
-#endif
-#define TEXTE_(x) #x
-#define TEXTE(x) TEXTE_(x)
-
-static void too_long(int sig)
-{
-    static const char m[] = "  ECHEC : le programme ne termine pas en " TEXTE(GARDE_S) " s (boucle sans fin)\n";
-    (void)sig;
-    (void)!write(1, m, sizeof m - 1);
-    _exit(1);
-}
+/* A machine that never returns control is a failure, not a crash: the duration guard reports it like a check
+ * (exit 1), and mutants.sh counts it as killed. */
+/* The sanitizers slow this program down (16 s under ASan): 4_Firmware/run.sh raises its guard for that pass. */
+#include "duration_guard.h"
 
 #define CHECK(c, ...)                                                   \
     do {                                                                \
         checks++;                                                       \
         if (!(c)) {                                                     \
             fails++;                                                    \
-            printf("  ECHEC %s:%d : ", __FILE__, __LINE__);             \
+            printf("  FAILURE %s:%d: ", __FILE__, __LINE__);             \
             printf(__VA_ARGS__);                                        \
             printf("\n");                                               \
         }                                                               \
     } while (0)
 
-/* ─────────────────────────── ce que la carte fait sur le fil ─────────────────────────── */
+/* ─────────────────────────── what the board does on the wire ─────────────────────────── */
 
 typedef enum { A_SEND, A_BODY_CS, A_RAIL, A_VD, A_RX, A_LINES } act_kind_t;
 typedef struct {
     act_kind_t  kind;
     uint64_t    t;
-    bsk_frame_t frame;   /* A_SEND : émise ; A_RX : reçue */
-    bool        on;      /* A_BODY_CS, A_RAIL, A_LINES (true : pilotées) */
+    bsk_frame_t frame;   /* A_SEND: sent; A_RX: received */
+    bool        on;      /* A_BODY_CS, A_RAIL, A_LINES (true: driven) */
     bsk_rail_t  rail;
     uint16_t    hz;
-    bool        refused; /* A_RAIL, A_VD, A_LINES : refusée par le verrou de XDETECT */
+    bool        refused; /* A_RAIL, A_VD, A_LINES: refused by the XDETECT interlock */
 } act_t;
 
 #define LOG_CAP 200000u
@@ -89,16 +68,15 @@ static size_t n_log;
 
 static void note(act_t a)
 {
-    if (a.kind != A_RX) a.t = phy_sim_now();   /* reçue : l'instant de l'événement de PHY */
+    if (a.kind != A_RX) a.t = phy_sim_now();   /* received: the instant of the PHY event */
     if (n_log < LOG_CAP) LOG[n_log] = a;
     n_log++;
 }
 
-/* La règle des lignes : une ligne émise vers l'objectif (TXD, BODY_CS, VD) n'est pilotée, à aucun
- * niveau, que les deux rails établis — rail logique allumé depuis 100 ms, rail moteur depuis 50 ms (S_RAIL_LOGIC,
- * S_RAIL_MOTOR) ; hors de là, elle est au repos (haute impédance, tirée bas) : au démarrage, en OFF, chaque fois que
- * les rails sont coupés. Et une trame n'est émise que TXD routée. Vérifiée
- * après chaque commande de la session à la PHY, dans chaque test ; une faute est un échec. */
+/* The lines rule: a line driven towards the lens (TXD, BODY_CS, VD) is driven, at any level, only once both rails
+ * are established — logic rail on for 100 ms, motor rail for 50 ms (S_RAIL_LOGIC, S_RAIL_MOTOR); otherwise it is at
+ * rest (high impedance, pulled low): at startup, in OFF, every time the rails are cut. And a frame is sent only with
+ * TXD routed. Checked after each command of the session to the PHY, in every test; a violation is a failure. */
 #define LOGIC_UP_US (100u * MS)
 #define MOTOR_UP_US (50u * MS)
 
@@ -122,7 +100,7 @@ static void wires_check(const char *after)
 {
     if (rest_all() || rails_up()) return;
     wire_faults++;
-    CHECK(0, "ligne pilotée sans les rails établis, à %llu µs, après %s", (unsigned long long)phy_sim_now(), after);
+    CHECK(0, "line driven without the rails up, at %llu µs, after %s", (unsigned long long)phy_sim_now(), after);
 }
 
 bsk_err_t __real_bsk_phy_send(const bsk_frame_t *f);
@@ -143,7 +121,7 @@ bsk_err_t __wrap_bsk_phy_send(const bsk_frame_t *f)
     note((act_t){.kind = A_SEND, .frame = *f});
     if (phy_sim_wires()->txd == PHY_SIM_REST) {
         wire_faults++;
-        CHECK(0, "trame 0x%02X émise TXD non routée, à %llu µs", f->msg[0], (unsigned long long)phy_sim_now());
+        CHECK(0, "frame 0x%02X sent with TXD not routed, at %llu µs", f->msg[0], (unsigned long long)phy_sim_now());
     }
     return __real_bsk_phy_send(f);
 }
@@ -153,33 +131,33 @@ void __wrap_bsk_phy_body_cs(bool high)
     __real_bsk_phy_body_cs(high);
     wires_check("BODY_CS");
 }
-/* Chaque commande est notée avec ce que la PHY en a fait (refused : le verrou de XDETECT l'a refusée). */
+/* Each command is recorded with what the PHY did with it (refused: the XDETECT interlock refused it). */
 bool __wrap_bsk_phy_rail(bsk_rail_t rail, bool on)
 {
     bool ok = __real_bsk_phy_rail(rail, on);
     note((act_t){.kind = A_RAIL, .rail = rail, .on = on, .refused = !ok});
-    wires_check(on ? "un rail allumé" : "un rail coupé");
+    wires_check(on ? "a rail switched on" : "a rail cut");
     return ok;
 }
 bool __wrap_bsk_phy_vd(uint16_t hz)
 {
     bool ok = __real_bsk_phy_vd(hz);
     note((act_t){.kind = A_VD, .hz = hz, .refused = !ok});
-    wires_check("la VD");
+    wires_check("the VD");
     return ok;
 }
 bool __wrap_bsk_phy_lines(bool drive)
 {
     bool ok = __real_bsk_phy_lines(drive);
     note((act_t){.kind = A_LINES, .on = drive, .refused = !ok});
-    wires_check(drive ? "les lignes pilotées" : "les lignes relâchées");
+    wires_check(drive ? "the lines driven" : "the lines released");
     return ok;
 }
 
-/* Les fronts de VD remontés par la PHY. */
+/* The VD edges reported by the PHY. */
 static uint64_t VD_EDGES[65536];
 static size_t n_vd;
-static size_t n_rx_ev;      /* les événements de réception (trames, erreurs) remontés à la SESSION */
+static size_t n_rx_ev;      /* the reception events (frames, errors) reported to SESSION */
 
 bool __wrap_bsk_phy_poll(bsk_phy_event_t *ev)
 {
@@ -190,12 +168,12 @@ bool __wrap_bsk_phy_poll(bsk_phy_event_t *ev)
     return got;
 }
 
-/* ─────────────────────────── une trame perdue ou fausse ─────────────────────────── */
+/* ─────────────────────────── a lost or corrupted frame ─────────────────────────── */
 
-/* Les règles du crochet de la PHY simulée (phy_sim_fault) : les `n` prochaines trames du sens `to_lens` qui portent un
- * message de type `type` ont le sort `fate` ; `hit` en compte, `t_hit` note l'instant de la dernière. Une trame porte un
- * type par son premier message, par celui qui suit le 0x04 (le 0x1D accroché) ou par un accusé qui suit le 0x06
- * (offset 40 et suivants). Oubliées à chaque banc. */
+/* The rules of the simulated PHY's hook (phy_sim_fault): the next `n` frames in direction `to_lens` that carry a
+ * message of type `type` get fate `fate`; `hit` counts them, `t_hit` records the instant of the last one. A frame
+ * carries a type through its first message, through the one following the 0x04 (the attached 0x1D) or through an
+ * ack following the 0x06 (offset 40 onwards). Forgotten at each bench. */
 typedef struct { bool to_lens; uint8_t type; unsigned n; phy_sim_fate_t fate; unsigned hit; uint64_t t_hit; } rule_t;
 static rule_t RULES[8];
 static size_t n_rules;
@@ -224,7 +202,7 @@ static phy_sim_fate_t fault(bool to_lens, const bsk_frame_t *f)
     return PHY_SIM_PASS;
 }
 
-/* Une règle de plus ; la rend. */
+/* One more rule; returns it. */
 static rule_t *lose(bool to_lens, uint8_t type, unsigned n, phy_sim_fate_t fate)
 {
     RULES[n_rules] = (rule_t){.to_lens = to_lens, .type = type, .n = n, .fate = fate};
@@ -232,7 +210,7 @@ static rule_t *lose(bool to_lens, uint8_t type, unsigned n, phy_sim_fate_t fate)
     return &RULES[n_rules++];
 }
 
-/* ─────────────────────────── le banc ─────────────────────────── */
+/* ─────────────────────────── the bench ─────────────────────────── */
 
 static l135_t L;
 static l135_params_t LP;
@@ -243,11 +221,11 @@ typedef struct { uint64_t t; uint8_t state; } chg_t;
 static chg_t chg[512];
 static size_t n_chg;
 static uint8_t last_state;
-static chg_t mchg[512];     /* les changements de motion_state */
+static chg_t mchg[512];     /* the motion_state changes */
 static size_t n_mchg;
 static uint8_t last_mv;
 
-/* Les accusés, horodatés à leur lecture (après chaque pas, et après chaque dépôt). */
+/* The acks, timestamped when read (after each step, and after each submission). */
 typedef struct { bsk_ack_t a; uint64_t t; } ack_rec_t;
 static ack_rec_t ACKS[256];
 static size_t n_acks;
@@ -260,7 +238,7 @@ static bsk_status_t status(void)
     return s;
 }
 
-/* phy_sim_next ne compte pas l'anti-rebond de D2 : le banc le connaît, il l'a posé (d2()). */
+/* phy_sim_next does not count the D2 debounce: the bench knows it, it set it up (d2()). */
 static uint64_t d2_due;
 
 static void d2(bool present)
@@ -269,7 +247,7 @@ static void d2(bool present)
     d2_due = phy_sim_now() + D2_DEBOUNCE_US;
 }
 
-/* Après un pas ou un dépôt : les accusés lus, les changements d'état notés. */
+/* After a step or a submission: the acks read, the state changes recorded. */
 static void observe(void)
 {
     bsk_ack_t a;
@@ -298,8 +276,8 @@ static void run_to(uint64_t t_end)
         if (t >= t_end) break;
         same = t == prev ? same + 1 : 0;
         prev = t;
-        if (same > 100000) {   /* le temps n'avance plus : une échéance jamais traitée */
-            CHECK(0, "le temps n'avance plus à %llu µs", (unsigned long long)t);
+        if (same > 100000) {   /* time stands still: a deadline never handled */
+            CHECK(0, "time no longer advances at %llu µs", (unsigned long long)t);
             break;
         }
     }
@@ -314,7 +292,7 @@ static uint64_t entered(uint8_t state, uint64_t after)
     return 0;
 }
 
-/* La même chose pour MOUVEMENT. */
+/* The same for MOTION. */
 static uint64_t mv_entered(uint8_t state, uint64_t after)
 {
     for (size_t i = 0; i < n_mchg; i++)
@@ -322,16 +300,16 @@ static uint64_t mv_entered(uint8_t state, uint64_t after)
     return 0;
 }
 
-/* Le 135 hors tension, D2 absent, horloge à 0 ; la session en OFF. */
+/* The 135 powered off, D2 absent, clock at 0; the session in OFF. */
 static void bench(void)
 {
     l135_params_default(&LP);
     l135_init(&L, &LP);
     phy_sim_init(lens_sim_135(&L), 0);
     bsk_session_params_default(&P);
-    store_sim_reset();                              /* aucune marque rangée */
+    store_sim_reset();                              /* no mark stored */
     bsk_session_init(&P);
-    n_rules = 0;                                    /* aucune trame perdue */
+    n_rules = 0;                                    /* no frame lost */
     n_log = 0;
     n_chg = 0;
     n_mchg = 0;
@@ -344,14 +322,14 @@ static void bench(void)
     run_to(T0);
 }
 
-/* L'objectif sous tension et sa monture fermée, à l'instant courant. */
+/* The lens powered and its mount closed, at the current instant. */
 static void mount(void)
 {
     l135_power(&L, phy_sim_now(), true);
     d2(true);
 }
 
-/* Dépose une commande à l'instant courant ; rend son seq. */
+/* Submits a command at the current instant; returns its seq. */
 static uint32_t cmd(bsk_cmd_op_t op, int32_t arg)
 {
     bsk_cmd_t c = {.seq = ++seq_n, .op = op, .arg = arg};
@@ -360,7 +338,7 @@ static uint32_t cmd(bsk_cmd_op_t op, int32_t arg)
     return c.seq;
 }
 
-/* Le k-ième accusé de `seq` (0 : le premier), NULL s'il n'existe pas. */
+/* The k-th ack of `seq` (0: the first), NULL if it does not exist. */
 static const ack_rec_t *ack_of(uint32_t seq, unsigned k)
 {
     for (size_t i = 0; i < n_acks; i++)
@@ -375,14 +353,15 @@ static unsigned acks_of(uint32_t seq)
     return n;
 }
 
-/* `seq` a reçu exactement ACK_REJECTED avec `why`. */
+/* `seq` received exactly ACK_REJECTED with `why`. */
 static bool rejected(uint32_t seq, bsk_err_t why)
 {
     const ack_rec_t *a = ack_of(seq, 0);
     return acks_of(seq) == 1 && a->a.result == ACK_REJECTED && a->a.reason == why;
 }
 
-/* `seq` a reçu ACK_ACCEPTED puis `r` avec `why`, rien d'autre ; `t` : l'instant du final (NULL : sans objet). */
+/* `seq` received ACK_ACCEPTED then `r` with `why`, nothing else; `t`: the instant of the final one (NULL: not
+ * applicable). */
 static bool accepted_then(uint32_t seq, bsk_ack_result_t r, bsk_err_t why, uint64_t *t)
 {
     const ack_rec_t *a = ack_of(seq, 0), *b = ack_of(seq, 1);
@@ -391,7 +370,7 @@ static bool accepted_then(uint32_t seq, bsk_ack_result_t r, bsk_err_t why, uint6
     return true;
 }
 
-/* Les états de MOUVEMENT publiés à partir du changement `from`, exactement `n`, dans l'ordre. */
+/* The MOTION states published from change `from` on, exactly `n`, in order. */
 static bool motion_seq(size_t from, const uint8_t *st, size_t n)
 {
     if (n_mchg - from != n) return false;
@@ -424,7 +403,7 @@ static size_t count_sent_from(size_t from, uint8_t type)
     return n;
 }
 
-/* Les trames 0x04 + 0x1D émises depuis l'entrée `from` du journal ; la dernière dans `m1d`. */
+/* The 0x04 + 0x1D frames sent since entry `from` of the journal; the last one in `m1d`. */
 static size_t count_1d(size_t from, uint8_t *m1d)
 {
     size_t n = 0;
@@ -444,7 +423,7 @@ static size_t count_af(size_t from)
     return n;
 }
 
-/* Rien fait sur le fil depuis l'entrée `from` du journal : ni trame, ni BODY_CS, ni rail, ni VD. */
+/* Nothing done on the wire since entry `from` of the journal: no frame, no BODY_CS, no rail, no VD. */
 static bool quiet_from(size_t from)
 {
     for (size_t i = from; i < n_log && i < LOG_CAP; i++)
@@ -452,8 +431,8 @@ static bool quiet_from(size_t from)
     return true;
 }
 
-/* Les 0x03 émis depuis l'entrée `from` portent tous la consigne d'ouverture `code` aux offsets 3-6,
- * petit-boutiste, deux fois ; au moins un 0x03. */
+/* The 0x03 sent since entry `from` all carry the aperture setpoint `code` at offsets 3-6, little-endian, twice; at
+ * least one 0x03. */
 static bool ap03_all(size_t from, uint16_t code)
 {
     size_t n = 0;
@@ -481,15 +460,15 @@ static bool lens_clean(void)
     return !l135_out_of_model(&L) && !l135_blocked(&L);
 }
 
-/* ─────────────────────────── les traces ─────────────────────────── */
+/* ─────────────────────────── the traces ─────────────────────────── */
 
-/* astro-normal.txt : les requêtes d'init de la trace, dans l'ordre */
+/* astro-normal.txt: the init requests of the trace, in order */
 static const struct { int line; uint8_t type; } TRACE_TX[] = {
     {222, 0x01}, {225, 0x07}, {228, 0x08}, {234, 0x0B}, {236, 0x09}, {238, 0x0D}, {241, 0x10}, {254, 0x0A},
 };
 #define N_TRACE_TX (sizeof TRACE_TX / sizeof TRACE_TX[0])
 
-/* Le message de la trame émise sur la ligne `line` (« … * tx <ms> F0 … 55 »). */
+/* The message of the frame sent on line `line` ("… * tx <ms> F0 … 55"). */
 static bool trace_msg(const char *dir, int line, bsk_frame_t *f)
 {
     char path[512], buf[2048];
@@ -513,74 +492,80 @@ static bool trace_msg(const char *dir, int line, bsk_frame_t *f)
     return k && fr_decode(b, k, f) == E_OK;
 }
 
-/* ─────────────────────────── les tests ─────────────────────────── */
+/* ─────────────────────────── the tests ─────────────────────────── */
 
-/* Les bornes que publie le faux 135 : les offsets 7-10 de son 0x06, `31 36 12 78` (gabarit de dump05:11,
- * sim/sources135.c), 13873 et 30738 : 150 pas en dedans de la limite logicielle basse du 135 et 250 en dedans de la
- * haute (13723, 30988 : 7_Docs/E-Mount/samyang.md § 4.3). */
+/* The limits published by the fake 135: offsets 7-10 of its 0x06, `31 36 12 78` (template of dump05:11,
+ * sim/sources135.c), 13873 and 30738: 150 steps inside the 135's low software limit and 250 inside the high one
+ * (13723, 30988: 7_Docs/E-Mount/samyang.md § 4.3). */
 #define MODEL_MIN 13873
 #define MODEL_MAX 30738
-/* Décision de l'humain : les bornes appliquées, 5 pas en dedans de celles publiées. */
+/* The applied limits, 5 steps inside the published ones: the end stop is never reached (PROTOCOL.md, `r`). */
 #define LIM_MIN (MODEL_MIN + 5)
 #define LIM_MAX (MODEL_MAX - 5)
 
+/* A cold start of the fake 135: READY, its init requests those of the trace, in its order, type and body, with only
+ * the declared deviations of the head of file; no 0x40 frame, nothing refused by bench_core, no homing of the board's
+ * own (a lens that ends its init at rest is not homed again); the limits the 0x06's, 5 steps inward; each 0x03 at
+ * f/1.8, brought to the range. The init is the sequence a real lens was traced answering, and no other. */
 static void t_cold_start(const char *traces)
 {
     size_t k = 0;
     long i, i06, i0a, i1c;
     bsk_status_t s;
-    printf("démarrage à froid du faux 135 : READY, requêtes d'init comparées aux traces, aucune trame 0x40\n");
+    printf("cold start of the fake 135: READY, init requests compared with the traces, no 0x40 frame\n");
     bench();
     mount();
     run_for(4000 * MS);
     s = status();
-    CHECK(s.session_state == SESSION_READY && s.last_error == E_OK, "READY (état %u)", s.session_state);
+    CHECK(s.session_state == SESSION_READY && s.last_error == E_OK, "READY (state %u)", s.session_state);
     for (size_t j = 0; j < n_log && j < LOG_CAP; j++) {
         bsk_frame_t tr;
         const bsk_frame_t *f = &LOG[j].frame;
         if (LOG[j].kind != A_SEND || f->cls != 2) continue;
         if (f->msg[0] == 0x3F) {
-            CHECK(k == 2, "le 0x3F entre le 0x07 et le 0x08 (écart déclaré : absent des traces)");
+            CHECK(k == 2, "the 0x3F between the 0x07 and the 0x08 (declared deviation: absent from the traces)");
             continue;
         }
-        CHECK(k < N_TRACE_TX && f->msg[0] == TRACE_TX[k].type, "requête %zu : 0x%02X", k, f->msg[0]);
+        CHECK(k < N_TRACE_TX && f->msg[0] == TRACE_TX[k].type, "request %zu: 0x%02X", k, f->msg[0]);
         if (k < N_TRACE_TX) {
-            CHECK(trace_msg(traces, TRACE_TX[k].line, &tr), "astro-normal:%d lisible", TRACE_TX[k].line);
-            if (f->msg[0] == 0x08)   /* décision de l'humain : écart déclaré, l'octet 1 du 0x08, 02 de la trace -> 06 */
+            CHECK(trace_msg(traces, TRACE_TX[k].line, &tr), "astro-normal:%d readable", TRACE_TX[k].line);
+            if (f->msg[0] == 0x08)   /* declared deviation, 0x08 byte 1: the trace's 02 -> 06 (head of file) */
                 CHECK(tr.len == f->len && f->len > 2 && tr.msg[0] == 0x08 && tr.msg[1] == 0x02 && f->msg[1] == 0x06 &&
                           !memcmp(tr.msg + 2, f->msg + 2, f->len - 2u),
-                      "0x08 : drapeaux 06 (astro-normal:%d, la v1 : 02), le reste identique (%02X)", TRACE_TX[k].line,
+                      "0x08: flags 06 (astro-normal:%d, the v1: 02), the rest identical (%02X)", TRACE_TX[k].line,
                       f->len > 1 ? f->msg[1] : 0xFFu);
             else
-                CHECK(tr.len == f->len && !memcmp(tr.msg, f->msg, f->len), "0x%02X identique à astro-normal:%d, type et corps",
+                CHECK(tr.len == f->len && !memcmp(tr.msg, f->msg, f->len), "0x%02X identical to astro-normal:%d, type and body",
                       f->msg[0], TRACE_TX[k].line);
         }
         k++;
     }
-    CHECK(k == N_TRACE_TX, "les huit requêtes de la trace, dans son ordre, et rien d'autre (%zu)", k);
-    CHECK(!any_40(), "aucune trame 0x40");
-    CHECK(lens_clean(), "aucun « non modélisé » : le faux 135 a tout servi");
+    CHECK(k == N_TRACE_TX, "the eight requests of the trace, in its order, and nothing else (%zu)", k);
+    CHECK(!any_40(), "no 0x40 frame");
+    CHECK(lens_clean(), "no 'not modeled': the fake 135 served everything");
     i06 = -1;
     for (i = find(0, A_RX, 0, 0x06); i >= 0; i = find((size_t)i + 1, A_RX, 0, 0x06)) i06 = i;
     CHECK(i06 >= 0 && s.position_valid &&
               s.focus_position == (int32_t)(LOG[i06].frame.msg[3] | LOG[i06].frame.msg[4] << 8),
-          "position publiée : celle du dernier 0x06 reçu, offsets 2-3 (%ld)", (long)s.focus_position);
-    CHECK(s.lens_id_product == 8 && !strcmp(s.lens_name, "SAMYANG AF 135mm F1.8"), "identité et nom 0x3F publiés");
+          "published position: that of the last 0x06 received, offsets 2-3 (%ld)", (long)s.focus_position);
+    CHECK(s.lens_id_product == 8 && !strcmp(s.lens_name, "SAMYANG AF 135mm F1.8"), "0x3F identity and name published");
     i0a = find(0, A_SEND, 2, 0x0A);
     i1c = find(0, A_SEND, 1, 0x1C);
     CHECK(i0a >= 0 && i1c < 0 && entered(SESSION_HOMING, 0) == 0,
-          "init faite : READY sans homing du pilote (ni 0x1C, ni HOMING ; lensctl.c:232)");
-    CHECK(s.focus_min == LIM_MIN && s.focus_max == LIM_MAX, "bornes : celles du 0x06 du faux, 5 pas en dedans, %d / %d",
+          "init done: READY without the driver's homing (no 0x1C, no HOMING; lensctl.c:232)");
+    CHECK(s.focus_min == LIM_MIN && s.focus_max == LIM_MAX, "limits: those of the fake's 0x06, 5 steps inward, %d / %d",
           (int)s.focus_min, (int)s.focus_max);
-    CHECK(ap03_all(0, 0x11BF), "chaque 0x03 porte BF 11 BF 11 aux offsets 3-6 : f/1,8 de chaque session (std.c:123, B2 11), "
-          "ramenée au minimum de la plage du 0x08, BF 11");
-    CHECK(bsk_bench_refused() == refused0, "aucune trame refusée par bench_core");
+    CHECK(ap03_all(0, 0x11BF), "each 0x03 carries BF 11 BF 11 at offsets 3-6: f/1.8 of each session (std.c:123, B2 11), "
+          "brought down to the minimum of the 0x08 range, BF 11");
+    CHECK(bsk_bench_refused() == refused0, "no frame refused by bench_core");
 }
 
+/* A lens left powered: the handshake gets no reply and the 0x01 leaves at its 500 ms deadline; the lens answers it and
+ * the start-up reaches READY with the 0x06's limits, without a second homing. */
 static void t_powered(void)
 {
     long ihs, i01;
-    printf("objectif resté alimenté : poignée de main sans réponse, 0x01 et la suite, bornes à l'init, READY\n");
+    printf("lens left powered: handshake without reply, 0x01 and the rest, limits at init, READY\n");
     bench();
     l135_start_powered(&L, phy_sim_now(), true, false);
     d2(true);
@@ -588,22 +573,25 @@ static void t_powered(void)
     ihs = find(0, A_BODY_CS, 0, 0);
     while (ihs >= 0 && !LOG[ihs].on) ihs = find((size_t)ihs + 1, A_BODY_CS, 0, 0);
     i01 = find(0, A_SEND, 2, 0x01);
-    CHECK(ihs >= 0 && i01 >= 0 && LOG[i01].t == LOG[ihs].t + 500 * MS, "0x01 à l'échéance de la poignée de main");
-    CHECK(find(0, A_RX, 0, 0x01) >= 0, "le 0x01 répond");
+    CHECK(ihs >= 0 && i01 >= 0 && LOG[i01].t == LOG[ihs].t + 500 * MS, "0x01 at the handshake deadline");
+    CHECK(find(0, A_RX, 0, 0x01) >= 0, "the 0x01 gets a reply");
     CHECK(status().session_state == SESSION_READY, "READY");
     CHECK(status().focus_min == LIM_MIN && status().focus_max == LIM_MAX,
-          "bornes du 0x06, les mêmes qu'à froid : %d / %d", (int)status().focus_min, (int)status().focus_max);
+          "limits of the 0x06, the same as cold: %d / %d", (int)status().focus_min, (int)status().focus_max);
     CHECK(find(0, A_SEND, 1, 0x1C) < 0 && find(0, A_SEND, 2, 0x10) >= 0 &&
               find((size_t)find(0, A_SEND, 2, 0x10) + 1, A_SEND, 2, 0x10) < 0 && entered(SESSION_HOMING, 0) == 0,
-          "à chaud : pas de second homing (ni 0x1C, ni 0x10 08, ni HOMING)");
-    CHECK(!any_40() && lens_clean() && bsk_bench_refused() == refused0, "aucune trame 0x40, rien de refusé, rien hors modèle");
+          "warm: no second homing (no 0x1C, no 0x10 08, no HOMING)");
+    CHECK(!any_40() && lens_clean() && bsk_bench_refused() == refused0, "no 0x40 frame, nothing refused, nothing outside the model");
 }
 
+/* A silent lens, D2 present: each failed start-up goes to RECOVERING without a rail cut, then POWERING 3 s later and
+ * a new handshake; the fourth failure is FAULT, E_LOST, after four attempts of six 0x01 and a soft-reset 0x0A each.
+ * The attempts are bounded: a dead lens ends in a stated fault, not in an endless loop. */
 static void t_silent(void)
 {
     uint64_t t = 0, tr;
     int n = 0;
-    printf("objectif muet (silent), D2 présent : échecs comptés (E5), FAULT et E_LOST au 4e\n");
+    printf("mute lens (silent), D2 present: failures counted (E5), FAULT and E_LOST at the 4th\n");
     bench();
     L.f.silent = true;
     mount();
@@ -612,24 +600,27 @@ static void t_silent(void)
         uint64_t tp = entered(SESSION_POWERING, tr);
         long ib;
         n++;
-        CHECK(tp == tr + 3000 * MS, "échec %d : RECOVERING publié 3 s (sans coupure)", n);
+        CHECK(tp == tr + 3000 * MS, "failure %d: RECOVERING published 3 s (without cut)", n);
         ib = find(0, A_BODY_CS, 0, 0);
         while (ib >= 0 && !(LOG[ib].t > tp && LOG[ib].on)) ib = find((size_t)ib + 1, A_BODY_CS, 0, 0);
-        CHECK(ib >= 0 && LOG[ib].t == tp + 115 * MS, "échec %d : puis POWERING, et la poignée de main ré-émise", n);
+        CHECK(ib >= 0 && LOG[ib].t == tp + 115 * MS, "failure %d: then POWERING, and the handshake sent again", n);
         t = tp;
     }
-    CHECK(n == 3, "trois reprises (%d)", n);
-    CHECK(status().session_state == SESSION_FAULT && status().last_error == E_LOST, "au 4e échec : FAULT, E_LOST");
+    CHECK(n == 3, "three resumes (%d)", n);
+    CHECK(status().session_state == SESSION_FAULT && status().last_error == E_LOST, "at the 4th failure: FAULT, E_LOST");
     CHECK(count_sent(0, phy_sim_now(), 0x01) == 24 && count_sent(0, phy_sim_now(), 0x0A) == 4,
-          "quatre essais : six 0x01 et le 0x0A du reset soft chacun");
-    CHECK(bsk_bench_refused() == refused0, "aucune trame refusée par bench_core");
+          "four attempts: six 0x01 and the soft-reset 0x0A each");
+    CHECK(bsk_bench_refused() == refused0, "no frame refused by bench_core");
 }
 
+/* Silence in READY: the loss is declared 2 s after the last telemetry (0x05 or 0x06), RECOVERING, then POWERING 3 s
+ * later without a rail cut, and a new 0x01. The loss detector runs on telemetry alone, the lens's only proof of
+ * life. */
 static void t_loss(void)
 {
     uint64_t ts, tr, tlast = 0;
     long i;
-    printf("silence en READY : perte à 2 s (E6), RECOVERING, nouvel essai\n");
+    printf("silence in READY: loss at 2 s (E6), RECOVERING, new attempt\n");
     bench();
     mount();
     run_for(4000 * MS);
@@ -641,30 +632,33 @@ static void t_loss(void)
     for (i = find(0, A_RX, 0, 0x06); i >= 0; i = find((size_t)i + 1, A_RX, 0, 0x06)) if (LOG[i].t > tlast) tlast = LOG[i].t;
     tr = entered(SESSION_RECOVERING, ts);
     CHECK(tr == tlast + 2000 * MS + 1,
-          "RECOVERING 2 s après la dernière télémétrie (%lld µs)", (long long)(tr - tlast));
-    CHECK(entered(SESSION_POWERING, tr) == tr + 3000 * MS, "puis POWERING, 3 s après (sans coupure)");
-    CHECK(count_sent(tr + 3000 * MS, phy_sim_now(), 0x01) >= 1, "nouvel essai : 0x01");
-    CHECK(bsk_bench_refused() == refused0, "aucune trame refusée par bench_core");
+          "RECOVERING 2 s after the last telemetry (%lld µs)", (long long)(tr - tlast));
+    CHECK(entered(SESSION_POWERING, tr) == tr + 3000 * MS, "then POWERING, 3 s later (without cut)");
+    CHECK(count_sent(tr + 3000 * MS, phy_sim_now(), 0x01) >= 1, "new attempt: 0x01");
+    CHECK(bsk_bench_refused() == refused0, "no frame refused by bench_core");
 }
 
+/* D2 drops during the init's 0x10: OFF at the cut, 2 ms after the drop; nothing more sent, rails cut, VD stopped,
+ * position and identity forgotten; D2 back, READY. A removed lens is never spoken to, and what was read of it is
+ * not carried over to the next one. */
 static void t_d2_during_10(void)
 {
     long i10;
     uint64_t t10, toff;
-    printf("D2 retombe pendant le 0x10 de l'init : OFF 2 ms après\n");
+    printf("D2 drops during the init 0x10: OFF 2 ms later\n");
     bench();
     mount();
     for (i10 = -1; i10 < 0 && phy_sim_now() < T0 + 3000 * MS; i10 = find(0, A_SEND, 2, 0x10)) run_for(1 * MS);
-    CHECK(i10 >= 0, "0x10 émis");
+    CHECK(i10 >= 0, "0x10 sent");
     t10 = phy_sim_now();
     d2(false);
     run_for(3000 * MS);
     toff = entered(SESSION_OFF, t10);
-    CHECK(toff == t10 + DROP, "OFF à la coupure, 2 ms après la retombée de D2");
+    CHECK(toff == t10 + DROP, "OFF at the cut, 2 ms after the D2 drop");
     CHECK(count_sent(toff, phy_sim_now(), 0x0A) == 0 && count_sent(toff, phy_sim_now(), 0x03) == 0,
-          "plus aucune trame : ni 0x0A, ni boucle");
+          "no frame any more: no 0x0A, no loop");
     CHECK(status().session_state == SESSION_OFF && !status().position_valid && status().lens_id_product == 0,
-          "OFF, session oubliée");
+          "OFF, session forgotten");
     {
         bool rail_m = false, rail_l = false, vd0 = false;
         for (size_t j = 0; j < n_log && j < LOG_CAP; j++) {
@@ -673,12 +667,12 @@ static void t_d2_during_10(void)
             if (LOG[j].kind == A_RAIL && !LOG[j].on && LOG[j].rail == BSK_RAIL_LOGIC) rail_l = true;
             if (LOG[j].kind == A_VD && LOG[j].hz == 0) vd0 = true;
         }
-        CHECK(rail_m && rail_l && vd0, "rails coupés, VD arrêtée");
+        CHECK(rail_m && rail_l && vd0, "rails cut, VD stopped");
     }
-    CHECK(bsk_bench_refused() == refused0, "aucune trame refusée par bench_core");
+    CHECK(bsk_bench_refused() == refused0, "no frame refused by bench_core");
 }
 
-/* Un faux 135 démarré à froid, READY. */
+/* A fake 135 cold-started, READY. */
 static void ready(void)
 {
     bench();
@@ -687,9 +681,10 @@ static void ready(void)
     CHECK(status().session_state == SESSION_READY, "READY");
 }
 
-/* ─────────────────────────── les lignes au repos ─────────────────────────── */
+/* ─────────────────────────── the lines at rest ─────────────────────────── */
 
-/* Le premier `kind` de l'entrée `from` du journal à l'instant t au plus tôt, avec `on` s'il compte ; -1 sinon. */
+/* The first `kind` from entry `from` of the journal at instant t at the earliest, with `on` if it matters; -1
+ * otherwise. */
 static long act_from(size_t from, act_kind_t kind, uint64_t t, int on)
 {
     for (size_t i = from; i < n_log && i < LOG_CAP; i++)
@@ -697,7 +692,7 @@ static long act_from(size_t from, act_kind_t kind, uint64_t t, int on)
     return -1;
 }
 
-static size_t vd_edges(uint64_t from, uint64_t to)   /* fronts de VD dans ]from, to] */
+static size_t vd_edges(uint64_t from, uint64_t to)   /* VD edges in ]from, to] */
 {
     size_t n = 0;
     for (size_t i = 0; i < n_vd; i++) n += VD_EDGES[i] > from && VD_EDGES[i] <= to;
@@ -710,63 +705,67 @@ static bool rails_off(void)
     return !w->rail[BSK_RAIL_LOGIC] && !w->rail[BSK_RAIL_MOTOR];
 }
 
+/* Start-up: the lines at rest until both rails are established, then the VD, the lines driven, BODY_CS low, TXD
+ * routed before the first frame, the 0x01; no VD edge before the rails. The lines rule (above), at start-up. */
 static void t_lines_boot(void)
 {
     const phy_sim_wires_t *w = phy_sim_wires();
     uint64_t tp;
     long il, iv, is;
-    printf("démarrage : lignes au repos jusqu'aux rails établis, puis la VD, les lignes, BODY_CS basse ; TXD routée avant le 0x01\n");
+    printf("start-up: lines at rest until the rails are up, then the VD, the lines, BODY_CS low; TXD routed before the 0x01\n");
     bench();
     CHECK(status().session_state == SESSION_OFF && rest_all() && rails_off(),
-          "OFF au démarrage de la carte : TXD, BODY_CS et VD au repos, rails coupés");
+          "OFF at board start-up: TXD, BODY_CS and VD at rest, rails cut");
     mount();
     run_for(4000 * MS);
     CHECK(status().session_state == SESSION_READY, "READY");
     tp = entered(SESSION_POWERING, 0);
     il = act_from(0, A_LINES, 0, -1);
     CHECK(il >= 0 && LOG[il].on && LOG[il].t == tp + LOGIC_UP_US,
-          "lignes pilotées 100 ms après POWERING : rail logique, 50 ms, rail moteur, 50 ms");
+          "lines driven 100 ms after POWERING: logic rail, 50 ms, motor rail, 50 ms");
     iv = act_from(0, A_VD, 0, -1);
     CHECK(iv >= 0 && iv < il && LOG[iv].hz == 60 && LOG[iv].t == LOG[il].t && il + 1 < (long)n_log &&
               LOG[il + 1].kind == A_BODY_CS && !LOG[il + 1].on,
-          "au même instant, l'ordre de S_RAIL_MOTOR : la VD, les lignes, puis BODY_CS basse");
+          "at the same instant, the order of S_RAIL_MOTOR: the VD, the lines, then BODY_CS low");
     is = act_from(0, A_SEND, 0, -1);
-    CHECK(is > il && LOG[is].frame.msg[0] == 0x01, "TXD routée avant la première trame, le 0x01");
-    CHECK(vd_edges(0, tp + LOGIC_UP_US) == 0, "aucun front de VD avant les rails établis");
+    CHECK(is > il && LOG[is].frame.msg[0] == 0x01, "TXD routed before the first frame, the 0x01");
+    CHECK(vd_edges(0, tp + LOGIC_UP_US) == 0, "no VD edge before the rails are up");
     CHECK(w->txd == PHY_SIM_HIGH && w->body_cs == PHY_SIM_LOW && w->vd == PHY_SIM_HIGH,
-          "READY : TXD haute (UART au repos), BODY_CS basse, VD en marche");
+          "READY: TXD high (UART at rest), BODY_CS low, VD running");
 }
 
+/* OFF, reached by a D2 drop then by p0 (CMD_DETACH): the lines released and the rails cut on entering it, and still
+ * at rest, without a VD edge, 5 s later, D2 present. The lines rule (above), in OFF. */
 static void t_lines_off(void)
 {
     uint64_t toff;
-    printf("OFF : lignes au repos, D2 qui retombe puis p0 (CMD_DETACH)\n");
+    printf("OFF: lines at rest, D2 dropping then p0 (CMD_DETACH)\n");
     ready();
     d2(false);
     run_for(400 * MS);
     toff = entered(SESSION_OFF, 0);
     CHECK(status().session_state == SESSION_OFF && rest_all() && rails_off(),
-          "D2 retombé : OFF, TXD, BODY_CS et VD au repos, rails coupés");
-    CHECK(act_from(0, A_LINES, toff, 0) >= 0 && LOG[act_from(0, A_LINES, toff, 0)].t == toff, "lignes relâchées à l'entrée en OFF");
+          "D2 dropped: OFF, TXD, BODY_CS and VD at rest, rails cut");
+    CHECK(act_from(0, A_LINES, toff, 0) >= 0 && LOG[act_from(0, A_LINES, toff, 0)].t == toff, "lines released on entering OFF");
     run_for(5000 * MS);
-    CHECK(rest_all() && rails_off() && vd_edges(toff, phy_sim_now()) == 0, "5 s plus tard : toujours au repos, aucun front de VD");
+    CHECK(rest_all() && rails_off() && vd_edges(toff, phy_sim_now()) == 0, "5 s later: still at rest, no VD edge");
     ready();
-    CHECK(!rest_all(), "de nouveau READY : lignes pilotées");
+    CHECK(!rest_all(), "READY again: lines driven");
     toff = phy_sim_now();
     CHECK(accepted_then(cmd(CMD_DETACH, 0), ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF,
-          "p0 (CMD_DETACH) : OFF");
-    CHECK(rest_all() && rails_off(), "p0 : TXD, BODY_CS et VD au repos, rails coupés");
+          "p0 (CMD_DETACH): OFF");
+    CHECK(rest_all() && rails_off(), "p0: TXD, BODY_CS and VD at rest, rails cut");
     run_for(5000 * MS);
-    CHECK(rest_all() && rails_off() && vd_edges(toff, phy_sim_now()) == 0, "5 s plus tard, D2 présent : toujours au repos");
+    CHECK(rest_all() && rails_off() && vd_edges(toff, phy_sim_now()) == 0, "5 s later, D2 present: still at rest");
 }
 
-/* La reprise ne coupe jamais les rails (décision de l'humain du 2026-10-23) : elle attend 3 s puis repart de POWERING ;
- * ni rail coupé, ni ligne au repos, ni VD arrêtée, à aucun instant. */
+/* Recovery never cuts the rails (by design): it waits 3 s then restarts from POWERING; no rail cut, no line at rest, no
+ * VD stopped, at any instant. */
 static void t_lines_recovering(void)
 {
     uint64_t tr, tp;
     size_t from;
-    printf("RECOVERING, sans coupure : lignes pilotées, VD en marche, rails jamais coupés, POWERING 3 s après\n");
+    printf("RECOVERING, without cut: lines driven, VD running, rails never cut, POWERING 3 s later\n");
     bench();
     L.f.silent = true;
     mount();
@@ -775,46 +774,48 @@ static void t_lines_recovering(void)
     from = n_log;
     run_to(tr + P.retry_wait_ms * MS + 500 * MS);
     tp = entered(SESSION_POWERING, tr);
-    CHECK(tr != 0 && tp == tr + P.retry_wait_ms * MS, "POWERING 3 s après RECOVERING");
-    CHECK(act_from(from, A_RAIL, 0, 0) < 0 && act_from(from, A_LINES, 0, 0) < 0, "aucun rail coupé, aucune ligne mise au repos");
+    CHECK(tr != 0 && tp == tr + P.retry_wait_ms * MS, "POWERING 3 s after RECOVERING");
+    CHECK(act_from(from, A_RAIL, 0, 0) < 0 && act_from(from, A_LINES, 0, 0) < 0, "no rail cut, no line put at rest");
     for (long i = act_from(from, A_VD, 0, -1); i >= 0; i = act_from((size_t)i + 1, A_VD, 0, -1))
-        CHECK(LOG[i].hz == 60, "la VD jamais arrêtée");
+        CHECK(LOG[i].hz == 60, "the VD never stopped");
     CHECK(vd_edges(tr, tp + LOGIC_UP_US) > 0 && !rest_all() && rails_up() && phy_sim_wires()->vd == PHY_SIM_HIGH,
-          "la VD tourne pendant la reprise, lignes pilotées, rails établis");
+          "the VD runs during the resume, lines driven, rails up");
 }
 
-/* ─────────────────────────── MOUVEMENT et la boîte de commandes ─────────────────────────── */
+/* ─────────────────────────── MOTION and the command box ─────────────────────────── */
 
 static const uint8_t MV_FULL[] = {MOTION_COMMANDED, MOTION_MOVING, MOTION_SETTLING, MOTION_ARRIVED};
 
+/* A goto within the range: one 0x1D, 1D 20 4E 00 00 for 20000, attached to the 0x04; the AF bit on 30 pairs; MOTION
+ * COMMANDED, MOVING, SETTLING, ARRIVED; ACK_COMPLETED with the published position the fake 135's own. */
 static void t_goto(void)
 {
     static const uint8_t m1d_ok[] = {0x1D, 0x20, 0x4E, 0x00, 0x00};
     uint8_t m1d[5] = {0};
     size_t from, m0;
     uint32_t q;
-    printf("goto dans la plage : 0x1D sur le 0x04, bit AF 30 paires, COMMANDED, MOVING, SETTLING, ARRIVED\n");
+    printf("goto within the range: 0x1D on the 0x04, AF bit 30 pairs, COMMANDED, MOVING, SETTLING, ARRIVED\n");
     ready();
     from = n_log;
     m0 = n_mchg;
     q = cmd(CMD_FOCUS_GOTO, 20000);
     CHECK(ack_of(q, 0) && ack_of(q, 0)->a.result == ACK_ACCEPTED && status().motion_state == MOTION_COMMANDED,
-          "ACK_ACCEPTED, COMMANDED au dépôt");
+          "ACK_ACCEPTED, COMMANDED on submission");
     run_for(3000 * MS);
-    CHECK(count_1d(from, m1d) == 1 && !memcmp(m1d, m1d_ok, 5), "un 0x1D, 1D 20 4E 00 00, accroché au 0x04");
-    CHECK(count_af(from) == 30, "bit AF sur 30 paires (%zu)", count_af(from));
-    CHECK(motion_seq(m0, MV_FULL, 4), "COMMANDED, MOVING, SETTLING, ARRIVED (%zu changements)", n_mchg - m0);
+    CHECK(count_1d(from, m1d) == 1 && !memcmp(m1d, m1d_ok, 5), "one 0x1D, 1D 20 4E 00 00, attached to the 0x04");
+    CHECK(count_af(from) == 30, "AF bit on 30 pairs (%zu)", count_af(from));
+    CHECK(motion_seq(m0, MV_FULL, 4), "COMMANDED, MOVING, SETTLING, ARRIVED (%zu changes)", n_mchg - m0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "ACK_COMPLETED");
     CHECK(status().focus_position == 20000 && status().focus_position == l135_position(&L) && status().position_valid,
-          "position lue = cible (%d)", (int)status().focus_position);
+          "position read = target (%d)", (int)status().focus_position);
     CHECK(status().session_state == SESSION_READY && !any_40() && lens_clean() && bsk_bench_refused() == refused0,
-          "READY ; ni 0x40, ni refus, ni hors modèle");
+          "READY; no 0x40, no refusal, nothing outside the model");
 }
 
-/* Décision de l'humain : la paire à la phase du NEX-7 (7_Docs/E-Mount/protocol.md § 6.2 : 8,59 et 10,12 ms sur une
- * capture publiée), le 0x03 à t + 8,6 ms et le 0x04 à t + 10,1 ms après chaque front VD à t, à la microseconde au banc
- * (le banc avance aux instants que la session demande, bsk_session_next), une paire par front, un seul numéro, rien entre
- * eux. Pendant un goto aussi : le 0x1D derrière le 0x04, sous le numéro du 0x03. */
+/* By design, the pair at the NEX-7's phase (7_Docs/E-Mount/protocol.md § 6.2: 8.59 and 10.12 ms on a published
+ * capture), the 0x03 at t + 8.6 ms and the 0x04 at t + 10.1 ms after each VD edge at t, to the microsecond on the bench
+ * (the bench advances to the instants the session asks for, bsk_session_next), one pair per edge, a single sequence
+ * number, nothing between them. During a goto too: the 0x1D behind the 0x04, under the 0x03's number. */
 #define PAIR03 8600u
 #define PAIR04 10100u
 
@@ -822,14 +823,14 @@ static void t_pair_phase(void)
 {
     uint64_t t0;
     size_t pairs = 0, bad = 0, n1d = 0;
-    printf("la paire 0x03/0x04 : 0x03 à t + 8,6 ms, 0x04 à t + 10,1 ms après le front VD à t, rien entre eux\n");
+    printf("the 0x03/0x04 pair: 0x03 at t + 8.6 ms, 0x04 at t + 10.1 ms after the VD edge at t, nothing between them\n");
     ready();
     t0 = phy_sim_now();
     (void)cmd(CMD_FOCUS_GOTO, 20000);
     run_for(1000 * MS);
     for (size_t v = 0; v + 1 < n_vd; v++) {
         long i03, i04;
-        if (VD_EDGES[v + 1] <= t0) continue;     /* la trame du dépôt comprise */
+        if (VD_EDGES[v + 1] <= t0) continue;     /* the submission's frame included */
         i03 = -1;
         for (size_t i = 0; i < n_log && i < LOG_CAP; i++)
             if (LOG[i].kind == A_SEND && LOG[i].t >= VD_EDGES[v] && LOG[i].t < VD_EDGES[v + 1] && LOG[i].frame.msg[0] == 0x03) {
@@ -843,7 +844,7 @@ static void t_pair_phase(void)
             LOG[i03].frame.seq != LOG[i04].frame.seq || count_sent(VD_EDGES[v], VD_EDGES[v + 1], 0x03) != 1 ||
             count_sent(VD_EDGES[v], VD_EDGES[v + 1], 0x04) != 1) {
             if (!bad++)
-                printf("    front %llu µs : 0x03 à %lld, 0x04 à %lld\n", (unsigned long long)VD_EDGES[v],
+                printf("    edge %llu µs: 0x03 at %lld, 0x04 at %lld\n", (unsigned long long)VD_EDGES[v],
                        i03 >= 0 ? (long long)(LOG[i03].t - VD_EDGES[v]) : -1LL,
                        i04 >= 0 ? (long long)(LOG[i04].t - VD_EDGES[v]) : -1LL);
             continue;
@@ -851,90 +852,97 @@ static void t_pair_phase(void)
         for (long i = i03 + 1; i < i04; i++) bad += LOG[i].kind == A_SEND;
         n1d += LOG[i04].frame.len == 19 && LOG[i04].frame.msg[14] == 0x1D;
     }
-    CHECK(pairs >= 59 && bad == 0, "%zu fronts, chacun sa paire à +8600 et +10100 µs, un numéro, rien entre ; %zu écart(s)",
+    CHECK(pairs >= 59 && bad == 0, "%zu edges, each with its pair at +8600 and +10100 µs, one number, nothing between; %zu deviation(s)",
           pairs, bad);
-    CHECK(n1d == 1, "le 0x1D du goto derrière un 0x04 de la boucle, à sa phase (%zu)", n1d);
-    CHECK(status().focus_position == 20000 && lens_clean(), "le goto arrive (%d)", (int)status().focus_position);
+    CHECK(n1d == 1, "the goto's 0x1D behind a loop 0x04, at its phase (%zu)", n1d);
+    CHECK(status().focus_position == 20000 && lens_clean(), "the goto arrives (%d)", (int)status().focus_position);
 }
 
+/* Two gotos to the low applied limit. The second, a target equal to the position, still sends its 0x1D, and the
+ * lens's 1D 00 takes MOTION from COMMANDED to SETTLING, then ARRIVED, without MOVING or STALLED: a goto in place is
+ * completed by the ack, never judged stalled for a motion that does not come. */
 static void t_goto_twice(void)
 {
     static const uint8_t mv_settle[] = {MOTION_COMMANDED, MOTION_SETTLING, MOTION_ARRIVED};
     size_t m0, from;
     uint32_t q1, q2;
-    printf("goto vers la borne basse deux fois : ARRIVED, puis COMMANDED -> SETTLING sur l'accusé 1D 00\n");
+    printf("goto to the low limit twice: ARRIVED, then COMMANDED -> SETTLING on the ack 1D 00\n");
     ready();
     m0 = n_mchg;
     q1 = cmd(CMD_FOCUS_GOTO, LIM_MIN);
     run_for(3000 * MS);
-    CHECK(accepted_then(q1, ACK_COMPLETED, E_OK, NULL) && motion_seq(m0, MV_FULL, 4), "le premier : ARRIVED");
+    CHECK(accepted_then(q1, ACK_COMPLETED, E_OK, NULL) && motion_seq(m0, MV_FULL, 4), "the first: ARRIVED");
     CHECK(status().focus_position == l135_position(&L) && status().focus_position == LIM_MIN,
-          "à la borne basse (%d)", (int)status().focus_position);
+          "at the low limit (%d)", (int)status().focus_position);
     m0 = n_mchg;
     from = n_log;
     q2 = cmd(CMD_FOCUS_GOTO, LIM_MIN);
     run_for(3000 * MS);
-    CHECK(count_1d(from, NULL) == 1, "le second 0x1D part");
-    CHECK(motion_seq(m0, mv_settle, 3), "le second : COMMANDED, SETTLING, ARRIVED, sans MOVING ni STALLED (%zu)",
+    CHECK(count_1d(from, NULL) == 1, "the second 0x1D goes out");
+    CHECK(motion_seq(m0, mv_settle, 3), "the second: COMMANDED, SETTLING, ARRIVED, without MOVING or STALLED (%zu)",
           n_mchg - m0);
     CHECK(accepted_then(q2, ACK_COMPLETED, E_OK, NULL), "ACK_COMPLETED");
 }
 
-/* Une cible hors des bornes appliquées est refusée avant émission, E_LIMIT ; les bornes appliquées, 5 pas en dedans
- * de celles que publie le 0x06, sont acceptées, celles publiées refusées. */
+/* A target outside the applied limits is refused before transmission, E_LIMIT; the applied limits, 5 steps inside
+ * those published by the 0x06, are accepted, the published ones refused. */
 static void t_goto_limit(void)
 {
     int32_t p;
     size_t from;
     uint32_t q;
-    printf("cible hors des bornes du 0x06 resserrées de 5 pas : E_LIMIT, aucun 0x1D ; les deux bornes resserrées acceptées\n");
+    printf("target outside the 0x06 limits narrowed by 5 steps: E_LIMIT, no 0x1D; both narrowed limits accepted\n");
     ready();
     p = status().focus_position;
     from = n_log;
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, MODEL_MIN), E_LIMIT), "goto à la borne basse publiée : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, MODEL_MAX), E_LIMIT), "goto à la borne haute publiée : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, LIM_MIN - 1), E_LIMIT), "goto borne basse + 4 : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, LIM_MAX + 1), E_LIMIT), "goto borne haute - 4 : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 0), E_LIMIT) && rejected(cmd(CMD_FOCUS_GOTO, 65535), E_LIMIT), "0 et 65535 : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, -1), E_LIMIT), "goto -1 : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 65536), E_LIMIT), "goto 65536 : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_MOVE, LIM_MIN - 1 - p), E_LIMIT), "relatif sous la borne basse : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_MOVE, LIM_MAX + 1 - p), E_LIMIT), "relatif au-delà de la borne haute : E_LIMIT");
-    CHECK(rejected(cmd(CMD_FOCUS_MOVE, INT32_MAX), E_LIMIT), "relatif INT32_MAX : E_LIMIT, sans débordement");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, MODEL_MIN), E_LIMIT), "goto to the published low limit: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, MODEL_MAX), E_LIMIT), "goto to the published high limit: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, LIM_MIN - 1), E_LIMIT), "goto low limit + 4: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, LIM_MAX + 1), E_LIMIT), "goto high limit - 4: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 0), E_LIMIT) && rejected(cmd(CMD_FOCUS_GOTO, 65535), E_LIMIT), "0 and 65535: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, -1), E_LIMIT), "goto -1: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 65536), E_LIMIT), "goto 65536: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_MOVE, LIM_MIN - 1 - p), E_LIMIT), "relative below the low limit: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_MOVE, LIM_MAX + 1 - p), E_LIMIT), "relative beyond the high limit: E_LIMIT");
+    CHECK(rejected(cmd(CMD_FOCUS_MOVE, INT32_MAX), E_LIMIT), "relative INT32_MAX: E_LIMIT, without overflow");
     run_for(500 * MS);
     CHECK(count_1d(from, NULL) == 0 && status().motion_state == MOTION_IDLE && status().focus_position == p,
-          "aucun 0x1D, mouvement au repos, position inchangée");
+          "no 0x1D, motion at rest, position unchanged");
     q = cmd(CMD_FOCUS_GOTO, LIM_MAX);
     run_for(4000 * MS);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().focus_position == LIM_MAX,
-          "la borne haute publiée - 5 acceptée : ARRIVED à %d (%d)", LIM_MAX, (int)status().focus_position);
+          "the published high limit - 5 accepted: ARRIVED at %d (%d)", LIM_MAX, (int)status().focus_position);
     q = cmd(CMD_FOCUS_MOVE, LIM_MIN - LIM_MAX);
     run_for(4000 * MS);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().focus_position == LIM_MIN,
-          "relatif jusqu'à la borne basse publiée + 5 accepté : ARRIVED à %d (%d)", LIM_MIN, (int)status().focus_position);
+          "relative up to the published low limit + 5 accepted: ARRIVED at %d (%d)", LIM_MIN, (int)status().focus_position);
 }
 
+/* A relative move is a goto to the read position ± n: +500, then -700, each completed at its target. */
 static void t_move(void)
 {
     int32_t p;
     uint32_t q;
-    printf("relatif : la position lue ± n, puis comme un goto\n");
+    printf("relative: the read position ± n, then like a goto\n");
     ready();
     p = status().focus_position;
     q = cmd(CMD_FOCUS_MOVE, 500);
     run_for(2000 * MS);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().focus_position == p + 500, "+500 : %d", (int)status().focus_position);
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().focus_position == p + 500, "+500: %d", (int)status().focus_position);
     q = cmd(CMD_FOCUS_MOVE, -700);
     run_for(2000 * MS);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().focus_position == p - 200, "-700 : %d", (int)status().focus_position);
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().focus_position == p - 200, "-700: %d", (int)status().focus_position);
 }
 
+/* q during a goto: a lone 0x1C at once; the goto ends ACK_FAILED E_ABORTED, MOTION ABORTED, the stop ACK_COMPLETED;
+ * neither 0x1D nor AF bit afterwards; READY, stopped short of the target. A stop cancels the goto, it does not
+ * delay it. */
 static void t_stop_goto(void)
 {
     size_t from;
     uint32_t g, q;
     uint64_t ts;
-    printf("q pendant un goto : 0x1C, le goto ABORTED (E_ABORTED), le stop ACK_COMPLETED, plus de 0x1D\n");
+    printf("q during a goto: 0x1C, the goto ABORTED (E_ABORTED), the stop ACK_COMPLETED, no more 0x1D\n");
     ready();
     g = cmd(CMD_FOCUS_GOTO, 30000);
     run_for(150 * MS);
@@ -947,82 +955,89 @@ static void t_stop_goto(void)
               ACKS[n_acks - 1].a.seq == q && ACKS[n_acks - 1].a.result == ACK_COMPLETED,
           "stop ACCEPTED, goto ACK_FAILED E_ABORTED, stop ACK_COMPLETED");
     CHECK(from < n_log && LOG[from].kind == A_SEND && LOG[from].frame.msg[0] == 0x1C && LOG[from].frame.len == 1 && LOG[from].t == ts,
-          "0x1C émis seul, tout de suite");
+          "0x1C sent alone, at once");
     CHECK(status().motion_state == MOTION_ABORTED, "ABORTED");
     run_for(1000 * MS);
-    CHECK(count_1d(from, NULL) == 0 && count_af(from) == 0, "plus de 0x1D, plus de bit AF");
-    CHECK(status().session_state == SESSION_READY && status().focus_position < 30000, "READY, arrêté avant la cible (%d)",
+    CHECK(count_1d(from, NULL) == 0 && count_af(from) == 0, "no more 0x1D, no more AF bit");
+    CHECK(status().session_state == SESSION_READY && status().focus_position < 30000, "READY, stopped before the target (%d)",
           (int)status().focus_position);
-    CHECK(bsk_bench_refused() == refused0 && lens_clean(), "ni refus, ni hors modèle");
+    CHECK(bsk_bench_refused() == refused0 && lens_clean(), "no refusal, nothing outside the model");
 }
 
+/* q in READY without motion still sends its 0x1C, and nothing else; ACK_COMPLETED. A stop is never skipped on the
+ * board's belief that the lens is at rest. */
 static void t_stop_ready(void)
 {
     size_t from;
     uint32_t q;
-    printf("q en READY sans mouvement : 0x1C quand même, ACK_COMPLETED\n");
+    printf("q in READY without motion: 0x1C all the same, ACK_COMPLETED\n");
     ready();
     from = n_log;
     q = cmd(CMD_FOCUS_STOP, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "ACK_ACCEPTED, ACK_COMPLETED");
-    CHECK(from < n_log && LOG[from].kind == A_SEND && LOG[from].frame.msg[0] == 0x1C && n_log == from + 1, "0x1C émis, rien d'autre");
+    CHECK(from < n_log && LOG[from].kind == A_SEND && LOG[from].frame.msg[0] == 0x1C && n_log == from + 1, "0x1C sent, nothing else");
 }
 
+/* q in POWERING: there is no link yet, nothing is sent, ACK_COMPLETED; the start-up goes on to READY without a
+ * 0x1C. */
 static void t_stop_powering(void)
 {
     size_t from;
     uint32_t q;
-    printf("q en POWERING : rien d'émis, ACK_COMPLETED\n");
+    printf("q in POWERING: nothing sent, ACK_COMPLETED\n");
     bench();
     mount();
     run_for(320 * MS);
     CHECK(status().session_state == SESSION_POWERING, "POWERING");
     from = n_log;
     q = cmd(CMD_FOCUS_STOP, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && n_log == from, "ACK_COMPLETED, rien d'émis");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && n_log == from, "ACK_COMPLETED, nothing sent");
     run_for(4000 * MS);
     CHECK(status().session_state == SESSION_READY && count_sent_from(from, 0x1C) == 0,
-          "le démarrage continue, READY (aucun 0x1C : ni l'arrêt, ni un homing du pilote)");
+          "the start-up continues, READY (no 0x1C: neither the stop nor a driver's homing)");
 }
 
+/* One command in flight at a time: during a goto, goto, relative move, CMD_ATTACH, CMD_DETACH, CMD_CLEAR_FAULT,
+ * CMD_SET_MARK and CMD_APERTURE_SET are refused E_BUSY and the goto finishes intact; the same commands are served once
+ * it is over. */
 static void t_busy(void)
 {
     uint32_t g;
-    printf("pendant un goto : goto, CMD_ATTACH, CMD_DETACH, CMD_CLEAR_FAULT, CMD_APERTURE_SET : E_BUSY (M2)\n");
+    printf("during a goto: goto, CMD_ATTACH, CMD_DETACH, CMD_CLEAR_FAULT, CMD_APERTURE_SET: E_BUSY (M2)\n");
     ready();
     g = cmd(CMD_FOCUS_GOTO, 25000);
     run_for(50 * MS);
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 20000), E_BUSY), "goto : E_BUSY (M2)");
-    CHECK(rejected(cmd(CMD_FOCUS_MOVE, 10), E_BUSY), "relatif : E_BUSY");
-    CHECK(rejected(cmd(CMD_ATTACH, 0), E_BUSY), "CMD_ATTACH : E_BUSY");
-    CHECK(rejected(cmd(CMD_DETACH, 0), E_BUSY), "CMD_DETACH : E_BUSY");
-    CHECK(rejected(cmd(CMD_CLEAR_FAULT, 0), E_BUSY), "CMD_CLEAR_FAULT : E_BUSY");
-    CHECK(rejected(cmd(CMD_SET_MARK, 0), E_BUSY), "CMD_SET_MARK : E_BUSY");
-    CHECK(rejected(cmd(CMD_APERTURE_SET, 0x14F9), E_BUSY), "CMD_APERTURE_SET : E_BUSY (une commande en vol à la fois)");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 20000), E_BUSY), "goto: E_BUSY (M2)");
+    CHECK(rejected(cmd(CMD_FOCUS_MOVE, 10), E_BUSY), "relative: E_BUSY");
+    CHECK(rejected(cmd(CMD_ATTACH, 0), E_BUSY), "CMD_ATTACH: E_BUSY");
+    CHECK(rejected(cmd(CMD_DETACH, 0), E_BUSY), "CMD_DETACH: E_BUSY");
+    CHECK(rejected(cmd(CMD_CLEAR_FAULT, 0), E_BUSY), "CMD_CLEAR_FAULT: E_BUSY");
+    CHECK(rejected(cmd(CMD_SET_MARK, 0), E_BUSY), "CMD_SET_MARK: E_BUSY");
+    CHECK(rejected(cmd(CMD_APERTURE_SET, 0x14F9), E_BUSY), "CMD_APERTURE_SET: E_BUSY (one command in flight at a time)");
     run_for(3000 * MS);
-    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 25000, "le goto finit, intact");
+    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 25000, "the goto finishes, intact");
     CHECK(accepted_then(cmd(CMD_SET_MARK, BSK_MARK_HERE), ACK_COMPLETED, E_OK, NULL) && status().mark_valid &&
               status().mark_position == 25000,
-          "CMD_SET_MARK : servie, finie tout de suite, la marque en 25000");
+          "CMD_SET_MARK: served, finished at once, the mark at 25000");
     CHECK(accepted_then(cmd(CMD_CLEAR_MARK, 0), ACK_COMPLETED, E_OK, NULL) && !status().mark_valid,
-          "CMD_CLEAR_MARK : servie, plus de marque");
+          "CMD_CLEAR_MARK: served, no more mark");
     CHECK(accepted_then(cmd(CMD_APERTURE_SET, 0x14F9), ACK_COMPLETED, E_OK, NULL),
-          "CMD_APERTURE_SET : servie, finie tout de suite (le faux 135 publie sa plage au 0x08)");
+          "CMD_APERTURE_SET: served, finished at once (the fake 135 publishes its range in the 0x08)");
     CHECK(accepted_then(cmd(CMD_CLEAR_FAULT, 0), ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_READY,
-          "CMD_CLEAR_FAULT hors FAULT : ACK_COMPLETED, sans effet");
+          "CMD_CLEAR_FAULT outside FAULT: ACK_COMPLETED, no effect");
 }
 
-/* Le bouton du fût du faux 135 (l135_inputs_t, l'offset 64 du 0x05, bit 3), décidé au relâchement : un appui de 2 s
- * pose la marque à la position courante, avec le sens du goto qui y a mené (croissant, depuis la position du démarrage),
- * rangée sous la clé du 135 (01030800bf087, calculée à la main) ; un appui de 300 ms y va, par la
- * boîte de l'hôte sous BSK_SEQ_BOARD ; un appui de 4,5 s ne fait rien. */
+/* The barrel button of the fake 135 (l135_inputs_t, offset 64 of the 0x05, bit 3), decided on release: a 2 s press
+ * sets the mark at the current position, with the direction of the goto that led there (increasing, from the startup
+ * position), stored under the 135's key (01030800bf087, computed by hand); a 300 ms press goes there, through the
+ * host's box under BSK_SEQ_BOARD; a 4.5 s press does nothing. */
 static void t_button(void)
 {
     uint32_t v = 0, w0;
     bsk_status_t s;
-    printf("bouton du fût : long -> la marque ici, sens compris ; court -> y aller ; 4 s ou plus -> rien\n");
+    printf("barrel button: long -> the mark here, direction included; short -> go there; 4 s or more -> nothing\n");
     ready();
-    CHECK(status().focus_position < 25000, "READY en dessous de 25000 (%ld) : le goto est croissant", (long)status().focus_position);
+    CHECK(status().focus_position < 25000, "READY below 25000 (%ld): the goto is increasing", (long)status().focus_position);
     (void)cmd(CMD_FOCUS_GOTO, 25000);
     run_for(3000 * MS);
     L.in.button = true;
@@ -1031,11 +1046,11 @@ static void t_button(void)
     run_for(100 * MS);
     s = status();
     CHECK(s.mark_valid && s.mark_position == 25000 && store_sim_peek("01030800bf087", &v) && v == (25000u | 1u << 16),
-          "appui de 2 s en 25000 : la marque, sens croissant, 0x161A8 (0x%X)", v);
-    CHECK(acks_of(BSK_SEQ_BOARD) == 0 && s.focus_position == 25000, "pas de goto");
+          "2 s press at 25000: the mark, increasing direction, 0x161A8 (0x%X)", v);
+    CHECK(acks_of(BSK_SEQ_BOARD) == 0 && s.focus_position == 25000, "no goto");
     (void)cmd(CMD_FOCUS_GOTO, 20000);
     run_for(3000 * MS);
-    CHECK(status().focus_position == 20000, "en 20000");
+    CHECK(status().focus_position == 20000, "at 20000");
     L.in.button = true;
     run_for(300 * MS);
     L.in.button = false;
@@ -1043,7 +1058,7 @@ static void t_button(void)
     s = status();
     CHECK(accepted_then(BSK_SEQ_BOARD, ACK_COMPLETED, E_OK, NULL) && s.motion_state == MOTION_ARRIVED &&
               s.focus_position == 25000 && s.mark_position == 25000,
-          "appui de 300 ms : le goto du bouton, arrivé en 25000, tel quel ; ses accusés sous BSK_SEQ_BOARD");
+          "300 ms press: the button's goto, arrived at 25000, as is; its acks under BSK_SEQ_BOARD");
     (void)cmd(CMD_FOCUS_GOTO, 20000);
     run_for(3000 * MS);
     w0 = g_store_sim.writes;
@@ -1053,151 +1068,164 @@ static void t_button(void)
     run_for(3000 * MS);
     s = status();
     CHECK(s.focus_position == 20000 && s.mark_position == 25000 && g_store_sim.writes == w0 && acks_of(BSK_SEQ_BOARD) == 2,
-          "appui de 4,5 s : rien, ni goto ni marque");
+          "4.5 s press: nothing, neither goto nor mark");
 }
 
+/* CMD_DETACH holds OFF despite D2 present, nothing on the wire; CMD_ATTACH completes at once and starts POWERING,
+ * then READY. After a second CMD_DETACH and a D2 drop, CMD_ATTACH with D2 absent stays in OFF, and D2's return
+ * starts POWERING: the hold of CMD_DETACH lasts until CMD_ATTACH, not beyond. */
 static void t_detach_attach(void)
 {
     size_t from;
     uint32_t q;
-    printf("CMD_DETACH : OFF tenu malgré D2 ; CMD_ATTACH : ACK_COMPLETED tout de suite, POWERING, READY\n");
+    printf("CMD_DETACH: OFF held despite D2; CMD_ATTACH: ACK_COMPLETED at once, POWERING, READY\n");
     ready();
     q = cmd(CMD_DETACH, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "OFF, ACK_COMPLETED");
     from = n_log;
     run_for(5000 * MS);
-    CHECK(status().session_state == SESSION_OFF && quiet_from(from), "5 s, D2 présent : toujours OFF, rien sur le fil");
+    CHECK(status().session_state == SESSION_OFF && quiet_from(from), "5 s, D2 present: still OFF, nothing on the wire");
     q = cmd(CMD_ATTACH, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "CMD_ATTACH : ACK_COMPLETED tout de suite");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "CMD_ATTACH: ACK_COMPLETED at once");
     run_for(1 * MS);
     CHECK(entered(SESSION_POWERING, phy_sim_now() - 1 * MS) != 0, "POWERING");
     run_for(4000 * MS);
     CHECK(status().session_state == SESSION_READY, "READY");
     q = cmd(CMD_FOCUS_GOTO, 20000);
-    CHECK(ack_of(q, 0) && ack_of(q, 0)->a.result == ACK_ACCEPTED && status().motion_state == MOTION_COMMANDED, "servi");
+    CHECK(ack_of(q, 0) && ack_of(q, 0)->a.result == ACK_ACCEPTED && status().motion_state == MOTION_COMMANDED, "served");
     run_for(3000 * MS);
     q = cmd(CMD_DETACH, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "de nouveau CMD_DETACH : OFF");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "CMD_DETACH again: OFF");
     d2(false);
     run_for(400 * MS);
     q = cmd(CMD_ATTACH, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "CMD_ATTACH, D2 absent : OFF");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "CMD_ATTACH, D2 absent: OFF");
     d2(true);
     run_for(301 * MS);
-    CHECK(status().session_state == SESSION_POWERING, "D2 revient : POWERING, le maintien de CMD_DETACH est levé");
+    CHECK(status().session_state == SESSION_POWERING, "D2 returns: POWERING, the CMD_DETACH hold is lifted");
 }
 
+/* During a start-up (IDENTIFYING), CMD_DETACH is refused E_BUSY without effect, and CMD_ATTACH completes at once by
+ * restarting the start-up in POWERING, which then reaches READY. */
 static void t_attach_restart(void)
 {
     uint64_t t;
     uint32_t q;
-    printf("CMD_ATTACH pendant un démarrage : ACK_COMPLETED, le démarrage repart en POWERING\n");
+    printf("CMD_ATTACH during a start-up: ACK_COMPLETED, the start-up restarts in POWERING\n");
     bench();
     mount();
     while (status().session_state != SESSION_IDENTIFYING && phy_sim_now() < T0 + 3000 * MS) run_for(1 * MS);
     t = phy_sim_now();
     CHECK(rejected(cmd(CMD_DETACH, 0), E_BUSY) && status().session_state == SESSION_IDENTIFYING,
-          "CMD_DETACH pendant un démarrage : E_BUSY, sans effet (control.c:154)");
+          "CMD_DETACH during a start-up: E_BUSY, no effect (control.c:154)");
     q = cmd(CMD_ATTACH, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_POWERING,
           "IDENTIFYING -> POWERING, ACK_COMPLETED");
     run_for(5000 * MS);
-    CHECK(entered(SESSION_READY, t) != 0 && status().session_state == SESSION_READY, "puis READY");
+    CHECK(entered(SESSION_READY, t) != 0 && status().session_state == SESSION_READY, "then READY");
 }
 
+/* CMD_ATTACH with D2 absent: ACK_COMPLETED, OFF, nothing on the wire; in OFF a goto is refused E_BUSY and q
+ * completes without sending anything; the lens mounted, POWERING. Without D2 there is no lens to speak to. */
 static void t_attach_no_d2(void)
 {
     size_t from;
     uint32_t q;
-    printf("CMD_ATTACH, D2 absent : ACK_COMPLETED, OFF, aucune trame ; D2 présent ensuite : POWERING\n");
+    printf("CMD_ATTACH, D2 absent: ACK_COMPLETED, OFF, no frame; D2 present afterwards: POWERING\n");
     bench();
     from = n_log;
     q = cmd(CMD_ATTACH, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "ACK_COMPLETED, OFF");
     run_for(3000 * MS);
-    CHECK(status().session_state == SESSION_OFF && quiet_from(from), "3 s : OFF, rien sur le fil");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 20000), E_BUSY), "goto en OFF : E_BUSY");
+    CHECK(status().session_state == SESSION_OFF && quiet_from(from), "3 s: OFF, nothing on the wire");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 20000), E_BUSY), "goto in OFF: E_BUSY");
     q = cmd(CMD_FOCUS_STOP, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && quiet_from(from), "q en OFF : ACK_COMPLETED, rien d'émis");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && quiet_from(from), "q in OFF: ACK_COMPLETED, nothing sent");
     mount();
     run_for(301 * MS);
-    CHECK(status().session_state == SESSION_POWERING, "D2 présent : POWERING");
+    CHECK(status().session_state == SESSION_POWERING, "D2 present: POWERING");
 }
 
-/* Du FAULT (objectif muet, 4 échecs), avec le faux 135 encore muet : l'essai repart avec un compteur à
- * zéro, soit quatre essais avant le FAULT suivant. */
+/* From FAULT (lens silent, 4 failures), with the fake 135 still silent: the attempt restarts with a counter at zero,
+ * i.e. four attempts before the next FAULT. */
 static size_t tries_to_fault(void)
 {
     size_t from = n_log;
     run_for(30000 * MS);
-    CHECK(status().session_state == SESSION_FAULT && status().last_error == E_LOST, "de nouveau FAULT, E_LOST");
+    CHECK(status().session_state == SESSION_FAULT && status().last_error == E_LOST, "FAULT again, E_LOST");
     return count_sent_from(from, 0x01);
 }
 
+/* Leaving FAULT. In FAULT a goto is refused with the fault's reason and q completes without sending anything.
+ * CMD_CLEAR_FAULT goes to OFF, the error forgotten, then POWERING at the same instant (D2 present); CMD_ATTACH goes to
+ * POWERING at once. Either way the failure counter restarts at zero: four attempts, 24 0x01, before the next FAULT.
+ * A lens that answers again reaches READY; CMD_DETACH in FAULT holds OFF. */
 static void t_fault(void)
 {
     uint32_t q;
     size_t n, from;
     uint64_t tc;
-    printf("depuis FAULT : CMD_CLEAR_FAULT (OFF puis POWERING) et CMD_ATTACH (POWERING), compteur à zéro, READY\n");
+    printf("from FAULT: CMD_CLEAR_FAULT (OFF then POWERING) and CMD_ATTACH (POWERING), counter at zero, READY\n");
     bench();
     L.f.silent = true;
     mount();
     run_for(30000 * MS);
-    CHECK(status().session_state == SESSION_FAULT && status().last_error == E_LOST, "muet : FAULT, E_LOST");
-    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 20000), E_LOST), "goto en FAULT : refusé avec la raison du FAULT");
+    CHECK(status().session_state == SESSION_FAULT && status().last_error == E_LOST, "silent: FAULT, E_LOST");
+    CHECK(rejected(cmd(CMD_FOCUS_GOTO, 20000), E_LOST), "goto in FAULT: refused with the FAULT's reason");
     from = n_log;
     q = cmd(CMD_FOCUS_STOP, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && n_log == from, "q en FAULT : ACK_COMPLETED, rien d'émis");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && n_log == from, "q in FAULT: ACK_COMPLETED, nothing sent");
 
     tc = phy_sim_now();
     q = cmd(CMD_CLEAR_FAULT, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF &&
               status().last_error == E_OK,
-          "CMD_CLEAR_FAULT : OFF, erreur oubliée, ACK_COMPLETED à l'arrivée en OFF");
+          "CMD_CLEAR_FAULT: OFF, error forgotten, ACK_COMPLETED on arrival in OFF");
     run_for(1 * MS);
-    CHECK(entered(SESSION_POWERING, tc) == tc, "puis POWERING au même instant (D2 présent : OFF non tenu)");
+    CHECK(entered(SESSION_POWERING, tc) == tc, "then POWERING at the same instant (D2 present: OFF not held)");
     n = tries_to_fault();
-    CHECK(n == 24, "compteur à zéro : quatre essais de six 0x01 avant le FAULT suivant (%zu)", n);
+    CHECK(n == 24, "counter at zero: four attempts of six 0x01 before the next FAULT (%zu)", n);
 
     q = cmd(CMD_ATTACH, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_POWERING &&
               status().last_error == E_OK,
-          "CMD_ATTACH en FAULT : POWERING tout de suite, ACK_COMPLETED");
+          "CMD_ATTACH in FAULT: POWERING at once, ACK_COMPLETED");
     n = tries_to_fault();
-    CHECK(n == 24, "compteur à zéro : quatre essais de six 0x01 (%zu)", n);
+    CHECK(n == 24, "counter at zero: four attempts of six 0x01 (%zu)", n);
 
     L.f.silent = false;
     q = cmd(CMD_ATTACH, 0);
     run_for(5000 * MS);
-    CHECK(status().session_state == SESSION_READY, "le faux 135 répond : CMD_ATTACH -> READY");
+    CHECK(status().session_state == SESSION_READY, "the fake 135 replies: CMD_ATTACH -> READY");
 
     L.f.silent = true;
     run_for(40000 * MS);
-    CHECK(status().session_state == SESSION_FAULT, "muet de nouveau : FAULT");
+    CHECK(status().session_state == SESSION_FAULT, "mute again: FAULT");
     L.f.silent = false;
     q = cmd(CMD_CLEAR_FAULT, 0);
-    CHECK(status().session_state == SESSION_OFF, "CMD_CLEAR_FAULT : OFF");
+    CHECK(status().session_state == SESSION_OFF, "CMD_CLEAR_FAULT: OFF");
     run_for(5000 * MS);
-    CHECK(status().session_state == SESSION_READY, "puis POWERING, READY");
+    CHECK(status().session_state == SESSION_READY, "then POWERING, READY");
 
     L.f.silent = true;
     run_for(40000 * MS);
-    CHECK(status().session_state == SESSION_FAULT, "muet de nouveau : FAULT");
+    CHECK(status().session_state == SESSION_FAULT, "mute again: FAULT");
     q = cmd(CMD_DETACH, 0);
     from = n_log;
     run_for(3000 * MS);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF && quiet_from(from),
-          "CMD_DETACH en FAULT : OFF tenu, rien sur le fil");
-    CHECK(bsk_bench_refused() == refused0, "aucune trame refusée par bench_core");
+          "CMD_DETACH in FAULT: OFF held, nothing on the wire");
+    CHECK(bsk_bench_refused() == refused0, "no frame refused by bench_core");
 }
 
+/* D2 drops during a goto: the goto ends ACK_FAILED E_ABORTED at the cut, 2 ms after the drop; OFF, MOTION
+ * forgotten, no 0x1D afterwards. A command in flight always gets its final ack, even when the lens goes. */
 static void t_d2_goto(void)
 {
     size_t from;
     uint32_t g;
     uint64_t td, tf;
-    printf("D2 retombe pendant un goto : ACK_FAILED (E_ABORTED), OFF, plus de 0x1D\n");
+    printf("D2 drops during a goto: ACK_FAILED (E_ABORTED), OFF, no more 0x1D\n");
     ready();
     g = cmd(CMD_FOCUS_GOTO, 30000);
     run_for(100 * MS);
@@ -1206,14 +1234,14 @@ static void t_d2_goto(void)
     from = n_log;
     run_for(1000 * MS);
     CHECK(accepted_then(g, ACK_FAILED, E_ABORTED, &tf) && tf == td + DROP,
-          "ACK_FAILED, E_ABORTED, à la coupure, 2 ms après la retombée");
-    CHECK(status().session_state == SESSION_OFF && status().motion_state == MOTION_IDLE, "OFF, mouvement oublié");
-    CHECK(count_1d(from, NULL) == 0, "plus de 0x1D");
+          "ACK_FAILED, E_ABORTED, at the cut, 2 ms after the drop");
+    CHECK(status().session_state == SESSION_OFF && status().motion_state == MOTION_IDLE, "OFF, motion forgotten");
+    CHECK(count_1d(from, NULL) == 0, "no more 0x1D");
 }
 
-/* ─────────────────────────── le verrou de XDETECT ─────────────────────────── */
+/* ─────────────────────────── the XDETECT interlock ─────────────────────────── */
 
-/* Le dernier A_RAIL allumé depuis `from` : refusé ? -1 s'il n'y en a aucun. */
+/* The last A_RAIL switched on since `from`: refused? -1 if there is none. */
 static int rail_on_refused(size_t from)
 {
     long i, last = -1;
@@ -1221,69 +1249,73 @@ static int rail_on_refused(size_t from)
     return last < 0 ? -1 : LOG[last].refused;
 }
 
+/* XDETECT drops in READY, a goto in flight: nothing is cut 2 ms minus 1 µs after the drop; at 2 ms the PHY itself
+ * cuts the rails and puts the lines at rest, before any SESSION step; OFF at the next step, dated at the cut; the goto
+ * ends ACK_FAILED E_ABORTED; 5 s later, still at rest. The cut does not wait for the session: the interlock lives in
+ * the PHY. */
 static void t_xdetect(void)
 {
     uint32_t g;
     uint64_t td, tf;
     size_t from;
-    printf("XDETECT retombe, READY, goto en vol : coupure dans la PHY 2 ms après, OFF au pas suivant, goto fini\n");
+    printf("XDETECT drops, READY, goto in flight: cut in the PHY 2 ms later, OFF at the next step, goto finished\n");
     ready();
     g = cmd(CMD_FOCUS_GOTO, 30000);
     run_for(100 * MS);
-    CHECK(status().motion_state == MOTION_MOVING && !rest_all() && rails_up(), "un goto en vol, tout allumé");
+    CHECK(status().motion_state == MOTION_MOVING && !rest_all() && rails_up(), "a goto in flight, everything on");
     td = phy_sim_now();
     phy_sim_d2(false);
     phy_sim_run(td + DROP - 1);
     CHECK(!rest_all() && rails_up() && status().session_state == SESSION_READY,
-          "2 ms moins 1 µs après la retombée : rien de coupé");
+          "2 ms minus 1 µs after the drop: nothing cut");
     phy_sim_run(td + DROP);
     CHECK(rest_all() && rails_off() && status().session_state == SESSION_READY,
-          "à 2 ms, dans la PHY, avant tout pas de SESSION : rails coupés, TXD, BODY_CS et VD au repos");
+          "at 2 ms, in the PHY, before any SESSION step: rails cut, TXD, BODY_CS and VD at rest");
     td += DROP;
     run_for(100 * MS);
-    CHECK(status().session_state == SESSION_OFF && entered(SESSION_OFF, td) == td, "OFF au pas suivant, à l'instant de la coupure");
+    CHECK(status().session_state == SESSION_OFF && entered(SESSION_OFF, td) == td, "OFF at the next step, at the instant of the cut");
     CHECK(accepted_then(g, ACK_FAILED, E_ABORTED, &tf) && tf == td && status().motion_state == MOTION_IDLE,
-          "la commande en vol finie : ACK_FAILED, E_ABORTED");
+          "the command in flight finished: ACK_FAILED, E_ABORTED");
     from = n_log;
     run_for(5000 * MS);
     CHECK(quiet_from(from) && rest_all() && rails_off() && status().session_state == SESSION_OFF,
-          "5 s après : OFF, rien sur le fil, tout au repos");
+          "5 s later: OFF, nothing on the wire, everything at rest");
 }
 
-/* CMD_ATTACH (la lettre `b`) déposée avant que la SESSION n'ait vu la retombée : elle rallume, le verrou refuse. */
+/* CMD_ATTACH (the letter `b`) submitted before SESSION has seen the drop: it powers back on, the interlock refuses. */
 static void t_xdetect_attach(void)
 {
     uint64_t td;
     size_t from;
-    printf("XDETECT retombé : CMD_ATTACH avant et après le pas de SESSION, rien ne se rallume\n");
+    printf("XDETECT dropped: CMD_ATTACH before and after the SESSION step, nothing switches back on\n");
     ready();
     td = phy_sim_now() + DROP;
     phy_sim_d2(false);
-    phy_sim_run(td);                                 /* la coupure, 2 ms après */
+    phy_sim_run(td);                                 /* the cut, 2 ms later */
     from = n_log;
     CHECK(accepted_then(cmd(CMD_ATTACH, 0), ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_POWERING,
-          "CMD_ATTACH avant le pas qui voit la retombée : POWERING, D2 encore présent pour la SESSION");
-    CHECK(rail_on_refused(from) == 1 && rest_all() && rails_off(), "le rail logique demandé, refusé par le verrou : rien d'allumé");
+          "CMD_ATTACH before the step that sees the drop: POWERING, D2 still present for the SESSION");
+    CHECK(rail_on_refused(from) == 1 && rest_all() && rails_off(), "the logic rail requested, refused by the lock: nothing switched on");
     run_to(td);
-    CHECK(status().session_state == SESSION_OFF, "le pas suivant : OFF");
+    CHECK(status().session_state == SESSION_OFF, "the next step: OFF");
     from = n_log;
     CHECK(accepted_then(cmd(CMD_ATTACH, 0), ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF,
-          "CMD_ATTACH, D2 absent pour la SESSION : OFF");
+          "CMD_ATTACH, D2 absent for the SESSION: OFF");
     run_for(5000 * MS);
     CHECK(quiet_from(from) && rail_on_refused(from) == -1 && rest_all() && rails_off() && status().session_state == SESSION_OFF,
-          "5 s après : rien demandé, rien sur le fil, tout au repos");
+          "5 s later: nothing requested, nothing on the wire, everything at rest");
     l135_power(&L, phy_sim_now(), true);
     d2(true);
     run_for(301 * MS);
-    CHECK(status().session_state == SESSION_POWERING && rail_on_refused(from) == 0, "nouvelle insertion, 300 ms : POWERING, rail accepté");
+    CHECK(status().session_state == SESSION_POWERING && rail_on_refused(from) == 0, "new insertion, 300 ms: POWERING, rail accepted");
 }
 
-/* La reprise de RECOVERING échoit à l'instant de la retombée, avant que la SESSION ne la lise : le verrou refuse. */
+/* The RECOVERING retry falls due at the instant of the drop, before SESSION reads it: the interlock refuses. */
 static void t_xdetect_recovery(void)
 {
     uint64_t tr, tp;
     size_t from;
-    printf("XDETECT coupé à l'échéance de la reprise : POWERING demandé, rail refusé, OFF\n");
+    printf("XDETECT cut at the resume deadline: POWERING requested, rail refused, OFF\n");
     bench();
     L.f.silent = true;
     mount();
@@ -1291,40 +1323,40 @@ static void t_xdetect_recovery(void)
     tr = entered(SESSION_RECOVERING, 0);
     tp = tr + P.retry_wait_ms * MS;
     run_to(tp - DROP);
-    CHECK(tr != 0 && status().session_state == SESSION_RECOVERING, "objectif muet : RECOVERING");
-    phy_sim_d2(false);                               /* la coupure à l'échéance de la reprise */
+    CHECK(tr != 0 && status().session_state == SESSION_RECOVERING, "mute lens: RECOVERING");
+    phy_sim_d2(false);                               /* the cut at the recovery's deadline */
     phy_sim_run(tp);
     from = n_log;
     run_to(tp);
     CHECK(rail_on_refused(from) == 1 && act_from(from, A_RAIL, tp, 1) >= 0 && LOG[act_from(from, A_RAIL, tp, 1)].t == tp,
-          "l'échéance de la reprise, avant la retombée dans l'ordre des instants : le rail logique demandé, refusé");
-    CHECK(status().session_state == SESSION_OFF && rest_all() && rails_off(), "puis OFF : rien d'allumé");
+          "the resume deadline, before the drop in time order: the logic rail requested, refused");
+    CHECK(status().session_state == SESSION_OFF && rest_all() && rails_off(), "then OFF: nothing switched on");
     run_for(5000 * MS);
-    CHECK(status().session_state == SESSION_OFF && rail_on_refused(from) == 1 && rails_off(), "5 s après : toujours OFF");
+    CHECK(status().session_state == SESSION_OFF && rail_on_refused(from) == 1 && rails_off(), "5 s later: still OFF");
 }
 
-/* La file des événements de PHY pleine derrière la retombée : l'absence est vue quand même. La file est remplie de
- * changements du FAULT d'un rail, qui passent par elle à toute heure : derrière la coupure, la réception est fermée
- * (bsk_phy.h, bsk_phy_lines), et une E_BUS n'y entre plus. */
+/* The PHY event queue full behind the drop: the absence is seen anyway. The queue is filled with FAULT changes of a
+ * rail, which go through it at any time: behind the cut, reception is closed (bsk_phy.h, bsk_phy_lines), and an
+ * E_BUS does not enter it. */
 static void t_xdetect_full(void)
 {
     uint64_t td;
-    printf("XDETECT retombé, file de la PHY débordée derrière lui : la SESSION passe à OFF\n");
+    printf("XDETECT dropped, PHY queue overflowed behind it: the SESSION goes to OFF\n");
     ready();
     td = phy_sim_now() + DROP;
     phy_sim_d2(false);
-    phy_sim_run(td);                                 /* la coupure, 2 ms après */
-    for (int i = 0; i < 1100; i++) phy_sim_rail_fault(BSK_RAIL_MOTOR, i % 2 == 0);   /* EV_CAP = 1024 : le plus ancien est jeté */
+    phy_sim_run(td);                                 /* the cut, 2 ms later */
+    for (int i = 0; i < 1100; i++) phy_sim_rail_fault(BSK_RAIL_MOTOR, i % 2 == 0);   /* EV_CAP = 1024: the oldest is dropped */
     run_to(td);
-    CHECK(status().session_state == SESSION_OFF && entered(SESSION_OFF, td) == td, "OFF, à l'instant de la coupure");
+    CHECK(status().session_state == SESSION_OFF && entered(SESSION_OFF, td) == td, "OFF, at the instant of the cut");
 }
 
-/* ─────────────────────────── le journal ─────────────────────────── */
+/* ─────────────────────────── the journal ─────────────────────────── */
 
 static char JL[4000][400];
 static size_t n_jl;
 
-/* Les lignes du journal sorties de l'anneau depuis le dernier appel. */
+/* The journal lines that left the ring since the last call. */
 static size_t jdrain(void)
 {
     char b[sizeof JL[0]];
@@ -1339,7 +1371,8 @@ static size_t jdrain(void)
     return n_jl;
 }
 
-/* L'indice de la première ligne qui commence par `pre` et contient `in` (NULL : rien), à partir de `from` ; -1 sinon. */
+/* The index of the first line that starts with `pre` and contains `in` (NULL: nothing), from `from`; -1
+ * otherwise. */
 static long jfind(size_t from, const char *pre, const char *in)
 {
     for (size_t i = from; i < n_jl && i < sizeof JL / sizeof JL[0]; i++)
@@ -1347,7 +1380,7 @@ static long jfind(size_t from, const char *pre, const char *in)
     return -1;
 }
 
-/* Le type de la trame d'une ligne « * rx|tx <t> F0 L L C S <type> … » (6e octet), -1 sinon ; `len` : sa longueur. */
+/* The frame type of a line "* rx|tx <t> F0 L L C S <type> …" (6th byte), -1 otherwise; `len`: its length. */
 static int jtype_len(const char *l, unsigned *len)
 {
     unsigned v[6];
@@ -1358,13 +1391,17 @@ static int jtype_len(const char *l, unsigned *len)
 }
 static int jtype(const char *l) { return jtype_len(l, NULL); }
 
+/* The journal under LOG ON: the SESSION transitions of the start-up in order, the first frame sent the 0x01 and the
+ * first received its reply; under LOG ON, no 0x05, no lone 0x06, no loop pair, and no MOTION line at start-up; a goto's
+ * 0x04 with its 1D, the 0x06 with its ack and the MOTION transitions; a PHY error as `* rx <t> err=bus`; nothing under
+ * LOG OFF; the FAULT and RECOVERING transitions. Line formats: PROTOCOL.md § 3. */
 static void t_journal(void)
 {
     static const char *const boot[] = {"* session", "powering", "identifying", "ready"};
     long i, k;
     uint32_t q;
     int rx06 = 0, rx05 = 0, acked = 0;
-    printf("journal : les transitions de SESSION et de MOUVEMENT, les trames émises et reçues, les erreurs de PHY\n");
+    printf("log: the SESSION and MOTION transitions, the frames sent and received, the PHY errors\n");
     bench();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
@@ -1374,13 +1411,13 @@ static void t_journal(void)
     CHECK(status().session_state == SESSION_READY, "READY");
     for (k = 0, i = 1; i < 4; i++) {
         k = jfind((size_t)k, boot[0], boot[i]);
-        CHECK(k >= 0, "« * session <t> %s », dans l'ordre", boot[i]);
+        CHECK(k >= 0, "'* session <t> %s', in order", boot[i]);
         if (k < 0) break;
     }
     i = jfind(0, "* tx ", NULL);
-    CHECK(i >= 0 && jtype(JL[i]) == 0x01, "la première trame émise : le 0x01 (« %.40s »)", i >= 0 ? JL[i] : "");
+    CHECK(i >= 0 && jtype(JL[i]) == 0x01, "the first frame sent: the 0x01 ('%.40s')", i >= 0 ? JL[i] : "");
     i = jfind(0, "* rx ", NULL);
-    CHECK(i >= 0 && jtype(JL[i]) == 0x01, "la première reçue : sa réponse");
+    CHECK(i >= 0 && jtype(JL[i]) == 0x01, "the first received: its reply");
     for (size_t j = 0; j < n_jl; j++) {
         unsigned n = 0;
         int t = strncmp(JL[j], "* rx ", 5) ? -1 : jtype_len(JL[j], &n);
@@ -1389,33 +1426,33 @@ static void t_journal(void)
         acked += t == 0x06 && n > 40 + 8;
     }
     CHECK(rx05 == 0 && rx06 == 0 && jfind(0, "* tx ", " 04 00 00 19 81 ") < 0 && jfind(0, "* tx ", " 03 C2 2E ") < 0,
-          "LOG ON : ni 0x05, ni 0x06 seul, ni paire de la boucle");
-    CHECK(acked == 0, "aucun 0x06 suivi d'un accusé : ni goto ni homing du pilote au démarrage (%d)", acked);
-    CHECK(jfind(0, "* motion ", NULL) < 0, "aucune ligne de MOUVEMENT au démarrage : il ne change pas (repos)");
+          "LOG ON: no 0x05, no lone 0x06, no loop pair");
+    CHECK(acked == 0, "no 0x06 followed by an ack: neither goto nor driver's homing at start-up (%d)", acked);
+    CHECK(jfind(0, "* motion ", NULL) < 0, "no MOTION line at start-up: it does not change (rest)");
 
     q = cmd(CMD_FOCUS_GOTO, 20000);
     run_for(3000 * MS);
     jdrain();
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "le goto finit");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "the goto finishes");
     i = jfind(0, "* tx ", " 1D 20 4E 00 00 ");
-    CHECK(i >= 0 && jtype(JL[i]) == 0x04, "* tx : le 0x04 qui porte 1D 20 4E 00 00");
+    CHECK(i >= 0 && jtype(JL[i]) == 0x04, "* tx: the 0x04 carrying 1D 20 4E 00 00");
     for (i = jfind(0, "* rx ", NULL); i >= 0 && jtype(JL[i]) != 0x06; i = jfind((size_t)i + 1, "* rx ", NULL)) {}
-    CHECK(i >= 0, "* rx : le 0x06 suivi de l'accusé du 0x1D");
+    CHECK(i >= 0, "* rx: the 0x06 followed by the ack of the 0x1D");
     k = jfind(0, "* motion ", " commanded");
     CHECK(k >= 0 && jfind((size_t)k, "* motion ", " moving") > k && jfind((size_t)k, "* motion ", " settling") > k &&
               jfind((size_t)k, "* motion ", " arrived") > k,
-          "* motion : commanded, moving, settling, arrived");
+          "* motion: commanded, moving, settling, arrived");
 
     phy_sim_bus_error();
     run_for(1 * MS);
     jdrain();
-    CHECK(jfind(0, "* rx ", " err=bus") >= 0, "une erreur de PHY : « * rx <t> err=bus »");
+    CHECK(jfind(0, "* rx ", " err=bus") >= 0, "a PHY error: '* rx <t> err=bus'");
 
     bsk_journal_set(false, false);
     jdrain();
     q = cmd(CMD_FOCUS_GOTO, 25000);
     run_for(3000 * MS);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && jdrain() == 0, "LOG OFF : un goto ne laisse plus rien (%zu)", n_jl);
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && jdrain() == 0, "LOG OFF: a goto leaves nothing any more (%zu)", n_jl);
     L.f.silent = true;
     run_for(3000 * MS);
     bsk_journal_set(true, false);
@@ -1427,21 +1464,21 @@ static void t_journal(void)
     L.f.silent = false;
 }
 
-/* Une émission malformée injectée dans la PHY simulée (phy_sim_lens_raw), le faux 135 hors tension et la session en
- * OFF, les lignes pilotées par le test (phy_sim_mounted, bsk_phy_lines) : la réception n'est ouverte que lignes
- * pilotées (bsk_phy.h ; fermée, rien ne remonte, t_rx_window) ; SESSION donne l'erreur au journal avec ses octets. Les
- * lignes attendues sont écrites à la main : un octet tous les 13 µs (byte_us du faux 135) ; des octets écartés
- * remontent avant la trame qui les suit, ou 20,001 ms après le dernier octet reçu (RX_STALE_US, plus de 20 ms), ou par
- * 4096. */
+/* A malformed transmission injected into the simulated PHY (phy_sim_lens_raw), the fake 135 powered off and the
+ * session in OFF, the lines driven by the test (phy_sim_mounted, bsk_phy_lines): reception is open only with the
+ * lines driven (bsk_phy.h; closed, nothing comes up, t_rx_window); SESSION gives the error to the journal with its
+ * bytes. The expected lines are written by hand: one byte every 13 µs (byte_us of the fake 135); discarded bytes
+ * come up before the frame that follows them, or 20.001 ms after the last byte received (RX_STALE_US, more than
+ * 20 ms), or by 4096. */
 static const char R07[] = "F0 2B 00 02 00 07 01 03 70 01 00 01 05 00 00 08 00 00 00 00 00 60 92 86 5E 00 00 00 "
                           "00 00 00 00 00 00 00 00 00 00 00 00 8D 02 55";   /* full:12 */
 
-/* La réponse du Sony FE 24-105 G au 0x01 : 7_Docs/E-Mount/traces/sony.txt ligne 11. */
+/* The Sony FE 24-105 G's response to the 0x01: 7_Docs/E-Mount/traces/sony.txt line 11. */
 static const char SONY01[] = "F0 29 00 02 00 01 FF 9F FF 5D EE 60 18 DE FF 0F F8 01 00 00 00 00 00 00 00 00 00 00 00 00 "
                              "00 00 00 00 00 00 00 00 71 07 55";
 
-/* Les quatre morceaux de 64 octets d'un relevé de 256 : « <head> +<off>/256#<id> » et b[off..off+64) en hexa, le même
- * #id sur chacun (celui du premier). */
+/* The four 64-byte chunks of a 256-byte dump: "<head> +<off>/256#<id>" and b[off..off+64) in hex, the same #id on
+ * each (the first one's). */
 static bool chunks_are(const char *head, const uint8_t *b)
 {
     const char *h = n_jl ? strchr(JL[0], '#') : NULL;
@@ -1451,24 +1488,26 @@ static bool chunks_are(const char *head, const uint8_t *b)
         int w = snprintf(want, sizeof want, "%s +%zu/256%.*s", head, k * 64, (int)strcspn(h, " "), h);
         for (size_t x = 0; x < 64; x++) w += snprintf(want + w, sizeof want - (size_t)w, " %02X", b[k * 64 + x]);
         ok = !strcmp(JL[k], want);
-        if (!ok) printf("  attendu « %.100s »\n  reçu    « %.100s »\n", want, JL[k]);
+        if (!ok) printf("  expected '%.100s'\n  got      '%.100s'\n", want, JL[k]);
     }
     return ok;
 }
 
-/* Une bague lente, un front montant toutes les 37 ms, 81 fronts (2,96 s), contre le faux 135
- * (lens135.c, S12) : l'offset 60 est un drapeau, posé par le front, effacé par le 0x04 reçu, publié par le 0x05 du créneau 0.
- * La carte compte les fronts tombés dans la fenêtre « 0x04 reçu -> créneau 0 suivant », et eux seuls. L'échéancier, écrit à la
- * main, en phase φ dans la trame VD (16666 µs, la VD à 60 Hz) :
- *   - le créneau 0 à φ = 2083 (le huitième de la trame à 60 Hz : 1 000 000 / 480 µs, samyang.md § 2.4) ;
- *   - le 0x04 reçu à φ = 10526 : émis à 10100, BODY_CS 40 µs avant le premier octet (la garde de la PHY simulée), 22
- *     octets de 13 µs (14 du 0x04 et 8 de trame), traité loop_us = 100 µs après le dernier ; le 0x03 de 8600, ses 29 octets
- *     finis à 9017, est traité avant (9117). loop_us vaut 5 ms par défaut, une borne haute (lens135.c, S1) : le 0x04 n'y serait
- *     traité qu'après le créneau 0 suivant et la fenêtre couvrirait presque toute la trame ; 100 µs la veut étroite ;
- *   - un front est compté si sa phase n'est pas dans [2083, 10526). Le premier à φ = 1246 d'un front VD, puis + 37000 µs, soit
- *     + 3668 en phase : φ_i = (1246 + 3668 i) mod 16666. Comptés, i = 0, 3, 4, 8, 9, 12, 13, 17, 18, 21, 22, 26, 27, 30, 31,
- *     32, 35, 36, 39, 40, 41, 44, 45, 48, 49, 50, 53, 54, 58, 59, 62, 63, 67, 68, 71, 72, 76, 77, 80 : 39 fronts. Aucune phase à
- *     moins de 123 µs d'une borne ; deux fronts comptés à 148 ms au plus : un seul geste (pause de 400 ms). */
+/* A slow ring, a rising edge every 37 ms, 81 edges (2.96 s), against the fake 135 (lens135.c, S12): offset 60 is a
+ * flag, set by the edge, cleared by the received 0x04, published by the 0x05 of slot 0. The board counts the edges
+ * that fall in the window "0x04 received -> next slot 0", and only those. The schedule, written by hand, in phase φ
+ * within the VD frame (16666 µs, VD at 60 Hz):
+ *   - slot 0 at φ = 2083 (one eighth of the frame at 60 Hz: 1 000 000 / 480 µs, samyang.md § 2.4);
+ *   - the 0x04 received at φ = 10526: sent at 10100, BODY_CS 40 µs before the first byte (the simulated PHY's guard),
+ *     22 bytes of 13 µs (14 of the 0x04 and 8 of framing), handled loop_us = 100 µs after the last; the 0x03 of
+ *     8600, its 29 bytes done at 9017, is handled before (9117). loop_us defaults to 5 ms, an upper bound (lens135.c,
+ *     S1): the 0x04 would then be handled only after the next slot 0 and the window would cover almost the whole
+ *     frame; 100 µs makes it narrow;
+ *   - an edge is counted if its phase is not in [2083, 10526). The first at φ = 1246 of a VD edge, then + 37000 µs,
+ *     i.e. + 3668 in phase: φ_i = (1246 + 3668 i) mod 16666. Counted, i = 0, 3, 4, 8, 9, 12, 13, 17, 18, 21, 22, 26,
+ *     27, 30, 31, 32, 35, 36, 39, 40, 41, 44, 45, 48, 49, 50, 53, 54, 58, 59, 62, 63, 67, 68, 71, 72, 76, 77, 80:
+ *     39 edges. No phase within 123 µs of a bound; two counted edges at most 148 ms apart: a single gesture (pause of
+ *     400 ms). */
 #define RING_EDGES   81
 #define RING_COUNTED 39
 
@@ -1478,7 +1517,7 @@ static void t_ring_window(void)
     uint64_t t0;
     size_t n0, nz = 0, gestures = 0;
     long pulses = 0, frames = 0;
-    printf("bague lente, un front toutes les 37 ms : la carte compte les fronts de la fenêtre 0x04 reçu -> créneau 0, eux seuls\n");
+    printf("slow ring, an edge every 37 ms: the board counts the edges of the window 0x04 received -> slot 0, those alone\n");
     bench();
     LP.loop_us = 100;
     l135_init(&L, &LP);
@@ -1486,11 +1525,11 @@ static void t_ring_window(void)
     bsk_journal_set(true, false);
     mount();
     run_for(4000 * MS);
-    CHECK(status().session_state == SESSION_READY && status().ring == RING_APERTURE, "READY, la bague en rôle ouverture (01)");
+    CHECK(status().session_state == SESSION_READY && status().ring == RING_APERTURE, "READY, the ring in aperture role (01)");
     n0 = n_vd;
     while (n_vd == n0) run_for(1 * MS);
     tv = (long)n_vd - 1;
-    t0 = VD_EDGES[tv] + 16666;                      /* un front VD, écrit à la main : 16666 µs après le dernier vu */
+    t0 = VD_EDGES[tv] + 16666;                      /* a VD edge, written by hand: 16666 µs after the last one seen */
     jdrain();
     n_jl = 0;
     n0 = n_log;
@@ -1500,10 +1539,10 @@ static void t_ring_window(void)
     }
     run_for(1000 * MS);
     jdrain();
-    CHECK(VD_EDGES[tv + 1] == t0, "le front VD de l'échéancier (%llu)", (unsigned long long)VD_EDGES[tv + 1]);
+    CHECK(VD_EDGES[tv + 1] == t0, "the VD edge of the schedule (%llu)", (unsigned long long)VD_EDGES[tv + 1]);
     for (size_t i = n0; i < n_log && i < LOG_CAP; i++)
         nz += LOG[i].kind == A_RX && LOG[i].frame.msg[0] == 0x05 && LOG[i].frame.len > 61 && LOG[i].frame.msg[61] != 0;
-    CHECK(nz == RING_COUNTED, "sur le fil : %zu 0x05 portent l'offset 60 non nul (%d attendus)", nz, RING_COUNTED);
+    CHECK(nz == RING_COUNTED, "on the wire: %zu 0x05 carry a non-zero offset 60 (%d expected)", nz, RING_COUNTED);
     for (long k = jfind(0, "* ring ", " gesture "); k >= 0; k = jfind((size_t)k + 1, "* ring ", " gesture ")) {
         const char *p = strstr(JL[k], "pulses="), *f = strstr(JL[k], "frames=");
         gestures++;
@@ -1511,14 +1550,14 @@ static void t_ring_window(void)
         if (f) frames += strtol(f + 7, NULL, 10);
     }
     CHECK(gestures == 1 && pulses == RING_COUNTED && frames == RING_COUNTED,
-          "la carte : un geste, pulses=%ld frames=%ld (%d attendus, %zu ligne(s))", pulses, frames, RING_COUNTED, gestures);
+          "the board: one gesture, pulses=%ld frames=%ld (%d expected, %zu line(s))", pulses, frames, RING_COUNTED, gestures);
     bsk_journal_set(false, false);
-    CHECK(lens_clean(), "rien hors modèle");
+    CHECK(lens_clean(), "nothing out of model");
 }
 
-/* ─────────────────────── la bague selon la configuration du commutateur ─────────────────────── */
+/* ─────────────────────── the ring according to the switch configuration ─────────────────────── */
 
-/* La consigne d'ouverture (offsets 3-4) du dernier 0x03 émis ; 0 sans 0x03. */
+/* The aperture setpoint (offsets 3-4) of the last 0x03 sent; 0 without a 0x03. */
 static uint16_t last_ap03(void)
 {
     for (size_t i = n_log < LOG_CAP ? n_log : LOG_CAP; i-- > 0;)
@@ -1526,7 +1565,7 @@ static uint16_t last_ap03(void)
     return 0;
 }
 
-/* L'offset 3 du dernier 0x04 émis (le bit AF du boîtier : 0x02) ; 0xEE sans 0x04. */
+/* Offset 3 of the last 0x04 sent (the body's AF bit: 0x02); 0xEE without a 0x04. */
 static uint8_t last_o3_04(void)
 {
     for (size_t i = n_log < LOG_CAP ? n_log : LOG_CAP; i-- > 0;)
@@ -1534,8 +1573,8 @@ static uint8_t last_o3_04(void)
     return 0xEE;
 }
 
-/* Les 0x05 reçus depuis l'entrée `from` du journal : combien portent l'ouverture native (offset 19, bit 0), combien
- * l'offset 60 non nul ; l'offset 62 du dernier. */
+/* The 0x05 received since entry `from` of the journal: how many carry the native aperture (offset 19, bit 0), how
+ * many a non-zero offset 60; offset 62 of the last one. */
 typedef struct { size_t ap, o60; uint8_t o62; } rx05_t;
 static rx05_t rx05(size_t from)
 {
@@ -1550,7 +1589,7 @@ static rx05_t rx05(size_t from)
     return r;
 }
 
-/* n fronts (descendants si n < 0), un toutes les 37 ms, puis 500 ms de calme. */
+/* n edges (falling if n < 0), one every 37 ms, then 500 ms of quiet. */
 static void ring_slow(int n)
 {
     for (int e = 0; e < (n < 0 ? -n : n); e++) {
@@ -1560,16 +1599,16 @@ static void ring_slow(int n)
     run_for(500 * MS);
 }
 
-/* La configuration de l'humain : 20 en flash (M1 = MF, M2 = APERTURE). La carte envoie 06 au 0x08 (init.c) : l'objectif
- * applique sa flash au lieu du forçage (lens135.c, S14). Les ouvertures attendues sont celles de la table de l'objectif
- * (lens135.c, S15), écrites ici à la main : 4543 (11BF) aux index 0-5, 4608 (1200) aux index 6-11, 4693 (1255) aux index
- * 12-17 ; un index par front, après une zone morte de 3 fronts quand le compteur part de 0. */
+/* The configuration of the reference lens: 20 in flash (M1 = MF, M2 = APERTURE). The board sends 06 in the 0x08
+ * (init.c): the lens applies its flash instead of the forcing (lens135.c, S14). The expected apertures are those of the
+ * lens's table (lens135.c, S15), written here by hand: 4543 (11BF) at indices 0-5, 4608 (1200) at indices 6-11,
+ * 4693 (1255) at indices 12-17; one index per edge, after a dead zone of 3 edges when the counter starts from 0. */
 static void t_ring_custom(void)
 {
     size_t from;
     rx05_t r;
-    printf("la bague selon le commutateur Custom de l'objectif (20 : M1 = MF, M2 = APERTURE) : rôle focus en MF, ouverture native "
-           "recopiée en APERTURE, a<f> puis la bague\n");
+    printf("the ring according to the lens's Custom switch (20: M1 = MF, M2 = APERTURE): focus role in MF, native aperture "
+           "copied back in APERTURE, a<f> then the ring\n");
     bench();
     L.custom = 0x20;
     mount();
@@ -1578,43 +1617,43 @@ static void t_ring_custom(void)
     ring_slow(12);
     r = rx05(from);
     CHECK(status().session_state == SESSION_READY && status().ring == RING_FOCUS && (last_o3_04() & 0x02) == 0 && r.o62 == 0x03,
-          "M1 en MF : l'offset 62 à 03, la carte en rôle focus, le bit AF du boîtier retiré (offset 3 du 0x04 à %02X)", last_o3_04());
+          "M1 in MF: offset 62 at 03, the board in focus role, the body's AF bit removed (offset 3 of the 0x04 at %02X)", last_o3_04());
     CHECK(r.ap == 0 && r.o60 == 0 && last_ap03() == 0x11BF,
-          "douze fronts en MF : ni ouverture publiée (%zu), ni offset 60 (%zu), la consigne de la carte reste 11BF, f/1,8 bornée "
-          "à la plage (%04X)", r.ap, r.o60, last_ap03());
+          "twelve edges in MF: no aperture published (%zu), no offset 60 (%zu), the board's setpoint stays 11BF, f/1.8 clamped "
+          "to the range (%04X)", r.ap, r.o60, last_ap03());
 
-    L.in.m2 = true;                                 /* le commutateur en M2 */
+    L.in.m2 = true;                                 /* the switch in M2 */
     from = n_log;
     run_for(500 * MS);
     r = rx05(from);
     CHECK(status().ring == RING_APERTURE && (last_o3_04() & 0x02) && r.o62 == 0x01,
-          "M2 en APERTURE : l'offset 62 à 01, la carte en rôle ouverture, le bit AF du boîtier posé (%02X)", last_o3_04());
-    /* la consigne de départ, f/1,8 bornée à la plage, BF 11, est aussi la valeur de l'index 0 : appliquée ou non, la
-     * première valeur publiée laisse 11BF ; la règle (la première ouverture publiée n'est pas prise) est tenue par
-     * test_session_script.c:t_ring_aperture */
+          "M2 in APERTURE: offset 62 at 01, the board in aperture role, the body's AF bit set (%02X)", last_o3_04());
+    /* the starting setpoint, f/1.8 clamped to the range, BF 11, is also the value of index 0: applied or not, the
+     * first published value leaves 11BF; the rule (the first published aperture is not taken) is held by
+     * t_ring_aperture of test_session_script.c */
     CHECK(r.ap > 0 && last_ap03() == 0x11BF,
-          "l'objectif publie son ouverture (index 0, 11BF, la consigne de départ sous la première case), la carte garde 11BF "
+          "the lens publishes its aperture (index 0, 11BF, the starting setpoint below the first cell), the board keeps 11BF "
           "(%04X)", last_ap03());
     from = n_log;
     ring_slow(12);
     r = rx05(from);
     CHECK(last_ap03() == 0x1255 && r.o60 == 0,
-          "douze fronts vers le fermé : index 12, la carte recopie 1255 (%04X) ; l'offset 60 jamais posé en APERTURE (%zu)",
+          "twelve edges towards closed: index 12, the board copies 1255 (%04X); offset 60 never set in APERTURE (%zu)",
           last_ap03(), r.o60);
     ring_slow(-6);
-    CHECK(last_ap03() == 0x1200, "six fronts vers l'ouvert : index 6, 1200 (%04X)", last_ap03());
-    CHECK(accepted_then(cmd(CMD_APERTURE_SET, 0x1400), ACK_COMPLETED, E_OK, NULL), "a<f> : 1400");
+    CHECK(last_ap03() == 0x1200, "six edges towards open: index 6, 1200 (%04X)", last_ap03());
+    CHECK(accepted_then(cmd(CMD_APERTURE_SET, 0x1400), ACK_COMPLETED, E_OK, NULL), "a<f>: 1400");
     run_for(1000 * MS);
-    CHECK(last_ap03() == 0x1400, "la bague immobile : a<f> tient, l'ouverture publiée n'a pas changé (%04X)", last_ap03());
+    CHECK(last_ap03() == 0x1400, "the ring still: a<f> holds, the published aperture has not changed (%04X)", last_ap03());
     ring_slow(6);
     CHECK(last_ap03() == 0x1255,
-          "six fronts vers le fermé : l'objectif repart de sa valeur, index 12, 1255 — pas d'un tiers au-dessus de 1400 (%04X)",
+          "six edges towards closed: the lens restarts from its value, index 12, 1255 — not one third above 1400 (%04X)",
           last_ap03());
-    CHECK(lens_clean(), "rien hors modèle");
+    CHECK(lens_clean(), "nothing out of model");
 }
 
-/* Ce que montrent la carte et l'objectif dans la position `m2` du commutateur : le commutateur posé, 500 ms, puis six
- * fronts lents vers le fermé. */
+/* What the board and the lens show in switch position `m2`: the switch set, 500 ms, then six slow edges towards
+ * closed. */
 typedef struct { bsk_ring_t ring; rx05_t r; } pos_seen_t;
 static pos_seen_t pos_seen(bool m2)
 {
@@ -1629,8 +1668,8 @@ static pos_seen_t pos_seen(bool m2)
     return s;
 }
 
-/* Une reprise sans coupure de l'objectif, par la perte de liaison : le 135 se tait en READY, la carte passe en RECOVERING
- * (sans couper ses rails : la reprise ne les coupe jamais), il parle de nouveau, la carte refait son init jusqu'à READY. */
+/* A recovery without cutting the lens, through link loss: the 135 goes silent in READY, the board goes to RECOVERING
+ * (without cutting its rails: recovery never cuts them), it speaks again, the board redoes its init up to READY. */
 static bool resume_no_cut(void)
 {
     uint64_t ts = phy_sim_now(), tr;
@@ -1644,20 +1683,21 @@ static bool resume_no_cut(void)
            act_from(from, A_RAIL, ts, 0) < 0 && find(from, A_RX, 0, 0x01) >= 0 && find(from, A_SEND, 2, 0x08) > find(from, A_SEND, 2, 0x01);
 }
 
-/* La reprise sans coupure : la carte renvoie son 0x01 (FF 01 00, le vieux boîtier) avant son 0x08 ; le 135,
- * sorti du homing de la première session avec un 0x08 reçu, se force entre les deux (M1 = AF, M2 = MF, en RAM : lens135.c,
- * S14), et le 0x08 au bit 0x04 qui suit ne lui rend pas sa flash. Accepté par l'humain : la carte ne s'en corrige pas. Deux
- * façons de retrouver 20 : CUSTOM WRITE 20 (la RAM réécrite aussitôt, le forçage ne la réécrase plus), ou une coupure de
- * l'objectif (la flash rechargée). Attendus, écrits à la main : en 20, M1 = MF (rôle focus, offset 62 à 03, ni offset 60 ni
- * ouverture publiée), M2 = APERTURE (rôle ouverture, offset 62 à 01, ouverture native publiée, pas d'offset 60) ; forcé,
- * M1 = AF (rôle ouverture, offset 62 à 01, offset 60 posé par la bague, pas d'ouverture native), M2 = MF (comme M1 en 20). */
+/* The recovery without a cut: the board resends its 0x01 (FF 01 00, the old body) before its 0x08; the 135, out of
+ * the first session's homing with a 0x08 received, forces itself in between (M1 = AF, M2 = MF, in RAM: lens135.c,
+ * S14), and the 0x08 with the 0x04 bit that follows does not give it back its flash. Accepted by design: the board
+ * does not correct for it. Two ways to get 20 back: CUSTOM WRITE 20 (RAM rewritten at once, which the forcing then
+ * leaves alone), or a cut of the lens (flash reloaded). Expected values, written by hand: in 20, M1 = MF (focus
+ * role, offset 62 at 03, neither offset 60 nor aperture published), M2 = APERTURE (aperture role, offset 62 at 01,
+ * native aperture published, no offset 60); forced, M1 = AF (aperture role, offset 62 at 01, offset 60 set by the
+ * ring, no native aperture), M2 = MF (like M1 in 20). */
 static void t_ring_custom_resume(void)
 {
     pos_seen_t s;
     uint64_t toff, tr, ton;
     uint8_t d[BSK_CUSTOM_DATA];
     uint32_t q;
-    printf("reprise sans coupure du 135 configuré 20 : M1 en AF, M2 en MF ; CUSTOM WRITE 20 ou une coupure rendent 20\n");
+    printf("resume without cut of the 135 configured 20: M1 in AF, M2 in MF; CUSTOM WRITE 20 or a cut restore 20\n");
     bench();
     L.custom = 0x20;
     mount();
@@ -1665,44 +1705,44 @@ static void t_ring_custom_resume(void)
     CHECK(status().session_state == SESSION_READY, "READY");
     s = pos_seen(false);
     CHECK(s.ring == RING_FOCUS && s.r.o62 == 0x03 && s.r.o60 == 0 && s.r.ap == 0,
-          "première session, M1 : MF, rôle focus (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)", s.ring, s.r.o62, s.r.o60,
+          "first session, M1: MF, focus role (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)", s.ring, s.r.o62, s.r.o60,
           s.r.ap);
     s = pos_seen(true);
     CHECK(s.ring == RING_APERTURE && s.r.o62 == 0x01 && s.r.o60 == 0 && s.r.ap > 0,
-          "première session, M2 : ouverture native (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)", s.ring, s.r.o62, s.r.o60,
+          "first session, M2: native aperture (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)", s.ring, s.r.o62, s.r.o60,
           s.r.ap);
 
-    CHECK(resume_no_cut(), "reprise sans coupure : RECOVERING, POWERING 3 s après, rails tenus, le 0x01 répondu puis le 0x08, READY");
+    CHECK(resume_no_cut(), "resume without cut: RECOVERING, POWERING 3 s later, rails held, the 0x01 answered then the 0x08, READY");
     s = pos_seen(false);
     CHECK(s.ring == RING_APERTURE && s.r.o62 == 0x01 && s.r.o60 > 0 && s.r.ap == 0,
-          "après la reprise, M1 forcé en AF : rôle ouverture, offset 60 posé (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)",
+          "after the resume, M1 forced to AF: aperture role, offset 60 set (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)",
           s.ring, s.r.o62, s.r.o60, s.r.ap);
     s = pos_seen(true);
     CHECK(s.ring == RING_FOCUS && s.r.o62 == 0x03 && s.r.o60 == 0 && s.r.ap == 0,
-          "après la reprise, M2 forcé en MF : rôle focus (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)", s.ring, s.r.o62,
+          "after the resume, M2 forced to MF: focus role (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)", s.ring, s.r.o62,
           s.r.o60, s.r.ap);
 
     q = cmd(CMD_LENS_CUSTOM, 0x20);
     run_for(1000 * MS);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "CUSTOM WRITE 20 : la réponse de l'objectif");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "CUSTOM WRITE 20: the lens's reply");
     s = pos_seen(true);
     CHECK(s.ring == RING_APERTURE && s.r.o62 == 0x01 && s.r.o60 == 0 && s.r.ap > 0,
-          "CUSTOM WRITE 20, sans coupure : M2 de nouveau en ouverture native (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)",
+          "CUSTOM WRITE 20, without cut: M2 back in native aperture (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)",
           s.ring, s.r.o62, s.r.o60, s.r.ap);
     s = pos_seen(false);
     CHECK(s.ring == RING_FOCUS && s.r.o62 == 0x03 && s.r.o60 == 0 && s.r.ap == 0,
-          "CUSTOM WRITE 20, sans coupure : M1 de nouveau en MF (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)", s.ring, s.r.o62,
+          "CUSTOM WRITE 20, without cut: M1 back in MF (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)", s.ring, s.r.o62,
           s.r.o60, s.r.ap);
     q = cmd(CMD_LENS_CUSTOM, -1);
     run_for(1000 * MS);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "CUSTOM READ");
     bsk_session_custom_data(d);
-    CHECK(d[7] == 0x20, "CUSTOM READ : 20 en flash (%02X)", d[7]);
+    CHECK(d[7] == 0x20, "CUSTOM READ: 20 in flash (%02X)", d[7]);
 
-    CHECK(resume_no_cut(), "de nouveau une reprise sans coupure, READY");
+    CHECK(resume_no_cut(), "again a resume without cut, READY");
     s = pos_seen(false);
-    CHECK(s.ring == RING_APERTURE && s.r.o60 > 0 && s.r.ap == 0, "de nouveau forcé : M1 en AF (ring %d, offset 60 %zu)", s.ring, s.r.o60);
-    toff = phy_sim_now();                           /* la coupure de l'objectif */
+    CHECK(s.ring == RING_APERTURE && s.r.o60 > 0 && s.r.ap == 0, "forced again: M1 in AF (ring %d, offset 60 %zu)", s.ring, s.r.o60);
+    toff = phy_sim_now();                           /* the lens cut */
     l135_power(&L, toff, false);
     while (status().session_state != SESSION_RECOVERING && phy_sim_now() < toff + 5000 * MS) run_for(1 * MS);
     tr = entered(SESSION_RECOVERING, toff);
@@ -1710,28 +1750,28 @@ static void t_ring_custom_resume(void)
     run_to(ton);
     l135_power(&L, ton, true);
     run_for(15000 * MS);
-    CHECK(tr && status().session_state == SESSION_READY, "coupée, rallumée : READY");
+    CHECK(tr && status().session_state == SESSION_READY, "cut, powered back on: READY");
     s = pos_seen(false);
     CHECK(s.ring == RING_FOCUS && s.r.o62 == 0x03 && s.r.o60 == 0 && s.r.ap == 0,
-          "après la coupure, M1 en MF : la flash rechargée (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)", s.ring, s.r.o62,
+          "after the cut, M1 in MF: the flash reloaded (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)", s.ring, s.r.o62,
           s.r.o60, s.r.ap);
     s = pos_seen(true);
     CHECK(s.ring == RING_APERTURE && s.r.o62 == 0x01 && s.r.o60 == 0 && s.r.ap > 0,
-          "après la coupure, M2 en ouverture native (ring %d, offset 62 %02X, offset 60 %zu, ouverture %zu)", s.ring, s.r.o62, s.r.o60,
+          "after the cut, M2 in native aperture (ring %d, offset 62 %02X, offset 60 %zu, aperture %zu)", s.ring, s.r.o62, s.r.o60,
           s.r.ap);
-    CHECK(lens_clean() && bsk_bench_refused() == refused0, "rien hors modèle, aucun refus de bench_core");
+    CHECK(lens_clean() && bsk_bench_refused() == refused0, "nothing outside the model, no refusal from bench_core");
 }
 
-/* La position AF (10 d'usine, M1 = AF) : la carte compte l'offset 60, deux unités de même sens par tiers sur sa table (de
- * 11B2, f/1,8 : 1200, 1246, 12A5, ...), trois tiers par seconde au plus. Une bague rapide, un front toutes les 5 ms
- * pendant 1 s : une unité par trame (l'offset 60 est un drapeau), environ 60 ; un tiers dû toutes les deux trames, appliqué
- * à 22 trames au moins du précédent (21 trames font 349986 µs, 333334 µs au moins entre deux tiers, et un tiers n'est dû
- * qu'aux trames paires du geste) : aux trames 2, 24 et 46, trois tiers, 12A5. */
+/* The AF position (10 from the factory, M1 = AF): the board counts offset 60, two units of the same direction per
+ * third on its table (from 11B2, f/1.8: 1200, 1246, 12A5, ...), three thirds per second at most. A fast ring, one
+ * edge every 5 ms for 1 s: one unit per frame (offset 60 is a flag), about 60; a third due every two frames, applied
+ * at least 22 frames after the previous one (21 frames make 349986 µs, at least 333334 µs between two thirds, and a
+ * third is due only on even frames of the gesture): at frames 2, 24 and 46, three thirds, 12A5. */
 static void t_ring_af(void)
 {
     size_t from;
     long k;
-    printf("la bague en position AF (10 d'usine) : le chemin des impulsions de la carte — somme, plafond, pause\n");
+    printf("the ring in AF position (10, factory setting): the board's pulse path — sum, cap, pause\n");
     bench();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
@@ -1747,31 +1787,31 @@ static void t_ring_af(void)
     jdrain();
     k = jfind(0, "* ring ", " gesture ");
     CHECK(status().ring == RING_APERTURE && (last_o3_04() & 0x02) && rx05(from).ap == 0 && rx05(from).o60 > 0,
-          "M1 en AF : rôle ouverture, l'offset 60 posé, aucune ouverture native");
-    CHECK(last_ap03() == 0x12A5, "une seconde de bague rapide : trois tiers, 12A5 (%04X)", last_ap03());
+          "M1 in AF: aperture role, offset 60 set, no native aperture");
+    CHECK(last_ap03() == 0x12A5, "one second of fast ring: three thirds, 12A5 (%04X)", last_ap03());
     CHECK(k >= 0 && strstr(JL[k], " thirds=3 ") && !strstr(JL[k], " capped=0") && jfind((size_t)k + 1, "* ring ", " gesture ") < 0,
-          "une ligne de geste, close par la pause : trois tiers, les autres perdus (« %s »)", k >= 0 ? JL[k] : "");
+          "one gesture line, closed by the pause: three thirds, the others lost ('%s')", k >= 0 ? JL[k] : "");
     bsk_journal_set(false, false);
-    CHECK(lens_clean(), "rien hors modèle");
+    CHECK(lens_clean(), "nothing out of model");
 }
 
-/* ─────────────────────────── LOG ALL à 60 Hz ─────────────────────────── */
+/* ─────────────────────────── LOG ALL at 60 Hz ─────────────────────────── */
 
-/* Une minute de LOG ALL depuis la mise sous tension : l'init (son 0x0A compris), deux gotos, la bague qui tourne, vidé
- * toutes les 20 ms comme la tâche de la carte. Chaque trame décodée du journal est comparée, octet pour octet, à la
- * suivante de son sens sur le fil (les notes de __wrap_bsk_phy_send et __wrap_bsk_phy_poll) : même instant à la
- * milliseconde, même classe, numéro, longueur, message. */
+/* One minute of LOG ALL from power-on: the init (its 0x0A included), two gotos, the ring turning, drained every 20 ms
+ * like the board's task. Each decoded frame of the journal is compared, byte for byte, with the next one in its
+ * direction on the wire (the records of __wrap_bsk_phy_send and __wrap_bsk_phy_poll): same instant to the
+ * millisecond, same class, number, length, message. */
 #define MINUTE_US  (60000u * MS)
-#define DRAIN_US   (20u * MS)       /* la tâche du journal de la carte : 20 ms quand l'anneau est vide */
-#define WRITE_US   (500u * MS)      /* la tâche du journal : une ligne attend l'USB 500 ms au plus */
-/* Le lien USB Serial/JTAG de l'ESP32-C3 : USB 2.0 pleine vitesse (12 Mbit/s), CDC-ACM, des paquets de 64 octets en bloc
- * (manuel de référence technique ESP32-C3, chapitre « USB Serial/JTAG Controller »).
- * Le plancher retenu : un paquet de 64 octets par trame USB de 1 ms, 64 000 octets par seconde — le débit du lien si
- * l'hôte ne le lit qu'une fois par trame USB ; en bloc, la norme en permet jusqu'à 19 par trame (USB 2.0, § 5.8.4). */
+#define DRAIN_US   (20u * MS)       /* the board's journal task: 20 ms when the ring is empty */
+#define WRITE_US   (500u * MS)      /* the journal task: a line waits for USB 500 ms at most */
+/* The ESP32-C3's USB Serial/JTAG link: USB 2.0 full speed (12 Mbit/s), CDC-ACM, 64-byte bulk packets (ESP32-C3
+ * technical reference manual, chapter "USB Serial/JTAG Controller").
+ * The floor retained: one 64-byte packet per 1 ms USB frame, 64 000 bytes per second — the link's throughput if the
+ * host reads it only once per USB frame; in bulk, the standard allows up to 19 per frame (USB 2.0, § 5.8.4). */
 #define USB_FLOOR_BPS 64000u
 
 typedef struct {
-    size_t   wi[2];                 /* la prochaine note du fil à comparer, par sens (0 : émise, 1 : reçue) */
+    size_t   wi[2];                 /* the next wire record to compare, per direction (0: sent, 1: received) */
     unsigned same, differ, diff_lines, x1d, ack06, o60, x0a;
 } wire_cmp_t;
 
@@ -1783,7 +1823,7 @@ static void minute_frame(const jd_frame_t *d, void *ctx)
     const bsk_frame_t *w;
     while (*i < n_log && *i < LOG_CAP && LOG[*i].kind != k) (*i)++;
     if (*i >= n_log || *i >= LOG_CAP) {
-        if (!c->differ++) printf("    trame %s 0x%02X du journal à %llu ms : aucune sur le fil\n", d->rx ? "reçue" : "émise",
+        if (!c->differ++) printf("    %s frame 0x%02X in the log at %llu ms: none on the wire\n", d->rx ? "received" : "sent",
                                  d->f.msg[0], (unsigned long long)d->ms);
         return;
     }
@@ -1791,8 +1831,8 @@ static void minute_frame(const jd_frame_t *d, void *ctx)
     if (!d->known || d->ms != LOG[*i].t / 1000 || d->f.cls != w->cls || d->f.seq != w->seq || d->f.len != w->len ||
         memcmp(d->f.msg, w->msg, w->len)) {
         if (!c->differ++)
-            printf("    trame %s 0x%02X du journal à %llu ms (%s) : pas celle du fil (0x%02X à %llu µs)\n", d->rx ? "reçue" : "émise",
-                   d->f.msg[0], (unsigned long long)d->ms, d->diff ? "différence" : "entière", w->msg[0],
+            printf("    %s frame 0x%02X in the log at %llu ms (%s): not the one on the wire (0x%02X at %llu µs)\n", d->rx ? "received" : "sent",
+                   d->f.msg[0], (unsigned long long)d->ms, d->diff ? "diff" : "whole", w->msg[0],
                    (unsigned long long)LOG[*i].t);
     } else {
         c->same++;
@@ -1805,6 +1845,10 @@ static void minute_frame(const jd_frame_t *d, void *ctx)
     (*i)++;
 }
 
+/* The minute of LOG ALL described above: every frame of the wire in the journal and rebuilt from it, nothing lost
+ * or muted; the worst second below half the USB floor; the 8 KB ring holding between two drains and through 500 ms of
+ * blocked USB; the pair at its phase throughout. LOG ALL shows the whole bus without changing what the board does
+ * on it. */
 static void t_log_all_minute(void)
 {
     static jd_meter_t m;
@@ -1813,7 +1857,7 @@ static void t_log_all_minute(void)
     uint32_t d0, worst_s, worst_w;
     size_t wire = 0, pairs = 0, off_phase = 0;
     bool up = true;
-    printf("LOG ALL, une minute à 60 Hz : chaque trame au journal et reconstruite, rien de perdu, le débit\n");
+    printf("LOG ALL, one minute at 60 Hz: every frame in the log and rebuilt, nothing lost, the throughput\n");
     bench();
     bsk_journal_init(phy_sim_now);
     jd_reset();
@@ -1826,7 +1870,7 @@ static void t_log_all_minute(void)
         uint64_t el = t - t0;
         if (el == 6000 * MS) (void)cmd(CMD_FOCUS_GOTO, 20000);
         if (el == 12000 * MS) (void)cmd(CMD_FOCUS_GOTO, 15000);
-        if (el == 20000 * MS) edge = t;                      /* la bague : un front toutes les 37 ms, 10 s, puis l'autre sens */
+        if (el == 20000 * MS) edge = t;                      /* the ring: an edge every 37 ms, 10 s, then reversed */
         while (edge && edge <= t && edge < t0 + 40000 * MS) {
             run_to(edge);
             if (edge >= t0 + 30000 * MS) up = false;
@@ -1838,9 +1882,9 @@ static void t_log_all_minute(void)
         jd_drain(&m, t, minute_frame, &c);
     }
     for (size_t i = 0; i < n_log && i < LOG_CAP; i++) wire += LOG[i].kind == A_SEND || LOG[i].kind == A_RX;
-    for (size_t v = 0; v + 1 < n_vd; v++) {                  /* la paire à sa phase, LOG ALL tenu */
+    for (size_t v = 0; v + 1 < n_vd; v++) {                  /* the pair at its phase, LOG ALL kept up */
         long i03 = -1;
-        if (VD_EDGES[v] < t0 + 5000 * MS) continue;           /* la boucle lancée */
+        if (VD_EDGES[v] < t0 + 5000 * MS) continue;           /* the loop started */
         for (size_t i = 0; i < n_log && i < LOG_CAP; i++)
             if (LOG[i].kind == A_SEND && LOG[i].frame.msg[0] == 0x03 && LOG[i].t >= VD_EDGES[v] && LOG[i].t < VD_EDGES[v + 1]) {
                 i03 = (long)i;
@@ -1853,120 +1897,309 @@ static void t_log_all_minute(void)
     }
     worst_s = jd_worst_second(&m, 60);
     worst_w = jd_worst_window(&m, WRITE_US / DRAIN_US);
-    printf("    %u trames au journal (%zu sur le fil), %u en différence, %llu lignes ; %llu octets/s en moyenne, %lu au pire sur "
-           "une seconde ; l'anneau : %zu octets au plus à un vidage (20 ms), %lu au plus en 500 ms\n",
+    printf("    %u frames in the log (%zu on the wire), %u as diffs, %llu lines; %llu bytes/s on average, %lu at worst over "
+           "one second; the ring buffer: %zu bytes at most at one flush (20 ms), %lu at most in 500 ms\n",
            m.frames, wire, c.diff_lines, (unsigned long long)m.lines, (unsigned long long)(m.bytes / 60), (unsigned long)worst_s,
            m.ring_max, (unsigned long)worst_w);
-    CHECK(status().session_state == SESSION_READY && status().focus_position == 25000, "READY, le dernier goto arrivé (%d)",
+    CHECK(status().session_state == SESSION_READY && status().focus_position == 25000, "READY, the last goto arrived (%d)",
           (int)status().focus_position);
     CHECK(c.same == wire && c.differ == 0 && m.unknown == 0 && m.bad == 0,
-          "chaque trame du fil au journal, dans l'ordre de son sens, reconstruite octet pour octet (%u sur %zu)", c.same, wire);
-    CHECK(bsk_journal_dropped() == d0 && m.lost == 0 && m.rxflood == 0, "rien de tu ni de perdu : dropped %lu, lost %u, rxflood %u",
+          "every wire frame in the log, in the order of its direction, rebuilt byte for byte (%u of %zu)", c.same, wire);
+    CHECK(bsk_journal_dropped() == d0 && m.lost == 0 && m.rxflood == 0, "nothing muted or lost: dropped %lu, lost %u, rxflood %u",
           (unsigned long)(bsk_journal_dropped() - d0), m.lost, m.rxflood);
     CHECK(c.x0a >= 2 && c.x1d >= 3 && c.ack06 >= 3 && c.o60 > 0 && c.diff_lines * 10 > wire * 9,
-          "le flux couvert : le 0x0A et sa réponse (%u), le 0x04 + 0x1D (%u), le 0x06 accusé (%u), l'offset 60 du "
-          "0x05 non nul en différence (%u), neuf trames sur dix en différence",
+          "the flow covered: the 0x0A and its reply (%u), the 0x04 + 0x1D (%u), the 0x06 acked (%u), the offset 60 of the "
+          "0x05 non-zero as a diff (%u), nine frames in ten as diffs",
           c.x0a, c.x1d, c.ack06, c.o60);
-    CHECK(worst_s * 2 < USB_FLOOR_BPS, "la pire seconde (%lu octets) sous la moitié du plancher du lien USB (%u octets/s)",
+    CHECK(worst_s * 2 < USB_FLOOR_BPS, "the worst second (%lu bytes) below half the USB link floor (%u bytes/s)",
           (unsigned long)worst_s, USB_FLOOR_BPS);
-    CHECK(m.ring_max < 8192 && worst_w < 8192, "l'anneau de 8 Ko tient entre deux vidages (%zu), et 500 ms d'USB bloqué (%lu)",
+    CHECK(m.ring_max < 8192 && worst_w < 8192, "the 8 KB ring buffer holds between two flushes (%zu), and 500 ms of blocked USB (%lu)",
           m.ring_max, (unsigned long)worst_w);
-    CHECK(pairs >= 3000 && off_phase == 0, "la paire à VD + 8,6 / + 10,1 ms sous LOG ALL : %zu fronts, %zu hors phase", pairs,
+    CHECK(pairs >= 3000 && off_phase == 0, "the pair at VD + 8.6 / + 10.1 ms under LOG ALL: %zu edges, %zu off phase", pairs,
           off_phase);
-    CHECK(lens_clean(), "rien hors modèle");
+    CHECK(lens_clean(), "nothing out of model");
     bsk_journal_set(false, false);
 }
 
+/* ─────────────────────────── recording a bus scenario (CAPTURE) ─────────────────────────── */
+
+/* One bus scenario played three times (PROTOCOL.md § 3, CAPTURE): recording started without a lens, then the 135
+ * mounted (its init and its 0x0A), a goto at 4.5 s, the ring turned from 6 to 8 s in one direction then the other,
+ * 9 s in all. Pass A: LOG ALL and recording; pass B: recording only, LOG off; pass C: neither. A's recording is A's
+ * LOG ALL journal, line for line (except for the chunk number, which is its own); those of A and B have their
+ * decoded frames equal to those on their pass's wire, all of them, in the order of their direction, the full init of
+ * the 135 mounted after their start, and the same event lines; the frames sent to the lens are the same in all
+ * three passes; with LOG off, nothing enters the ring. */
+#define SCEN_US (9000u * MS)
+static char CAP_A[262144], CAP_B[262144], LIVE_A[262144];
+static size_t n_live_a;
+typedef struct {
+    uint64_t    t;
+    bsk_frame_t f;
+} sent_t;
+static sent_t EMIT[3][4096];
+static size_t n_emit[3];
+
+/* The ring drained: its lines appended to `dst` (NULL: only counted), each followed by '\n'. */
+static size_t ring_drain(char *dst, size_t *n, size_t cap)
+{
+    char b[400];
+    uint32_t g;
+    size_t k, lines = 0;
+    while ((k = bsk_journal_take(b, sizeof b - 1, &g)) > 0) {
+        lines++;
+        if (dst && *n + k + 1 <= cap) {
+            memcpy(dst + *n, b, k);
+            dst[*n + k] = '\n';
+            *n += k + 1;
+        }
+    }
+    return lines;
+}
+
+/* One pass: returns the lines the ring received. */
+static size_t capture_pass(int k, bool log_all, char *cap, size_t size)
+{
+    uint64_t t0, edge = 0;
+    size_t ring = 0;
+    bool up = true;
+    bench();
+    bsk_journal_init(phy_sim_now);
+    bsk_journal_set(log_all, log_all);
+    ring_drain(NULL, NULL, 0);
+    if (cap) {
+        bsk_journal_capture_init(cap, size);
+        bsk_journal_capture_start();
+    }
+    t0 = phy_sim_now();
+    mount();
+    for (uint64_t t = t0 + DRAIN_US; t <= t0 + SCEN_US; t += DRAIN_US) {
+        if (t - t0 == 4500 * MS) (void)cmd(CMD_FOCUS_GOTO, 20000);
+        if (t - t0 == 6000 * MS) edge = t;
+        while (edge && edge <= t && edge < t0 + 8000 * MS) {
+            run_to(edge);
+            if (edge >= t0 + 7000 * MS) up = false;
+            l135_ring_edge(&L, phy_sim_now(), up);
+            edge += 37 * MS;
+        }
+        run_to(t);
+        ring += ring_drain(log_all ? LIVE_A : NULL, &n_live_a, sizeof LIVE_A);
+    }
+    bsk_journal_capture_stop();
+    bsk_journal_set(false, false);
+    n_emit[k] = 0;
+    for (size_t i = 0; i < n_log && i < LOG_CAP; i++)
+        if (LOG[i].kind == A_SEND && n_emit[k] < sizeof EMIT[k] / sizeof EMIT[k][0])
+            EMIT[k][n_emit[k]++] = (sent_t){LOG[i].t, LOG[i].frame};
+    return ring;
+}
+
+/* The lines of `b` (`n` bytes) without their chunk number ("#<id>" reduced to "#"): the number belongs to each
+ * reader. */
+static size_t no_ids(const char *b, size_t n, char *o)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        o[w++] = b[i];
+        if (b[i] == '#')
+            while (i + 1 < n && b[i + 1] >= '0' && b[i + 1] <= '9') i++;
+    }
+    return w;
+}
+
+/* The transmissions of two passes: the same frames at the same instants. The board's sequence number (0 to 0xEF,
+ * components/txn/txn.c) is not reset by bench(): it is compared counted from the first frame of its pass. */
+static bool same_sent(int a, int b)
+{
+    if (n_emit[a] != n_emit[b] || !n_emit[a]) return false;
+    for (size_t i = 0; i < n_emit[a]; i++) {
+        const sent_t *x = &EMIT[a][i], *y = &EMIT[b][i];
+        if (x->t != y->t || x->f.cls != y->f.cls || (x->f.seq + 240 - EMIT[a][0].f.seq) % 240 != (y->f.seq + 240 - EMIT[b][0].f.seq) % 240 ||
+            x->f.len != y->f.len || memcmp(x->f.msg, y->f.msg, x->f.len))
+            return false;
+    }
+    return true;
+}
+
+/* A recording of the pass just finished, read line by line: its decoded frames against that pass's wire (all of
+ * them, in the order of their direction, byte for byte), the init requests in order, and the scenario's landmark
+ * lines in order; its lines other than frames copied into `ev` (joined by '\n'). Returns its lines. */
+static size_t capture_read(const char *cap, size_t bytes, const char *name, char *ev, size_t *n_ev)
+{
+    static const uint8_t INIT[] = {0x01, 0x07, 0x3F, 0x08, 0x0B, 0x09, 0x0D, 0x10, 0x0A};   /* § 7: 0x3F after 0x07 */
+    static const struct { const char *pre, *in; } MARKS[] = {
+        {"* xdetect ", " present"}, {"* session ", " powering"}, {"* std ", " step=handshake result=ok"},
+        {"* std ", " step=08 body_flags=06 samyang=yes"}, {"* session ", " ready"}, {"* motion ", " arrived"},
+        {"* ring ", " gesture pulses="}};
+    wire_cmp_t c = {{0, 0}, 0, 0, 0, 0, 0, 0, 0};
+    size_t wire = 0, n_init = 0, n_marks = 0, lines = 0;
+    unsigned bad = 0, unknown = 0;
+    *n_ev = 0;
+    jd_reset();
+    for (size_t i = 0, b = 0; i < bytes; i++) {
+        char l[400];
+        jd_frame_t d;
+        const char *why;
+        jd_rc_t rc;
+        if (cap[i] != '\n') continue;
+        snprintf(l, sizeof l, "%.*s", (int)(i - b), cap + b);
+        b = i + 1;
+        lines++;
+        if (n_marks < sizeof MARKS / sizeof MARKS[0] && !strncmp(l, MARKS[n_marks].pre, strlen(MARKS[n_marks].pre)) &&
+            strstr(l, MARKS[n_marks].in))
+            n_marks++;
+        rc = jd_line(l, &d, &why);
+        bad += rc == JD_BAD;
+        if (strncmp(l, "* rx ", 5) && strncmp(l, "* tx ", 5)) {
+            memcpy(ev + *n_ev, l, strlen(l));
+            *n_ev += strlen(l);
+            ev[(*n_ev)++] = '\n';
+        }
+        if (rc != JD_FRAME) continue;
+        unknown += !d.known;
+        if (!d.rx && d.f.cls == 2 && n_init < sizeof INIT && d.f.msg[0] == INIT[n_init]) n_init++;
+        minute_frame(&d, &c);
+    }
+    for (size_t i = 0; i < n_log && i < LOG_CAP; i++) wire += LOG[i].kind == A_SEND || LOG[i].kind == A_RX;
+    CHECK(c.same == wire && c.differ == 0 && bad == 0 && unknown == 0 && c.x0a >= 2 && c.x1d >= 1 && c.o60 > 0,
+          "%s: every wire frame recorded, rebuilt byte for byte (%u of %zu), the 0x0A, the goto, the ring", name,
+          c.same, wire);
+    CHECK(n_init == sizeof INIT, "%s: the init requests, from the 0x01 to the 0x0A, in order (%zu)", name, n_init);
+    CHECK(n_marks == sizeof MARKS / sizeof MARKS[0], "%s: the presence, the start-up, the handshake, the 0x08, READY, "
+          "the goto arrived, the ring gesture, in order (%zu)", name, n_marks);
+    return lines;
+}
+
+/* The three passes of the CAPTURE scenario described above: the recording is the LOG ALL journal, with LOG off as
+ * well as on; every frame of the wire and the whole init rebuilt from it; the frames sent to the lens the same,
+ * recording or not. */
+static void t_capture_bus(void)
+{
+    static char na[262144], nl[262144], ev_a[65536], ev_b[65536];
+    bsk_journal_capture_t ca, cb;
+    size_t ring_b, ring_c, la, ll, n_ev_a, n_ev_b;
+    uint32_t d0;
+    printf("CAPTURE against the fake 135: the recording is the log of LOG ALL, without LOG as with it, the complete init "
+           "of the 135 mounted after its start; what is sent unchanged\n");
+    n_live_a = 0;
+    d0 = bsk_journal_dropped();
+    (void)capture_pass(0, true, CAP_A, sizeof CAP_A);
+    bsk_journal_capture(&ca);
+    CHECK(ca.have && !ca.run && !ca.full && ca.lines > 1000 && ca.bytes < sizeof CAP_A,
+          "A: %lu lines, %lu bytes, not full", (unsigned long)ca.lines, (unsigned long)ca.bytes);
+    CHECK(bsk_journal_dropped() == d0, "A: LOG ALL lost or muted nothing (%lu)", (unsigned long)(bsk_journal_dropped() - d0));
+    la = no_ids(CAP_A, ca.bytes, na);
+    ll = no_ids(LIVE_A, n_live_a, nl);
+    CHECK(la == ll && !memcmp(na, nl, la), "A: the recording is the log of LOG ALL, line for line (%zu, %zu bytes)",
+          la, ll);
+    CHECK(capture_read(CAP_A, ca.bytes, "A", ev_a, &n_ev_a) == ca.lines, "A: each line ended by its line ending");
+
+    ring_b = capture_pass(1, false, CAP_B, sizeof CAP_B);
+    bsk_journal_capture(&cb);
+    CHECK(capture_read(CAP_B, cb.bytes, "B", ev_b, &n_ev_b) == cb.lines && cb.lines == ca.lines,
+          "B, LOG off: as many lines as A (%lu)", (unsigned long)cb.lines);
+    CHECK(n_ev_a == n_ev_b && !memcmp(ev_a, ev_b, n_ev_a), "B: the same event lines as A (%zu bytes)", n_ev_b);
+    ring_c = capture_pass(2, false, NULL, 0);
+    CHECK(ring_b == 0 && ring_c == 0, "LOG off: nothing in the ring buffer, recording or not (%zu, %zu)", ring_b, ring_c);
+    CHECK(n_emit[0] > 900 && same_sent(0, 2) && same_sent(1, 2),
+          "the frames sent to the lens: the same, at the same instants, recording active or not (%zu, %zu, %zu)",
+          n_emit[0], n_emit[1], n_emit[2]);
+    CHECK(lens_clean(), "nothing out of model");
+}
+
+/* The bytes a reception error discarded reach the journal through SESSION, with the expected lines written by hand
+ * (the injections described above R07); the session stays in OFF and sends nothing. */
 static void t_journal_rejected(void)
 {
     static uint8_t b[4100];
     size_t n, sent = 0;
-    printf("journal : les octets qu'une erreur de réception a rejetés, de la PHY simulée au journal par SESSION\n");
+    printf("log: the bytes a reception error discarded, from the simulated PHY to the log by SESSION\n");
     bench();
-    phy_sim_mounted();                              /* sans lui, le verrou de XDETECT refuse les lignes */
-    CHECK(__real_bsk_phy_lines(true), "les lignes pilotées par le test, la session en OFF : la réception ouverte");
+    phy_sim_mounted();                              /* without it, the XDETECT interlock refuses the lines */
+    CHECK(__real_bsk_phy_lines(true), "the lines driven by the test, the session in OFF: the reception open");
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
     jdrain();
 
     n = fr_hex(R07, b, 64);
     memcpy(b + n, (const uint8_t[]){0x01, 0x02, 0x03, 0x04, 0x05}, 5);
-    phy_sim_lens_raw(b, n + 5);                     /* à 1000 ms ; le dernier octet à 1000,624 ms */
+    phy_sim_lens_raw(b, n + 5);                     /* at 1000 ms; the last byte at 1000.624 ms */
     run_for(100 * MS);
     jdrain();
     CHECK(n_jl == 2 && !strcmp(JL[0], "* rx 1000 F0 2B 00 02 00 07 01 03 70 01 00 01 05 00 00 08 00 00 00 00 00 60 92 86 5E 00 00 00 "
                                       "00 00 00 00 00 00 00 00 00 00 00 00 8D 02 55"),
-          "LOG ON : la trame valide d'abord (« %.40s »)", n_jl ? JL[0] : "");
+          "LOG ON: the valid frame first ('%.40s')", n_jl ? JL[0] : "");
     CHECK(n_jl == 2 && !strcmp(JL[1], "* rx 1020 err=framing n=5 01 02 03 04 05"),
-          "puis les 5 octets écartés, 20 ms après le dernier, sans cs_us (« %s »)", n_jl > 1 ? JL[1] : "");
+          "then the 5 discarded bytes, 20 ms after the last, without cs_us ('%s')", n_jl > 1 ? JL[1] : "");
 
     n = fr_hex(SONY01, b, 64);
-    phy_sim_lens_raw(b, n - 1);                     /* à 1100 ms, 40 octets, le dernier à 1100,52 ms */
+    phy_sim_lens_raw(b, n - 1);                     /* at 1100 ms, 40 bytes, the last at 1100.52 ms */
     run_for(100 * MS);
     jdrain();
     CHECK(n_jl == 1 && !strcmp(JL[0], "* rx 1120 err=framing n=40 F0 29 00 02 00 01 FF 9F FF 5D EE 60 18 DE FF 0F F8 01 "
                                       "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 71 07"),
-          "le 0x01 du Sony sans son 55 : un début de trame périmé, écarté 20 ms après, ses 40 octets (« %s »)",
+          "the Sony 0x01 without its 55: a stale frame start, discarded 20 ms later, its 40 bytes ('%s')",
           n_jl ? JL[0] : "");
 
     for (size_t k = 0; k < 300; k++) b[k] = (uint8_t)k;
     memcpy(b, (const uint8_t[]){0xF0, 0x2C, 0x01, 0x02, 0x00}, 5);
-    phy_sim_lens_raw(b, 300);                       /* à 1200 ms, le dernier octet à 1203,9 ms */
+    phy_sim_lens_raw(b, 300);                       /* at 1200 ms, the last byte at 1203.9 ms */
     run_for(100 * MS);
     jdrain();
     CHECK(n_jl == 4 && chunks_are("* rx 1223 err=framing n=300 omitted=44", b),
-          "une trame de 300 octets : les 256 premiers en quatre morceaux, 44 omis, 20 ms après (%zu ligne(s))", n_jl);
+          "a 300-byte frame: the first 256 in four chunks, 44 omitted, 20 ms later (%zu line(s))", n_jl);
 
     for (size_t k = 0; k < sizeof b; k++) b[k] = (uint8_t)(k * 7);
-    phy_sim_lens_raw(b, sizeof b);                  /* à 1300 ms, 4096 octets écartés au 4096e octet : 1353,248 ms */
+    phy_sim_lens_raw(b, sizeof b);                  /* at 1300 ms, 4096 bytes discarded at byte 4096: 1353.248 ms */
     run_for(100 * MS);
     jdrain();
     CHECK(n_jl == 5 && chunks_are("* rx 1353 err=framing n=4096 omitted=3840", b),
-          "4096 octets écartés : les 256 premiers de ses 4096 octets en quatre morceaux, 3840 omis (%zu ligne(s))", n_jl);
+          "4096 bytes discarded: the first 256 of its 4096 bytes in four chunks, 3840 omitted (%zu line(s))", n_jl);
     CHECK(n_jl == 5 && !strcmp(JL[4], "* rx 1373 err=framing n=4 00 07 0E 15"),
-          "puis ses 4 derniers octets, 20 ms après (« %s »)", n_jl == 5 ? JL[4] : "");
+          "then its last 4 bytes, 20 ms later ('%s')", n_jl == 5 ? JL[4] : "");
 
     for (size_t k = 0; k < n_log && k < LOG_CAP; k++) sent += LOG[k].kind == A_SEND;
-    CHECK(status().session_state == SESSION_OFF && sent == 0, "la session reste en OFF, rien n'est émis (%zu)", sent);
+    CHECK(status().session_state == SESSION_OFF && sent == 0, "the session stays in OFF, nothing is sent (%zu)", sent);
     bsk_journal_set(false, false);
 }
 
-/* Le Sony FE 24-105 G répond au 0x01 et rabaisse LENS_CS dès son dernier octet ; l'UART de la carte rend
- * le 55 final après la retombée (phy_sim_lens_raw_late). Le faux 135 hors tension ne répond à rien : la poignée de
- * main va à son échéance (E9), le 0x01 part, et la réponse du Sony est injectée 6 ms après, comme la capture de SONY01
- * (:16-17, 6955 -> 6961). Le 0x01 doit compter comme répondu : le 0x07 suit, pas un second 0x01. */
+/* The Sony FE 24-105 G answers the 0x01 and lowers LENS_CS as soon as its last byte is out; the board's UART delivers
+ * the final 55 after the drop (phy_sim_lens_raw_late). The fake 135 powered off answers nothing: the handshake runs to
+ * its deadline, the 0x01 goes out, and the Sony's response is injected 6 ms later, as in the bench capture
+ * 7_Docs/E-Mount/traces/emount-bench-2026-09-28T17-45-01-034Z.txt (lines 16-17, 6955 -> 6961). The 0x01 must count as
+ * answered: the 0x07 follows, not a second 0x01. */
 static void t_sony_late_55(void)
 {
     uint8_t b[64];
     size_t n = fr_hex(SONY01, b, sizeof b);
     long i01, irx, i07;
-    printf("le Sony : le 55 de sa réponse au 0x01 après la retombée de LENS_CS, la trame entière, le 0x01 répondu\n");
+    printf("the Sony: the 55 of its reply to the 0x01 after LENS_CS drops, the whole frame, the 0x01 answered\n");
     bench();
     d2(true);
     for (i01 = -1; i01 < 0 && phy_sim_now() < T0 + 2000 * MS; i01 = find(0, A_SEND, 2, 0x01)) run_for(1 * MS);
-    CHECK(i01 >= 0, "témoin : le 0x01 part");
+    CHECK(i01 >= 0, "control: the 0x01 goes out");
     if (i01 < 0) return;
     run_to(LOG[i01].t + 6 * MS);
     phy_sim_lens_raw_late(b, n, 1);
     run_for(50 * MS);
     irx = find((size_t)i01, A_RX, 0, 0x01);
     CHECK(irx >= 0 && LOG[irx].frame.len == 33 && LOG[irx].frame.msg[32] == 0x00 && LOG[irx].t == LOG[i01].t + 6 * MS + 41 * 13,
-          "la réponse remonte entière, à son 55, reçu après la retombée de LENS_CS");
+          "the reply comes up whole, at its 55, received after LENS_CS drops");
     i07 = find((size_t)i01, A_SEND, 2, 0x07);
     CHECK(irx >= 0 && i07 > irx && LOG[i07].t == LOG[irx].t && count_sent(0, phy_sim_now(), 0x01) == 1,
-          "le 0x01 compte comme répondu : le 0x07 part à sa réponse, pas de second 0x01");
+          "the 0x01 counts as answered: the 0x07 goes out on its reply, no second 0x01");
 }
 
 /* ─────────────────────────── RESTORING ─────────────────────────── */
 
-/* La clé de la marque du faux 135 (calculée à la main) ; la valeur rangée : la position (bits 0-15)
- * et le sens (bits 16-23 : 1 croissant, 2 décroissant, 0 inconnu). Le faux 135 finit son init en 16384 (la pose de fin
- * de homing, POS_REST), ses bornes 13878 / 30733 ; c'est le 135 (LensType2 8) : X = 200. */
+/* The fake 135's mark key (computed by hand); the stored value: the position (bits 0-15) and the direction (bits
+ * 16-23: 1 increasing, 2 decreasing, 0 unknown). The fake 135 ends its init at 16384 (the end-of-homing rest
+ * position, POS_REST), its limits 13878 / 30733; it is the 135 (LensType2 8): X = 200. */
 #define KEY135 "01030800bf087"
 #define INC (1u << 16)
 #define DEC (2u << 16)
 
-/* Les cibles des 0x1D émis depuis l'entrée `from` du journal, dans l'ordre (1D lo hi 00 00) ; leur nombre. */
+/* The targets of the 0x1D sent since entry `from` of the journal, in order (1D lo hi 00 00); their count. */
 static size_t targets_1d(size_t from, uint16_t *t, size_t cap)
 {
     size_t n = 0;
@@ -1978,7 +2211,7 @@ static size_t targets_1d(size_t from, uint16_t *t, size_t cap)
     return n;
 }
 
-/* Le magasin préchargé (`v` sous KEY135), puis le démarrage à froid du faux 135 ; `ms` de temps virtuel. */
+/* The store preloaded (`v` under KEY135), then the cold start of the fake 135; `ms` of virtual time. */
 static void restore_boot(uint32_t v, uint64_t ms)
 {
     bench();
@@ -1987,17 +2220,17 @@ static void restore_boot(uint32_t v, uint64_t ms)
     run_for(ms * MS);
 }
 
-/* Le premier indice de chg[] après `from` qui porte `state`, n_chg sinon. */
+/* The first index of chg[] after `from` that carries `state`, n_chg otherwise. */
 static size_t chg_at(size_t from, uint8_t state)
 {
     while (from < n_chg && chg[from].state != state) from++;
     return from;
 }
 
-/* ─────────────────────────── la réception hors des lignes pilotées ─────────────────────────── */
+/* ─────────────────────────── reception outside driven lines ─────────────────────────── */
 
-/* Les compteurs de DEBUG (PROTOCOL.md § 3) : les lignes perdues du journal, les trames refusées par bench_core, et ceux
- * que la SESSION remonte (bsk_session_debug). */
+/* The DEBUG counters (PROTOCOL.md § 3): the journal's lost lines, the frames refused by bench_core, and those that
+ * SESSION reports (bsk_session_debug). */
 typedef struct { uint32_t dropped, refused; bsk_session_debug_t d; } dbg_t;
 
 static dbg_t dbg(void)
@@ -2015,12 +2248,11 @@ static bool dbg_same(dbg_t a, dbg_t b)
            a.d.fault_logic == b.d.fault_logic;
 }
 
-/* Ce qui arrive sur RXD d'un objectif dont les lignes ne sont pas pilotées (la première trace de la carte v1.0 : après
- * chaque p0, une rafale de `* rx <t> err=bus` et d'octets au hasard), injecté à l'instant courant sous LOG ON : une trame
- * valide (R07), des octets de cette trace suivis d'un début de trame sans suite, trois erreurs du pilote UART ; puis
- * 60 ms, le début de trame périmé 20 ms après son dernier octet. Les lignes restent au repos, et rien de la réception
- * n'atteint la SESSION : aucun événement, aucune ligne `* rx` au journal, aucun changement d'état, aucun compteur de
- * DEBUG qui bouge. */
+/* What arrives on RXD from a lens whose lines are not driven (the first trace of the v1.0 board: after each p0, a
+ * burst of `* rx <t> err=bus` and random bytes), injected at the current instant under LOG ON: a valid frame (R07),
+ * bytes of that trace followed by a frame start with nothing after it, three UART driver errors; then 60 ms, the
+ * frame start stale 20 ms after its last byte. The lines stay at rest, and nothing from reception reaches SESSION:
+ * no event, no `* rx` line in the journal, no state change, no DEBUG counter that moves. */
 static void deaf(const char *when)
 {
     static const uint8_t junk[] = {0xBF, 0xFF, 0xD0, 0xBF, 0xFF, 0x3C, 0x7B, 0xA5, 0xF0, 0x2B, 0x00};
@@ -2038,33 +2270,33 @@ static void deaf(const char *when)
     run_for(60 * MS);
     jdrain();
     i = jfind(0, "* rx ", NULL);
-    CHECK(rest && rest_all(), "%s : les lignes au repos", when);
-    CHECK(n_rx_ev == rx0, "%s : aucun événement de réception remonté à la SESSION (%zu)", when, n_rx_ev - rx0);
-    CHECK(i < 0, "%s : aucune ligne * rx au journal (« %s »)", when, i >= 0 ? JL[i] : "");
-    CHECK(n_chg == chg0 && n_mchg == mchg0, "%s : aucun changement d'état, ni de SESSION ni de MOUVEMENT", when);
-    CHECK(dbg_same(dbg(), d0), "%s : aucun compteur de DEBUG ne bouge", when);
+    CHECK(rest && rest_all(), "%s: the lines at rest", when);
+    CHECK(n_rx_ev == rx0, "%s: no reception event reported to the SESSION (%zu)", when, n_rx_ev - rx0);
+    CHECK(i < 0, "%s: no * rx line in the log ('%s')", when, i >= 0 ? JL[i] : "");
+    CHECK(n_chg == chg0 && n_mchg == mchg0, "%s: no state change, neither SESSION nor MOTION", when);
+    CHECK(dbg_same(dbg(), d0), "%s: no DEBUG counter moves", when);
 }
 
-/* Puis les lignes pilotées par la session elle-même : la réception rouverte, l'init lue, READY. */
+/* Then the lines driven by the session itself: reception reopened, the init read, READY. */
 static void hears(const char *when)
 {
     size_t rx0 = n_rx_ev;
     run_for(4000 * MS);
     jdrain();
     CHECK(status().session_state == SESSION_READY && n_rx_ev > rx0 && jfind(0, "* rx ", NULL) >= 0,
-          "%s : la réception rouverte avec les lignes, l'init lue, READY", when);
+          "%s: the reception reopened with the lines, the init read, READY", when);
     bsk_journal_set(false, false);
 }
 
-/* La réception n'est ouverte que lignes pilotées (bsk_phy.h, bsk_phy_lines) : en OFF après p0, en OFF après le retrait de
- * l'objectif, et les rails en cours d'établissement, rien de ce qui arrive sur RXD n'atteint la SESSION. */
+/* Reception is open only with the lines driven (bsk_phy.h, bsk_phy_lines): in OFF after p0, in OFF after the lens is
+ * removed, and while the rails are being established, nothing arriving on RXD reaches SESSION. */
 static void t_rx_window(void)
 {
-    printf("réception fermée hors des lignes pilotées : OFF après p0, OFF après un retrait, rails en cours d'établissement\n");
+    printf("reception closed outside driven lines: OFF after p0, OFF after a removal, rails coming up\n");
     ready();
     bsk_journal_init(phy_sim_now);
-    CHECK(accepted_then(cmd(CMD_DETACH, 0), ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "p0 : OFF");
-    deaf("OFF après p0");
+    CHECK(accepted_then(cmd(CMD_DETACH, 0), ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_OFF, "p0: OFF");
+    deaf("OFF after p0");
     CHECK(accepted_then(cmd(CMD_ATTACH, 0), ACK_COMPLETED, E_OK, NULL), "p1");
     hears("p1");
 
@@ -2072,24 +2304,24 @@ static void t_rx_window(void)
     bsk_journal_init(phy_sim_now);
     d2(false);
     run_for(400 * MS);
-    CHECK(status().session_state == SESSION_OFF, "l'objectif retiré, D2 retombé : OFF");
-    deaf("OFF après un retrait");
+    CHECK(status().session_state == SESSION_OFF, "the lens removed, D2 dropped: OFF");
+    deaf("OFF after a removal");
     d2(true);
-    hears("l'objectif remonté");
+    hears("the lens mounted again");
 
     bench();
     bsk_journal_init(phy_sim_now);
     mount();
     while (status().session_state != SESSION_POWERING && phy_sim_now() < T0 + 1000 * MS) run_for(1 * MS);
     CHECK(status().session_state == SESSION_POWERING && phy_sim_wires()->rail[BSK_RAIL_LOGIC],
-          "POWERING, le rail logique allumé, les lignes pas encore pilotées");
-    deaf("les rails en cours d'établissement");
-    hears("les rails établis");
+          "POWERING, the logic rail on, the lines not yet driven");
+    deaf("the rails coming up");
+    hears("the rails up");
 }
 
-/* Chaque trajet, ses cibles calculées à la main depuis 16384, X = 200, bornes 13878 / 30733. Le faux 135 décide la fin de
- * son démarrage sur un seul 0x06 lu : le dernier sens est inconnu, et sur la marque le jeu se reprend par le dépassement
- * (L05-05 ; le dernier sens connu : t_restore_equal de test_session_script.c). */
+/* Each trip, its targets computed by hand from 16384, X = 200, limits 13878 / 30733. The fake 135 decides the end of
+ * its startup on a single 0x06 read: the last direction is unknown, and on the mark the backlash is taken up by the
+ * overshoot (the last known direction: t_restore_equal of test_session_script.c). */
 static void t_restore_paths(void)
 {
     static const struct {
@@ -2098,19 +2330,19 @@ static void t_restore_paths(void)
         uint16_t t[2];
         size_t n;
     } C[] = {
-        {20000 | INC, "20000, croissant, depuis 16384 : du bon côté, droit sur la marque", {20000}, 1},
-        {20000, "20000, sens inconnu : en décroissant, depuis 16384 le mauvais côté : 20200 puis 20000", {20200, 20000}, 2},
-        {14400 | INC, "14400, croissant, depuis 16384 le mauvais côté : 14200 puis 14400", {14200, 14400}, 2},
-        {14400 | DEC, "14400, décroissant, depuis 16384 : du bon côté, droit sur la marque", {14400}, 1},
-        {13950 | INC, "13950, croissant : 13750 sous la borne basse, borné à 13878, puis 13950", {13878, 13950}, 2},
-        {30650, "30650, sens inconnu : 30850 au-delà de la borne haute, borné à 30733, puis 30650", {30733, 30650}, 2},
-        {16384 | INC, "16384, croissant, sur la marque, le dernier sens inconnu : 16184 puis 16384", {16184, 16384}, 2},
-        {16384, "16384, sens inconnu, sur la marque, le dernier sens inconnu : 16584 puis 16384", {16584, 16384}, 2},
-        {20000 | 5u << 16, "20000, sens invalide (5) : comme inconnu, en décroissant : 20200 puis 20000",
+        {20000 | INC, "20000, increasing, from 16384: on the right side, straight to the mark", {20000}, 1},
+        {20000, "20000, unknown direction: decreasing, from 16384 the wrong side: 20200 then 20000", {20200, 20000}, 2},
+        {14400 | INC, "14400, increasing, from 16384 the wrong side: 14200 then 14400", {14200, 14400}, 2},
+        {14400 | DEC, "14400, decreasing, from 16384: on the right side, straight to the mark", {14400}, 1},
+        {13950 | INC, "13950, increasing: 13750 below the low limit, clamped to 13878, then 13950", {13878, 13950}, 2},
+        {30650, "30650, unknown direction: 30850 beyond the high limit, clamped to 30733, then 30650", {30733, 30650}, 2},
+        {16384 | INC, "16384, increasing, on the mark, the last direction unknown: 16184 then 16384", {16184, 16384}, 2},
+        {16384, "16384, unknown direction, on the mark, the last direction unknown: 16584 then 16384", {16584, 16384}, 2},
+        {20000 | 5u << 16, "20000, invalid direction (5): like unknown, decreasing: 20200 then 20000",
          {20200, 20000}, 2},
-        {14400 | 3u << 16, "14400, sens invalide (3) : en décroissant, du bon côté, droit sur la marque", {14400}, 1},
+        {14400 | 3u << 16, "14400, invalid direction (3): decreasing, on the right side, straight to the mark", {14400}, 1},
     };
-    printf("RESTORING, faux 135 : chaque trajet, direct ou avec dépassement de 200 pas, borné ; READY sur la marque\n");
+    printf("RESTORING, fake 135: each path, direct or with a 200-step overshoot, clamped; READY on the mark\n");
     for (size_t k = 0; k < sizeof C / sizeof C[0]; k++) {
         uint16_t t[4] = {0};
         size_t n, ir, iy;
@@ -2121,80 +2353,77 @@ static void t_restore_paths(void)
         ir = chg_at(0, SESSION_RESTORING);
         iy = chg_at(ir, SESSION_READY);
         CHECK(ir < n_chg && ir > 0 && chg[ir - 1].state == SESSION_IDENTIFYING && iy == ir + 1 && iy + 1 == n_chg,
-              "%s : IDENTIFYING, RESTORING, READY", C[k].what);
-        CHECK(n == C[k].n && t[0] == C[k].t[0] && (n < 2 || t[1] == C[k].t[1]), "%s : %zu 0x1D, %u %u", C[k].what, n, t[0], t[1]);
+              "%s: IDENTIFYING, RESTORING, READY", C[k].what);
+        CHECK(n == C[k].n && t[0] == C[k].t[0] && (n < 2 || t[1] == C[k].t[1]), "%s: %zu 0x1D, %u %u", C[k].what, n, t[0], t[1]);
         CHECK(st.session_state == SESSION_READY && st.motion_state == MOTION_ARRIVED && st.position_valid &&
                   st.focus_position == (int32_t)(C[k].v & 0xFFFF) && l135_position(&L) == (int32_t)(C[k].v & 0xFFFF),
-              "%s : READY, ARRIVED en %ld", C[k].what, (long)st.focus_position);
+              "%s: READY, ARRIVED at %ld", C[k].what, (long)st.focus_position);
         CHECK(n_acks == 0 && g_store_sim.writes == 0 && st.mark_valid && st.mark_position == (int32_t)(C[k].v & 0xFFFF),
-              "%s : aucun accusé, rien d'écrit dans le magasin (la marque ne s'écrit que sur un geste), la marque intacte", C[k].what);
-        CHECK(!any_40() && lens_clean() && bsk_bench_refused() == refused0, "%s : ni 0x40, ni refus, ni hors modèle", C[k].what);
+              "%s: no ack, nothing written to the store (the mark is written only on a gesture), the mark intact", C[k].what);
+        CHECK(!any_40() && lens_clean() && bsk_bench_refused() == refused0, "%s: no 0x40, no refusal, nothing outside the model", C[k].what);
     }
 }
 
-/* Sans marque, ou une marque hors des bornes du 0x06 (13000 < 13878, 31000 > 30733, rangées sans sens) : READY sans
- * RESTORING, sans 0x1D. */
+/* Without a mark, or with a mark outside the 0x06's limits (13000 < 13878, 31000 > 30733, stored without direction):
+ * READY without RESTORING, without 0x1D. */
 static void t_restore_none(void)
 {
-    printf("RESTORING, faux 135 : sans marque, ou une marque hors des bornes : READY sans mouvement\n");
+    printf("RESTORING, fake 135: without a mark, or a mark outside the limits: READY without motion\n");
     bench();
     mount();
     run_for(6000 * MS);
     CHECK(status().session_state == SESSION_READY && entered(SESSION_RESTORING, 0) == 0 && count_1d(0, NULL) == 0 &&
               status().focus_position == 16384,
-          "sans marque : READY en 16384, ni RESTORING ni 0x1D");
+          "without a mark: READY at 16384, neither RESTORING nor 0x1D");
     restore_boot(13000, 6000);
     CHECK(status().session_state == SESSION_READY && entered(SESSION_RESTORING, 0) == 0 && count_1d(0, NULL) == 0 &&
               status().focus_position == 16384 && status().mark_position == 13000,
-          "13000, hors des bornes : READY en 16384, ni RESTORING ni 0x1D ; la marque publiée telle quelle");
+          "13000, outside the limits: READY at 16384, neither RESTORING nor 0x1D; the mark published as is");
     restore_boot(31000, 6000);
     CHECK(status().session_state == SESSION_READY && entered(SESSION_RESTORING, 0) == 0 && count_1d(0, NULL) == 0 &&
               status().focus_position == 16384 && status().mark_position == 31000,
-          "31000, au-delà de la borne haute (30733) : READY en 16384, ni RESTORING ni 0x1D");
+          "31000, beyond the high limit (30733): READY at 16384, neither RESTORING nor 0x1D");
 }
 
-/* q pendant le retour à la marque : le 0x1C tout de suite, READY, position valide ; plus de 0x1D. */
+/* q during the return to mark: the 0x1C at once, READY, position valid; no more 0x1D. */
 static void t_restore_stop(void)
 {
     size_t from;
     uint32_t q;
     uint64_t ts;
     long a;
-    printf("RESTORING, faux 135 : q arrête le retour à la marque, 0x1C, READY, position valide\n");
+    printf("RESTORING, fake 135: q stops the return to the mark, 0x1C, READY, position valid\n");
     bench();
     store_sim_poke(KEY135, 30000);
     bsk_journal_init(phy_sim_now);
     mount();
     while (find(0, A_SEND, 2, 0x0A) < 0 && phy_sim_now() < T0 + 3000 * MS) run_for(1 * MS);
-    bsk_journal_set(true, false);                   /* après le 0x0A : t_restore_journal */
+    bsk_journal_set(true, false);                   /* after the 0x0A: t_restore_journal */
     while (status().motion_state != MOTION_MOVING && phy_sim_now() < T0 + 6000 * MS) run_for(1 * MS);
     run_for(100 * MS);
-    CHECK(status().session_state == SESSION_RESTORING && status().motion_state == MOTION_MOVING, "RESTORING, en mouvement");
+    CHECK(status().session_state == SESSION_RESTORING && status().motion_state == MOTION_MOVING, "RESTORING, moving");
     from = n_log;
     ts = phy_sim_now();
     q = cmd(CMD_FOCUS_STOP, 0);
-    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "q : ACK_ACCEPTED, ACK_COMPLETED");
+    CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL), "q: ACK_ACCEPTED, ACK_COMPLETED");
     CHECK(from < n_log && LOG[from].kind == A_SEND && LOG[from].frame.msg[0] == 0x1C && LOG[from].frame.len == 1 &&
               LOG[from].t == ts,
-          "0x1C émis seul, tout de suite");
+          "0x1C sent alone, at once");
     CHECK(status().session_state == SESSION_READY && entered(SESSION_READY, ts) == ts && status().motion_state == MOTION_ABORTED,
-          "READY au dépôt de q, le mouvement ABORTED");
+          "READY on submission of q, the motion ABORTED");
     jdrain();
     bsk_journal_set(false, false);
     a = jfind(0, "* session ", " ready");
-    CHECK(a >= 0 && jfind(0, "* restore ", " end=stop") == a + 1, "« * session <t> ready » puis « * restore <t> end=stop »");
+    CHECK(a >= 0 && jfind(0, "* restore ", " end=stop") == a + 1, "'* session <t> ready' then '* restore <t> end=stop'");
     run_for(2000 * MS);
-    CHECK(count_1d(from, NULL) == 0 && count_af(from) == 0, "plus de 0x1D, plus de bit AF");
+    CHECK(count_1d(from, NULL) == 0 && count_af(from) == 0, "no more 0x1D, no more AF bit");
     CHECK(status().session_state == SESSION_READY && status().position_valid && status().focus_position > 16384 &&
               status().focus_position < 30000 && status().focus_position == l135_position(&L),
-          "READY, arrêté en route, position valide, lue sur l'objectif (%ld)", (long)status().focus_position);
-    CHECK(g_store_sim.writes == 0, "rien d'écrit dans le magasin (la marque ne s'écrit que sur un geste)");
+          "READY, stopped on the way, position valid, read from the lens (%ld)", (long)status().focus_position);
+    CHECK(g_store_sim.writes == 0, "nothing written to the store (the mark is written only on a gesture)");
 }
 
-/* Une perte pendant le retour à la marque : comme en HOMING, un échec compté, la reprise ; le faux 135 muet ensuite, les
- * trois démarrages suivants échouent : FAULT au quatrième échec, la perte comprise. Le journal : LOG
- * ON après le 0x0A de l'init (t_restore_journal). Puis le faux 135 muet dès l'entrée en RESTORING : le détecteur de perte
- * part de la dernière télémétrie, comme en READY ; le goto, sans démarrage en 1 s, est STALLED d'abord : READY, puis la perte. */
+/* The instant of the last telemetry received, 0x05 or 0x06; 0 without one. */
 static uint64_t last_telemetry(void)
 {
     uint64_t tl = 0;
@@ -2203,12 +2432,17 @@ static uint64_t last_telemetry(void)
     return tl;
 }
 
+/* A loss during the return to mark: as in HOMING, a failure counted, the recovery; the fake 135 silent afterwards,
+ * the next three startups fail: FAULT at the fourth failure, the loss included. The journal: LOG ON after the init's
+ * 0x0A (t_restore_journal). Then the fake 135 silent from the entry into RESTORING: the loss detector starts from
+ * the last telemetry, as in READY; the goto, with no start within 1 s, is STALLED first: READY, then the loss.
+ * Nothing is written to the store: the mark is written only on a gesture, never by a recovery. */
 static void t_restore_loss(void)
 {
     uint64_t tr, tlast, te;
     size_t n_rec = 0, ir;
     long a;
-    printf("RESTORING, faux 135 : perte pendant le retour, échec compté, reprise ; muet dès l'entrée\n");
+    printf("RESTORING, fake 135: loss during the return, failure counted, resume; mute from the entry\n");
     bench();
     store_sim_poke(KEY135, 30000);
     bsk_journal_init(phy_sim_now);
@@ -2217,25 +2451,25 @@ static void t_restore_loss(void)
     bsk_journal_set(true, false);
     while (status().motion_state != MOTION_MOVING && phy_sim_now() < T0 + 6000 * MS) run_for(1 * MS);
     run_for(100 * MS);
-    CHECK(status().session_state == SESSION_RESTORING, "RESTORING, en mouvement");
+    CHECK(status().session_state == SESSION_RESTORING, "RESTORING, moving");
     L.f.silent = true;
     while (status().session_state == SESSION_RESTORING && phy_sim_now() < T0 + 12000 * MS) run_for(1 * MS);
     jdrain();
     bsk_journal_set(false, false);
     a = jfind(0, "* session ", " recovering");
-    CHECK(a >= 0 && jfind(0, "* restore ", " end=recovering") == a + 1, "« * session <t> recovering » puis « * restore <t> "
-          "end=recovering »");
+    CHECK(a >= 0 && jfind(0, "* restore ", " end=recovering") == a + 1, "'* session <t> recovering' then '* restore <t> "
+          "end=recovering'");
     run_for(40000 * MS);
     tlast = last_telemetry();
     ir = chg_at(0, SESSION_RESTORING);
     tr = entered(SESSION_RECOVERING, 0);
     CHECK(ir + 1 < n_chg && chg[ir + 1].state == SESSION_RECOVERING && tr == tlast + 2000 * MS + 1,
-          "RESTORING -> RECOVERING, 2 s après la dernière télémétrie, sans READY (%lld µs)", (long long)(tr - tlast));
-    CHECK(entered(SESSION_POWERING, tr) == tr + 3000 * MS, "la reprise : POWERING 3 s après");
+          "RESTORING -> RECOVERING, 2 s after the last telemetry, without READY (%lld µs)", (long long)(tr - tlast));
+    CHECK(entered(SESSION_POWERING, tr) == tr + 3000 * MS, "the resume: POWERING 3 s later");
     for (size_t k = 0; k < n_chg; k++) n_rec += chg[k].state == SESSION_RECOVERING;
     CHECK(n_rec == 3 && status().session_state == SESSION_FAULT && status().last_error == E_LOST,
-          "la perte comptée : trois reprises, FAULT au quatrième échec (%zu)", n_rec);
-    CHECK(g_store_sim.writes == 0, "rien d'écrit dans le magasin (la marque ne s'écrit que sur un geste)");
+          "the loss counted: three resumes, FAULT at the fourth failure (%zu)", n_rec);
+    CHECK(g_store_sim.writes == 0, "nothing written to the store (the mark is written only on a gesture)");
 
     bench();
     store_sim_poke(KEY135, 30000);
@@ -2246,15 +2480,15 @@ static void t_restore_loss(void)
     run_for(5000 * MS);
     tlast = last_telemetry();
     ir = chg_at(0, SESSION_RESTORING);
-    /* le 0x1D renvoyé à 1 s et à 2 s, STALLED à 3 s seulement ; la perte (2 s sans télémétrie) arrive avant */
+    /* the 0x1D resent at 1 s and at 2 s, STALLED only at 3 s; the loss (2 s without telemetry) comes before */
     CHECK(te != 0 && ir + 1 < n_chg && chg[ir + 1].state == SESSION_RECOVERING && chg[ir + 1].t == tlast + 2000 * MS + 1 &&
               tlast + 2000 * MS + 1 < te + 3000 * MS && mv_entered(MOTION_STALLED, te) == 0,
-          "muet dès l'entrée : ni STALLED ni READY, RECOVERING 2 s après la dernière télémétrie (%lld µs après l'entrée)",
+          "mute from the entry: neither STALLED nor READY, RECOVERING 2 s after the last telemetry (%lld µs after the entry)",
           (long long)(tlast + 2000 * MS + 1 - te));
 }
 
-/* Le faux 135 muet en READY : la perte, RECOVERING ; il reparle : POWERING 3 s après, l'init (son homing le ramène en
- * 16384), puis la fin du démarrage ; 15 s. Rend l'entrée du journal où la reprise commence. */
+/* The fake 135 silent in READY: the loss, RECOVERING; it speaks again: POWERING 3 s later, the init (its homing
+ * brings it back to 16384), then the end of startup; 15 s. Returns the journal entry where the recovery starts. */
 static size_t silent_resume(void)
 {
     uint64_t t0 = phy_sim_now();
@@ -2267,50 +2501,50 @@ static size_t silent_resume(void)
     return from;
 }
 
-/* Une reprise vise la dernière position lue, pas la marque (ticket #674, critère 1), l'init du 135 rentrant son moteur en
- * 16384 : READY sur la marque 20000 (croissante, un goto depuis 16384), un goto à 25000 arrivé, la perte, la reprise :
- * RESTORING vers 25000, son sens celui du dernier déplacement (de 20000 à 25000, croissant) : depuis 16384 dessous, un
- * seul goto ; READY en 25000, la marque intacte. Puis le côté de l'arrivée (critère 5) : 14000, puis 15000, atteint en
- * croissant ; depuis 16384 au-dessus, le trajet direct arriverait en décroissant : 14800 (15000 - X, X = 200) puis 15000. */
+/* A recovery aims at the last position read, not the mark, the 135's init retracting its motor to 16384: READY on mark
+ * 20000 (increasing, one goto from 16384), a goto to 25000 arrived, the loss, the recovery: RESTORING towards 25000,
+ * its direction that of the last move (from 20000 to 25000, increasing): from 16384 below, a single goto; READY at
+ * 25000, the mark intact. Then the arrival side: 14000, then 15000, reached increasing; from 16384 above, the direct
+ * trip would arrive decreasing: 14800 (15000 - X, X = 200) then 15000. */
 static void t_restore_recovery(void)
 {
     uint16_t t[4] = {0};
     size_t from, n, k;
     uint32_t g;
-    printf("RESTORING, faux 135 : après une perte, la dernière position (pas la marque), arrivée du côté de son sens\n");
+    printf("RESTORING, fake 135: after a loss, the last position (not the mark), arrived from the side of its direction\n");
     restore_boot(20000 | INC, 8000);
-    CHECK(status().session_state == SESSION_READY && status().focus_position == 20000, "READY sur la marque, 20000");
+    CHECK(status().session_state == SESSION_READY && status().focus_position == 20000, "READY on the mark, 20000");
     g = cmd(CMD_FOCUS_GOTO, 25000);
     run_for(3000 * MS);
-    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 25000, "un goto à 25000, arrivé");
+    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 25000, "a goto to 25000, arrived");
     from = silent_resume();
     n = targets_1d(from, t, 4);
     for (k = 0; k < n_chg && !(chg[k].t >= LOG[from].t && chg[k].state == SESSION_RESTORING); k++) {}
     CHECK(k < n_chg && k > 0 && chg[k - 1].state == SESSION_IDENTIFYING && k + 1 < n_chg && chg[k + 1].state == SESSION_READY,
-          "RECOVERING, POWERING, IDENTIFYING, puis RESTORING et READY");
+          "RECOVERING, POWERING, IDENTIFYING, then RESTORING and READY");
     CHECK(n == 1 && t[0] == 25000 && status().session_state == SESSION_READY && status().focus_position == 25000 &&
               l135_position(&L) == 25000 && status().mark_position == 20000,
-          "un 0x1D, 25000 ; READY en 25000, la marque intacte (%zu : %u, position %ld)", n, t[0], (long)status().focus_position);
+          "one 0x1D, 25000; READY at 25000, the mark intact (%zu: %u, position %ld)", n, t[0], (long)status().focus_position);
     {
         bool home = false;
         for (long i = find(from, A_RX, 0, 0x06); i >= 0 && !home; i = find((size_t)i + 1, A_RX, 0, 0x06))
             home = (LOG[i].frame.msg[3] | LOG[i].frame.msg[4] << 8) == 16384;
-        CHECK(home, "l'init de la reprise l'a ramené en 16384 : le goto l'a bien déplacé");
+        CHECK(home, "the resume's init brought it back to 16384: the goto did move it");
     }
     g = cmd(CMD_FOCUS_GOTO, 14000);
     run_for(3000 * MS);
     g = cmd(CMD_FOCUS_GOTO, 15000);
     run_for(3000 * MS);
-    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 15000, "14000, puis 15000 en croissant");
+    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 15000, "14000, then 15000 increasing");
     from = silent_resume();
     n = targets_1d(from, t, 4);
     CHECK(n == 2 && t[0] == 14800 && t[1] == 15000 && status().session_state == SESSION_READY &&
               status().focus_position == 15000 && l135_position(&L) == 15000,
-          "depuis 16384 au-dessus : 14800 puis 15000 ; READY en 15000 (%zu : %u, %u)", n, t[0], t[1]);
-    CHECK(g_store_sim.writes == 0, "rien d'écrit dans le magasin (la marque ne s'écrit que sur un geste)");
+          "from 16384 above: 14800 then 15000; READY at 15000 (%zu: %u, %u)", n, t[0], t[1]);
+    CHECK(g_store_sim.writes == 0, "nothing written to the store (the mark is written only on a gesture)");
 }
 
-/* Le journal : LOG ON après le 0x0A de l'init (la première seconde du démarrage du 135 est pleine : 29 lignes, t_journal). */
+/* The journal: LOG ON after the init's 0x0A (the first second of the 135's startup is full: 29 lines, t_journal). */
 static void restore_logged(uint32_t v)
 {
     bench();
@@ -2325,19 +2559,19 @@ static void restore_logged(uint32_t v)
     bsk_journal_set(false, false);
 }
 
-/* Une ligne par retombée, à l'instant de la coupure (2 ms après), et une par insertion confirmée ; chacune avant
- * la ligne `* session` de sa transition. */
+/* One line per drop, at the instant of the cut (2 ms later), and one per confirmed insertion; each before the
+ * `* session` line of its transition. */
 static void t_xdetect_journal(void)
 {
     char want[64];
     long a, off, p, pw;
     uint64_t td, ti;
-    printf("journal : * xdetect <t> absent à la retombée, * xdetect <t> present à l'insertion confirmée\n");
+    printf("log: * xdetect <t> absent on the drop, * xdetect <t> present on the confirmed insertion\n");
     ready();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
     jdrain();
-    run_for(1500 * MS);                              /* hors de la fenêtre du plafond où tombe la fin du démarrage */
+    run_for(1500 * MS);                              /* outside the cap window in which the end of startup falls */
     jdrain();
     td = phy_sim_now() + 7 * MS + 123;
     phy_sim_run(td);
@@ -2347,8 +2581,8 @@ static void t_xdetect_journal(void)
     snprintf(want, sizeof want, "* xdetect %llu absent", (unsigned long long)((td + DROP) / 1000));
     a = jfind(0, want, NULL);
     off = jfind(0, "* session ", " off");
-    CHECK(a >= 0 && !strcmp(JL[a], want) && off > a, "« %s », puis « * session <t> off » (%ld, %ld)", want, a, off);
-    CHECK(jfind(0, "* xdetect ", NULL) == a && jfind((size_t)a + 1, "* xdetect ", NULL) < 0, "une seule ligne * xdetect");
+    CHECK(a >= 0 && !strcmp(JL[a], want) && off > a, "'%s', then '* session <t> off' (%ld, %ld)", want, a, off);
+    CHECK(jfind(0, "* xdetect ", NULL) == a && jfind((size_t)a + 1, "* xdetect ", NULL) < 0, "a single * xdetect line");
     l135_power(&L, phy_sim_now(), true);
     ti = phy_sim_now();
     d2(true);
@@ -2357,12 +2591,12 @@ static void t_xdetect_journal(void)
     snprintf(want, sizeof want, "* xdetect %llu present", (unsigned long long)((ti + D2_DEBOUNCE_US) / 1000));
     p = jfind(0, want, NULL);
     pw = jfind(0, "* session ", " powering");
-    CHECK(p >= 0 && !strcmp(JL[p], want) && pw > p, "« %s », 300 ms après, puis « * session <t> powering »", want);
-    CHECK(jfind(0, "* xdetect ", NULL) == p && jfind((size_t)p + 1, "* xdetect ", NULL) < 0, "une seule ligne * xdetect");
+    CHECK(p >= 0 && !strcmp(JL[p], want) && pw > p, "'%s', 300 ms later, then '* session <t> powering'", want);
+    CHECK(jfind(0, "* xdetect ", NULL) == p && jfind((size_t)p + 1, "* xdetect ", NULL) < 0, "a single * xdetect line");
     bsk_journal_set(false, false);
 }
 
-/* Un rebond d'1 ms, READY, goto en vol : rien de coupé, rien ne change pour la SESSION, une ligne au journal. */
+/* A 1 ms bounce, READY, goto in flight: nothing cut, nothing changes for SESSION, one line in the journal. */
 static void t_xdetect_bounce(void)
 {
     char want[64];
@@ -2370,15 +2604,15 @@ static void t_xdetect_bounce(void)
     uint64_t td;
     size_t from;
     uint32_t g;
-    printf("XDETECT absent 1 ms pendant un goto : rien de coupé, la SESSION inchangée, * xdetect <t> bounce\n");
+    printf("XDETECT absent 1 ms during a goto: nothing cut, the SESSION unchanged, * xdetect <t> bounce\n");
     ready();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
-    run_for(1500 * MS);                              /* hors de la fenêtre du plafond où tombe la fin du démarrage */
+    run_for(1500 * MS);                              /* outside the cap window in which the end of startup falls */
     jdrain();
     g = cmd(CMD_FOCUS_GOTO, 30000);
     run_for(100 * MS);
-    CHECK(status().motion_state == MOTION_MOVING, "un goto en vol");
+    CHECK(status().motion_state == MOTION_MOVING, "a goto in flight");
     td = phy_sim_now();
     from = n_chg;
     phy_sim_d2(false);
@@ -2386,39 +2620,43 @@ static void t_xdetect_bounce(void)
     phy_sim_d2(true);
     run_to(td + DROP);
     CHECK(!rest_all() && rails_up() && status().session_state == SESSION_READY && status().motion_state == MOTION_MOVING,
-          "à l'échéance, D2 revenu : rien de coupé, READY, le goto continue");
+          "at the deadline, D2 back: nothing cut, READY, the goto continues");
     run_for(100 * MS);
     jdrain();
     snprintf(want, sizeof want, "* xdetect %llu bounce", (unsigned long long)((td + DROP) / 1000));
     b = jfind(0, want, NULL);
-    CHECK(b >= 0 && !strcmp(JL[b], want), "« %s »", want);
+    CHECK(b >= 0 && !strcmp(JL[b], want), "'%s'", want);
     CHECK(jfind(0, "* xdetect ", NULL) == b && jfind((size_t)b + 1, "* xdetect ", NULL) < 0 && jfind(0, "* session ", NULL) < 0,
-          "ni absence, ni présence, ni transition au journal");
-    CHECK(n_chg == from, "aucune transition de SESSION");
+          "neither absence, nor presence, nor transition in the log");
+    CHECK(n_chg == from, "no SESSION transition");
     run_for(3000 * MS);
-    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL), "le goto arrive");
+    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL), "the goto arrives");
     bsk_journal_set(false, false);
 }
 
+/* The `* restore` lines of RESTORING, each right after the SESSION transition it belongs to: on entry, the mark, its
+ * direction, X and the path (overshoot through 20200 for an unknown direction, direct for an increasing one); on
+ * exit, `end=arrived`; a mark outside the limits, `skip=limit`, without RESTORING; no mark, `skip=nomark` and no
+ * `* mark` line. */
 static void t_restore_journal(void)
 {
     long a, b, c, d;
-    printf("RESTORING, faux 135 : * restore à l'entrée et à la sortie, après la transition\n");
+    printf("RESTORING, fake 135: * restore on entry and on exit, after the transition\n");
     restore_logged(20000);
     a = jfind(0, "* session ", " restoring");
     b = jfind(0, "* restore ", " mark=20000 dir=unknown x=200 path=overshoot via=20200");
     c = jfind(0, "* session ", " ready");
     d = jfind(0, "* restore ", " end=arrived");
-    CHECK(a >= 0 && b == a + 1, "« * session <t> restoring » puis « * restore <t> mark=20000 dir=unknown x=200 path=overshoot "
-          "via=20200 » (%ld, %ld)", a, b);
-    CHECK(c > b && d == c + 1, "« * session <t> ready » puis « * restore <t> end=arrived » (%ld, %ld)", c, d);
+    CHECK(a >= 0 && b == a + 1, "'* session <t> restoring' then '* restore <t> mark=20000 dir=unknown x=200 path=overshoot "
+          "via=20200' (%ld, %ld)", a, b);
+    CHECK(c > b && d == c + 1, "'* session <t> ready' then '* restore <t> end=arrived' (%ld, %ld)", c, d);
     restore_logged(20000 | INC);
     CHECK(jfind(0, "* restore ", " mark=20000 dir=inc x=200 path=direct") >= 0 && jfind(0, "* restore ", " end=arrived") >= 0,
-          "« * restore <t> mark=20000 dir=inc x=200 path=direct », « end=arrived »");
+          "'* restore <t> mark=20000 dir=inc x=200 path=direct', 'end=arrived'");
     restore_logged(13000);
     a = jfind(0, "* session ", " ready");
     CHECK(a >= 0 && jfind(0, "* restore ", " skip=limit mark=13000") == a + 1 && jfind(0, "* session ", " restoring") < 0,
-          "hors des bornes : « * session <t> ready » puis « * restore <t> skip=limit mark=13000 »");
+          "outside the limits: '* session <t> ready' then '* restore <t> skip=limit mark=13000'");
     bench();
     bsk_journal_init(phy_sim_now);
     mount();
@@ -2429,13 +2667,13 @@ static void t_restore_journal(void)
     jdrain();
     bsk_journal_set(false, false);
     a = jfind(0, "* session ", " ready");
-    CHECK(a >= 0 && jfind(0, "* restore ", " skip=nomark") == a + 1, "sans marque : « * session <t> ready » puis « * restore <t> "
-          "skip=nomark »");
-    CHECK(jfind(0, "* mark ", NULL) < 0, "sans marque : une absence, aucune ligne `* mark` (ni load=er)");
+    CHECK(a >= 0 && jfind(0, "* restore ", " skip=nomark") == a + 1, "without a mark: '* session <t> ready' then '* restore <t> "
+          "skip=nomark'");
+    CHECK(jfind(0, "* mark ", NULL) < 0, "without a mark: an absence, no `* mark` line (not even load=er)");
 }
 
-/* Les transitions sorties du journal depuis le dernier appel, sans leur instant (« * session powering »), à la suite ;
- * les autres lignes comptées par leur début. */
+/* The transitions that left the journal since the last call, without their instant ("* session powering"), one
+ * after the other; the other lines counted by their beginning. */
 static char TR[64][96];
 static size_t n_tr, n_rail, n_bounce;
 
@@ -2450,20 +2688,20 @@ static void tr_take(void)
         n_rail += !strncmp(b, "* rail ", 7);
         n_bounce += !strncmp(b, "* xdetect ", 10) && strstr(b, " bounce");
         if (strncmp(b, "* session ", 10) && strncmp(b, "* motion ", 9) && strncmp(b, "* restore ", 10)) continue;
-        t = strchr(b + 2, ' ');                      /* l'espace avant l'instant */
-        rest = strchr(t + 1, ' ');                   /* celle qui le suit */
+        t = strchr(b + 2, ' ');                      /* the space before the instant */
+        rest = strchr(t + 1, ' ');                   /* the one after it */
         if (n_tr < sizeof TR / sizeof TR[0]) snprintf(TR[n_tr], sizeof TR[0], "%.*s%s", (int)(t - b), b, rest ? rest : "");
         n_tr++;
     }
 }
 
-/* Ticket #714 : le démarrage du 135 sous LOG ON, sous une charge plus lourde que celle de la carte réelle dans sa première
- * seconde (la première trace, 2026-10-19 : des `* rx <t> err=bus`, `* xdetect <t> bounce`, `* rx <t> err=framing` en
- * plus des 29 lignes du démarrage) : un front de FAULT du rail moteur toutes les 5 ms (`* rail`, sous le plafond, 200 par
- * seconde ; le journal seul, la session n'en change pas) et, l'insertion confirmée, un rebond de XDETECT toutes les
- * 100 ms (`* xdetect <t> bounce`, sous le plafond ; rien de coupé). La marque 20000 rangée, sens inconnu : RESTORING par
- * le dépassement, 20200 puis 20000 (t_restore_journal). Chaque transition du démarrage est au journal, dans l'ordre,
- * écrite à la main ; les lignes de charge, elles, restent plafonnées. */
+/* The 135's startup under LOG ON, under a heavier load than that of the real board in its first second (its first
+ * trace: `* rx <t> err=bus`, `* xdetect <t> bounce`, `* rx <t> err=framing` on top of the 29 startup lines): a FAULT
+ * edge of the motor rail every 5 ms (`* rail`, under the cap, 200 per second; the journal only, the session is not
+ * affected) and, once insertion is confirmed, an XDETECT bounce every 100 ms (`* xdetect <t> bounce`, under the cap;
+ * nothing cut). Mark 20000 stored, direction unknown: RESTORING through the overshoot, 20200 then 20000
+ * (t_restore_journal). Each startup transition is in the journal, in order, written by hand; the load lines, for their
+ * part, stay capped. */
 static void t_boot_load(void)
 {
     static const char *const want[] = {
@@ -2478,7 +2716,7 @@ static void t_boot_load(void)
     unsigned edges = 0, bounces = 0, lost = 0;
     uint32_t d0;
     bool active = false;
-    printf("journal : le démarrage du 135 sous charge (FAULT de rail, rebonds de XDETECT) : aucune transition tue\n");
+    printf("log: the 135 start-up under load (rail FAULT, XDETECT bounces): no transition muted\n");
     bench();
     store_sim_poke(KEY135, 20000);
     bsk_journal_init(phy_sim_now);
@@ -2502,24 +2740,24 @@ static void t_boot_load(void)
         if (!tr && status().session_state == SESSION_READY) tr = phy_sim_now();
     }
     for (size_t k = 0; k < n_want; k++) lost += k >= n_tr || strcmp(TR[k], want[k]);
-    CHECK(tr && n_tr == n_want && lost == 0, "chaque transition du démarrage, dans l'ordre : %zu sur %zu, %u manquante(s) ou autre(s)",
+    CHECK(tr && n_tr == n_want && lost == 0, "every start-up transition, in order: %zu of %zu, %u missing or other",
           n_tr, n_want, lost);
-    for (size_t k = 0; lost && k < n_tr && k < sizeof TR / sizeof TR[0]; k++) printf("    reçue : « %s »\n", TR[k]);
+    for (size_t k = 0; lost && k < n_tr && k < sizeof TR / sizeof TR[0]; k++) printf("    got: '%s'\n", TR[k]);
     CHECK(n_rail < edges && n_bounce < bounces && bsk_journal_dropped() - d0 >= edges - n_rail + bounces - n_bounce,
-          "la charge plafonnée : %zu `* rail` sur %u, %zu rebonds sur %u, %lu lignes tues", n_rail, edges, n_bounce, bounces,
+          "the load capped: %zu `* rail` of %u, %zu bounces of %u, %lu lines muted", n_rail, edges, n_bounce, bounces,
           (unsigned long)(bsk_journal_dropped() - d0));
-    CHECK(wire_faults == 0 && status().focus_position == 20000, "READY sur la marque, la charge sans effet sur le fil");
+    CHECK(wire_faults == 0 && status().focus_position == 20000, "READY on the mark, the load without effect on the wire");
     bsk_journal_set(false, false);
 }
 
-/* Ticket #714 : un hôte qui relance le démarrage en boucle (`b`, CMD_ATTACH dans tout état) écrit une ligne
- * `* session <t> powering` par commande, sans que l'automate la retienne : le journal la borne, 30 transitions dans la
- * seconde, le reste perdu et compté. Cent CMD_ATTACH au même instant, en READY. */
+/* A host that restarts the startup in a loop (`b`, CMD_ATTACH in any state) writes one `* session <t> powering` line
+ * per command, without the state machine retaining it: the journal bounds it, 30 transitions per second, the rest lost
+ * and counted. One hundred CMD_ATTACH at the same instant, in READY. */
 static void t_attach_loop(void)
 {
     uint32_t d0;
     unsigned powering = 0;
-    printf("journal : CMD_ATTACH en boucle, cent dans la seconde : 30 transitions écrites, le reste compté\n");
+    printf("log: CMD_ATTACH in a loop, a hundred in the second: 30 transitions written, the rest counted\n");
     ready();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
@@ -2528,23 +2766,23 @@ static void t_attach_loop(void)
     for (int i = 0; i < 100; i++) cmd(CMD_ATTACH, 0);
     jdrain();
     for (size_t i = 0; i < n_jl; i++) powering += !strncmp(JL[i], "* session ", 10) && strstr(JL[i], " powering");
-    CHECK(powering == 30 && bsk_journal_dropped() - d0 == 70, "30 lignes `* session <t> powering`, 70 perdues (%u, %lu)",
+    CHECK(powering == 30 && bsk_journal_dropped() - d0 == 70, "30 `* session <t> powering` lines, 70 lost (%u, %lu)",
           powering, (unsigned long)(bsk_journal_dropped() - d0));
     run_for(4000 * MS);
-    CHECK(status().session_state == SESSION_READY, "la carte redémarre la session, READY");
+    CHECK(status().session_state == SESSION_READY, "the board restarts the session, READY");
     bsk_journal_set(false, false);
 }
 
-/* La lecture de la marque en erreur au démarrage (le magasin la rend en erreur, g_store_sim.fail_get, la NVS en panne
- * sur la carte), la marque 20000 rangée : le démarrage finit sans marque, comme sans elle — READY en 16384, ni RESTORING
- * ni 0x1D —, mais le journal le dit : « * mark <t> load=er key=01030800bf087 » (la clé du 135, calculée à la main), puis
- * « * session <t> ready » suivie de « * restore <t> skip=storeer », ni `nomark` ni `timeout`. La carte continue : un
- * goto arrive, rien n'est écrit dans le magasin. */
+/* Reading the mark fails at startup (the store returns it as an error, g_store_sim.fail_get, the NVS broken on the
+ * board), mark 20000 stored: the startup ends without a mark, as without one — READY at 16384, neither RESTORING nor
+ * 0x1D —, but the journal says so: "* mark <t> load=er key=01030800bf087" (the 135's key, computed by hand), then
+ * "* session <t> ready" followed by "* restore <t> skip=storeer", neither `nomark` nor `timeout`. The board carries
+ * on: a goto arrives, nothing is written to the store. */
 static void t_restore_store_error(void)
 {
     long a, m;
     uint32_t g;
-    printf("RESTORING, faux 135 : la lecture de la marque en erreur, READY sans retour, * mark load=er, skip=storeer\n");
+    printf("RESTORING, fake 135: the mark read in error, READY without return, * mark load=er, skip=storeer\n");
     bench();
     store_sim_poke(KEY135, 20000);
     g_store_sim.fail_get = true;
@@ -2558,23 +2796,23 @@ static void t_restore_store_error(void)
     bsk_journal_set(false, false);
     CHECK(status().session_state == SESSION_READY && status().last_error == E_OK && entered(SESSION_RESTORING, 0) == 0 &&
               count_1d(0, NULL) == 0 && status().focus_position == 16384 && !status().mark_valid,
-          "READY en 16384, sans erreur, ni RESTORING ni 0x1D, pas de marque publiée");
+          "READY at 16384, without error, neither RESTORING nor 0x1D, no mark published");
     m = jfind(0, "* mark ", " load=er key=01030800bf087");
     a = jfind(0, "* session ", " ready");
-    CHECK(m >= 0 && a > m, "« * mark <t> load=er key=01030800bf087 », avant READY (%ld, %ld)", m, a);
+    CHECK(m >= 0 && a > m, "'* mark <t> load=er key=01030800bf087', before READY (%ld, %ld)", m, a);
     CHECK(a >= 0 && jfind(0, "* restore ", " skip=storeer") == a + 1 && jfind(0, "* restore ", NULL) == a + 1,
-          "« * session <t> ready » puis « * restore <t> skip=storeer », une seule ligne `* restore`");
-    CHECK(jfind(0, "* restore ", " skip=nomark") < 0 && jfind(0, "* restore ", " skip=timeout") < 0, "ni nomark ni timeout");
+          "'* session <t> ready' then '* restore <t> skip=storeer', a single `* restore` line");
+    CHECK(jfind(0, "* restore ", " skip=nomark") < 0 && jfind(0, "* restore ", " skip=timeout") < 0, "neither nomark nor timeout");
     g = cmd(CMD_FOCUS_GOTO, 20000);
     run_for(3000 * MS);
-    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 20000, "la carte continue : le goto arrive");
-    CHECK(g_store_sim.writes == 0, "rien d'écrit dans le magasin");
+    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 20000, "the board carries on: the goto arrives");
+    CHECK(g_store_sim.writes == 0, "nothing written to the store");
     g_store_sim.fail_get = false;
 }
 
-/* ─────────────────────────── les renvois de l'init ─────────────────────────── */
+/* ─────────────────────────── the init resends ─────────────────────────── */
 
-/* L'entrée de la k-ième trame (0 : la première) émise ou reçue de type `type`, -1 sinon. */
+/* The entry of the k-th frame (0: the first) sent or received of type `type`, -1 otherwise. */
 static long nth(act_kind_t kind, uint8_t cls, uint8_t type, unsigned k)
 {
     long i = find(0, kind, cls, type);
@@ -2589,13 +2827,13 @@ static unsigned n_sent(uint8_t cls, uint8_t type)
     return n;
 }
 
-/* Deux entrées du journal du fil portent le même message (renvoyé tel quel). */
+/* Two entries of the wire journal carry the same message (resent as is). */
 static bool same_msg(long a, long b)
 {
     return a >= 0 && b >= 0 && LOG[a].frame.len == LOG[b].frame.len && !memcmp(LOG[a].frame.msg, LOG[b].frame.msg, LOG[a].frame.len);
 }
 
-/* Les émissions de la requête d'init `type` : `n` exactement, le même message, la k-ième à t0 + dt[k] (µs). */
+/* The transmissions of init request `type`: exactly `n`, the same message, the k-th at t0 + dt[k] (µs). */
 static bool sends_at(uint8_t type, unsigned n, const uint64_t *dt)
 {
     long a = nth(A_SEND, 2, type, 0);
@@ -2605,7 +2843,7 @@ static bool sends_at(uint8_t type, unsigned n, const uint64_t *dt)
         ok = same_msg(a, b) && LOG[b].t == LOG[a].t + dt[k];
     }
     if (!ok) {
-        printf("  0x%02X émis %u fois :", type, n_sent(2, type));
+        printf("  0x%02X sent %u times:", type, n_sent(2, type));
         for (unsigned k = 0; nth(A_SEND, 2, type, k) >= 0; k++)
             printf(" +%llu µs", (unsigned long long)(LOG[nth(A_SEND, 2, type, k)].t - LOG[a].t));
         printf("\n");
@@ -2613,15 +2851,18 @@ static bool sends_at(uint8_t type, unsigned n, const uint64_t *dt)
     return ok;
 }
 
-/* La ligne `line` du journal, exactement. */
+/* Line `line` of the journal, exactly. */
 static bool jline(const char *line)
 {
     for (size_t i = 0; i < n_jl && i < sizeof JL / sizeof JL[0]; i++)
         if (!strcmp(JL[i], line)) return true;
-    printf("  absente du journal : « %s »\n", line);
+    printf("  missing from the log: '%s'\n", line);
     return false;
 }
 
+/* Init resends: the reply to the 0x07 lost and the reply to the 0x08 received bad are each resent at their deadline
+ * (300 ms and 400 ms), the error kept in the journal, every other request sent once; the init completes, READY with
+ * the identity; the journal states each resend and its cause, and no give-up. */
 static void t_resend_init(void)
 {
     static const uint8_t once[] = {0x01, 0x3F, 0x0B, 0x09, 0x0D, 0x10, 0x0A};
@@ -2629,7 +2870,7 @@ static void t_resend_init(void)
     long b07, b08;
     bsk_status_t s;
     char l[80];
-    printf("renvois de l'init : la réponse au 0x07 perdue, celle au 0x08 reçue fausse ; renvoyés à leur échéance, init complète\n");
+    printf("init resends: the reply to the 0x07 lost, the one to the 0x08 received bad; resent at their deadline, init complete\n");
     bench();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
@@ -2640,34 +2881,34 @@ static void t_resend_init(void)
     jdrain();
     s = status();
     CHECK(r07->hit == 1 && sends_at(0x07, 2, (const uint64_t[]){0, 300 * MS}),
-          "0x07 : sa réponse perdue, le même 0x07 renvoyé à son échéance (300 ms), une fois");
+          "0x07: its reply lost, the same 0x07 resent at its deadline (300 ms), once");
     b08 = nth(A_SEND, 2, 0x08, 1);
     CHECK(r08->hit == 1 && b08 >= 0 && sends_at(0x08, 2, (const uint64_t[]){0, 400 * MS}) && LOG[b08].t > r08->t_hit,
-          "0x08 : sa réponse reçue fausse, l'erreur ne coûte que la trame : le même 0x08 renvoyé à son échéance (400 ms), une "
-          "fois");
-    CHECK(jfind(0, "* rx ", " err=framing") >= 0, "l'erreur de réception reste au journal : « * rx <t> err=framing »");
-    for (size_t k = 0; k < sizeof once; k++) CHECK(n_sent(2, once[k]) == 1, "0x%02X émis une fois", once[k]);
+          "0x08: its reply received bad, the error costs only the frame: the same 0x08 resent at its deadline (400 ms), "
+          "once");
+    CHECK(jfind(0, "* rx ", " err=framing") >= 0, "the reception error stays in the log: '* rx <t> err=framing'");
+    for (size_t k = 0; k < sizeof once; k++) CHECK(n_sent(2, once[k]) == 1, "0x%02X sent once", once[k]);
     CHECK(s.session_state == SESSION_READY && s.lens_id_product == 8 && !strcmp(s.lens_name, "SAMYANG AF 135mm F1.8") &&
               (s.capabilities & CAP_APERTURE) && entered(SESSION_RECOVERING, 0) == 0,
-          "READY sans reprise : l'identité, le nom et la plage d'ouverture publiés");
+          "READY without resume: the identity, the name and the aperture range published");
     b07 = nth(A_SEND, 2, 0x07, 1);
     snprintf(l, sizeof l, "* resend %llu msg=07 n=2 why=timeout", (unsigned long long)(b07 >= 0 ? LOG[b07].t / 1000 : 0));
-    CHECK(jline(l), "journal : le renvoi du 0x07, sa cause l'échéance");
+    CHECK(jline(l), "log: the resend of the 0x07, its cause the deadline");
     snprintf(l, sizeof l, "* resend %llu msg=08 n=2 why=timeout", (unsigned long long)(b08 >= 0 ? LOG[b08].t / 1000 : 0));
-    CHECK(jline(l), "journal : le renvoi du 0x08, sa cause l'échéance");
-    CHECK(jfind(0, "* resend ", "giveup") < 0, "aucun abandon");
+    CHECK(jline(l), "log: the resend of the 0x08, its cause the deadline");
+    CHECK(jfind(0, "* resend ", "giveup") < 0, "no give-up");
 }
 
-/* Trois échecs : l'abandon, chaque requête selon sa règle (le 0x07 toléré, le 0x0B exigé). */
+/* Three failures: giving up, each request according to its rule (the 0x07 tolerated, the 0x0B required). */
 static void t_resend_init_3(void)
 {
     rule_t *r;
     bsk_status_t s;
     char l[80];
     long c;
-    printf("renvois de l'init : trois réponses perdues ou fausses, la conduite d'avant\n");
+    printf("init resends: three replies lost or bad, the previous behavior\n");
 
-    bench();                                        /* 0x07 : toléré, l'init continue sans identité */
+    bench();                                        /* 0x07: tolerated, the init goes on without identity */
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
     r = lose(false, 0x07, 3, PHY_SIM_LOSE);
@@ -2676,52 +2917,52 @@ static void t_resend_init_3(void)
     jdrain();
     s = status();
     CHECK(r->hit == 3 && sends_at(0x07, 3, (const uint64_t[]){0, 300 * MS, 600 * MS}),
-          "0x07 sans réponse : trois envois, chacun à l'échéance du précédent");
+          "0x07 without reply: three sends, each at the deadline of the previous one");
     c = nth(A_SEND, 2, 0x07, 2);
     CHECK(c >= 0 && nth(A_SEND, 2, 0x3F, 0) >= 0 && LOG[nth(A_SEND, 2, 0x3F, 0)].t == LOG[c].t + 300 * MS,
-          "… puis le 0x3F, à l'échéance du troisième");
+          "… then the 0x3F, at the deadline of the third");
     CHECK(s.session_state == SESSION_READY && s.lens_id_product == 0 && !strcmp(s.lens_name, "SAMYANG AF 135mm F1.8"),
-          "READY, sans identité du 0x07 (toléré, std.c:334-335), reconnu par son nom");
+          "READY, without identity from the 0x07 (tolerated, std.c:334-335), recognized by its name");
     snprintf(l, sizeof l, "* resend %llu msg=07 giveup why=timeout", (unsigned long long)(c >= 0 ? (LOG[c].t + 300 * MS) / 1000 : 0));
-    CHECK(jline(l), "journal : l'abandon du 0x07, à l'échéance du troisième envoi");
+    CHECK(jline(l), "log: the give-up of the 0x07, at the deadline of the third send");
 
-    bench();                                        /* 0x0B : exigé, la séquence s'arrête (init_end) */
+    bench();                                        /* 0x0B: required, the sequence stops (init_end) */
     r = lose(false, 0x0B, 3, PHY_SIM_GARBLE);
     mount();
     run_for(8000 * MS);
     c = nth(A_SEND, 2, 0x0B, 2);
     CHECK(r->hit == 3 && c >= 0 && n_sent(2, 0x0B) == 4 && nth(A_SEND, 2, 0x09, 0) > nth(A_SEND, 2, 0x01, 1) &&
               nth(A_SEND, 2, 0x01, 1) > c,
-          "0x0B faux trois fois : trois envois, puis plus aucune requête d'init de cette session");
+          "0x0B bad three times: three sends, then no more init request in this session");
     {
-        uint64_t te = c >= 0 ? LOG[c].t + 300 * MS : 0;   /* l'échéance du troisième envoi (init_ms) */
+        uint64_t te = c >= 0 ? LOG[c].t + 300 * MS : 0;   /* the deadline of the third send (init_ms) */
         CHECK(c >= 0 && LOG[c].t - LOG[nth(A_SEND, 2, 0x0B, 0)].t == 600 * MS && r->t_hit < te &&
                   count_sent(0, te, 0x03) == 0 && count_sent(te, te + 17 * MS, 0x03) >= 1,
-              "chaque envoi à l'échéance du précédent (300 ms), la boucle lancée à l'échéance du troisième (init_end), pas à "
-              "sa réponse fausse");
-        /* le 135 n'ouvre son flux qu'au 0x0A (samyang.md § 2.3) : aucun 0x05, non servi, compté */
+              "each send at the deadline of the previous one (300 ms), the loop started at the deadline of the third (init_end), not on "
+              "its bad reply");
+        /* the 135 opens its stream only at the 0x0A (samyang.md § 2.3): no 0x05, not served, counted */
         CHECK(entered(SESSION_RECOVERING, 0) == te + 500 * MS + 300 * MS && entered(SESSION_READY, 0) > 0 &&
                   status().session_state == SESSION_READY,
-              "… sans flux, non servi : RECOVERING (500 + 300 ms), puis la reprise, init complète, READY");
+              "… without flow, not served: RECOVERING (500 + 300 ms), then the resume, init complete, READY");
     }
 }
 
-/* Le 0x0A et le 0x10 jamais renvoyés : leur réponse perdue, chacun finit à son échéance. */
+/* The 0x0A and the 0x10 never resent: their response lost, each ends at its deadline. */
 static void t_resend_never(void)
 {
     rule_t *r;
     long i;
-    printf("renvois de l'init : ni le 0x0A ni le 0x10, leur réponse perdue\n");
+    printf("init resends: neither the 0x0A nor the 0x10, their reply lost\n");
 
     bench();
     r = lose(false, 0x0A, 1, PHY_SIM_LOSE);
     mount();
     run_for(15000 * MS);
-    CHECK(r->hit == 1 && n_sent(2, 0x0A) == 1, "0x0A : sa réponse perdue, jamais renvoyé");
+    CHECK(r->hit == 1 && n_sent(2, 0x0A) == 1, "0x0A: its reply lost, never resent");
     i = find(0, A_SEND, 1, 0x1C);
     CHECK(i >= 0 && LOG[i].t == LOG[nth(A_SEND, 2, 0x0A, 0)].t + 400 * MS && nth(A_SEND, 2, 0x10, 1) >= 0 &&
               LOG[nth(A_SEND, 2, 0x10, 1)].frame.msg[1] == 0x08 && status().session_state == SESSION_READY,
-          "… init non faite : à son échéance, homing du pilote (0x1C, 0x10 08), READY");
+          "… init not done: at its deadline, the driver's homing (0x1C, 0x10 08), READY");
 
     bench();
     r = lose(false, 0x10, 1, PHY_SIM_LOSE);
@@ -2730,16 +2971,16 @@ static void t_resend_never(void)
     i = nth(A_SEND, 2, 0x10, 0);
     CHECK(r->hit == 1 && i >= 0 && LOG[i].frame.msg[1] == 0x1F && nth(A_SEND, 2, 0x01, 1) >= 0 &&
               count_sent(0, LOG[nth(A_SEND, 2, 0x01, 1)].t, 0x10) == 1 && count_sent(0, LOG[nth(A_SEND, 2, 0x01, 1)].t, 0x0A) == 0,
-          "0x10 1F : sa réponse perdue, jamais renvoyé, pas de 0x0A");
-    /* à son échéance, 8 s, init_end ; le 135 n'ouvre son flux qu'au 0x0A : non servi, compté, la reprise */
+          "0x10 1F: its reply lost, never resent, no 0x0A");
+    /* at its deadline, 8 s, init_end; the 135 opens its stream only at the 0x0A: not served, counted, the recovery */
     CHECK(i >= 0 && entered(SESSION_RECOVERING, 0) == LOG[i].t + 8000 * MS + 500 * MS + 300 * MS &&
               status().session_state == SESSION_READY,
-          "… à son échéance (8 s), init_end, non servi (500 + 300 ms), RECOVERING, puis la reprise, READY");
+          "… at its deadline (8 s), init_end, not served (500 + 300 ms), RECOVERING, then the resume, READY");
 }
 
-/* ─────────────────────────── le renvoi du goto ─────────────────────────── */
+/* ─────────────────────────── the goto resend ─────────────────────────── */
 
-/* L'entrée de la k-ième trame 0x04 qui porte un 0x1D, depuis l'entrée `from` du journal du fil ; -1 sinon. */
+/* The entry of the k-th 0x04 frame that carries a 0x1D, since entry `from` of the wire journal; -1 otherwise. */
 static long nth_1d(size_t from, unsigned k)
 {
     for (size_t i = from; i < n_log && i < LOG_CAP; i++)
@@ -2749,7 +2990,7 @@ static long nth_1d(size_t from, unsigned k)
     return -1;
 }
 
-/* Le 0x04 de la première paire émise à `t` ou après, depuis l'entrée `from` ; -1 sinon. */
+/* The 0x04 of the first pair sent at `t` or later, since entry `from`; -1 otherwise. */
 static long pair_at(size_t from, uint64_t t)
 {
     for (size_t i = from; i < n_log && i < LOG_CAP; i++)
@@ -2759,6 +3000,9 @@ static long pair_at(size_t from, uint64_t t)
 
 static bool same_1d(long a, long b) { return a >= 0 && b >= 0 && !memcmp(LOG[a].frame.msg + 14, LOG[b].frame.msg + 14, 5); }
 
+/* A lost 0x1D is resent as is at 1 s, on the 0x04 of the pair due then, and the goto arrives; three lost, the third
+ * send at 2 s, the goto ends ACK_FAILED E_STALL and MOTION STALLED at 3 s. Each resend and the give-up are in the
+ * journal. */
 static void t_resend_goto(void)
 {
     rule_t *r;
@@ -2767,7 +3011,7 @@ static void t_resend_goto(void)
     uint32_t q;
     long a, b, c;
     char l[80];
-    printf("goto : le 0x1D perdu, renvoyé à 1 s, arrivée ; trois perdus, STALLED à 3 s\n");
+    printf("goto: the 0x1D lost, resent at 1 s, arrival; three lost, STALLED at 3 s\n");
     ready();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
@@ -2783,14 +3027,14 @@ static void t_resend_goto(void)
     b = nth_1d(from, 1);
     CHECK(r->hit == 1 && a >= 0 && a == pair_at(from, t0) && b >= 0 && b == pair_at(from, t0 + 1000 * MS) && same_1d(a, b) &&
               nth_1d(from, 2) < 0,
-          "le 0x1D perdu : le même, sur la première paire après 1 s sans démarrage ni accusé, une fois");
+          "the 0x1D lost: the same, on the first pair after 1 s without start or ack, once");
     CHECK(b >= 0 && (LOG[b - 1].frame.msg[0] == 0x03 && (LOG[b - 1].frame.msg[13] & 0x10)) && count_af(from) == 60,
-          "le bit AF tenu 30 paires à chaque envoi, comme au premier (%zu)", count_af(from));
+          "the AF bit held 30 pairs at each send, as at the first (%zu)", count_af(from));
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && motion_seq(m0, MV_FULL, 4) && status().focus_position == 20000 &&
               l135_position(&L) == 20000,
-          "puis l'arrivée : COMMANDED, MOVING, SETTLING, ARRIVED, en 20000");
+          "then the arrival: COMMANDED, MOVING, SETTLING, ARRIVED, at 20000");
     snprintf(l, sizeof l, "* resend %llu msg=1D n=2 why=timeout", (unsigned long long)((t0 + 1000 * MS) / 1000));
-    CHECK(jline(l), "journal : le renvoi du 0x1D, à 1 s");
+    CHECK(jline(l), "log: the resend of the 0x1D, at 1 s");
 
     ready();
     bsk_journal_init(phy_sim_now);
@@ -2806,22 +3050,22 @@ static void t_resend_goto(void)
     c = nth_1d(from, 2);
     CHECK(r->hit == 3 && nth_1d(from, 1) == pair_at(from, t0 + 1000 * MS) && c >= 0 && c == pair_at(from, t0 + 2000 * MS) &&
               nth_1d(from, 3) < 0,
-          "trois 0x1D perdus : trois envois, à 0, 1 et 2 s, pas un quatrième");
+          "three 0x1D lost: three sends, at 0, 1 and 2 s, not a fourth");
     CHECK(accepted_then(q, ACK_FAILED, E_STALL, &tf) && tf == t0 + 3000 * MS && mv_entered(MOTION_STALLED, t0) == t0 + 3000 * MS &&
               status().session_state == SESSION_READY && l135_position(&L) == 16384,
-          "STALLED, ACK_FAILED E_STALL, à 3 s exactement : la fin de la troisième fenêtre ; READY ; l'objectif n'a pas bougé");
+          "STALLED, ACK_FAILED E_STALL, at exactly 3 s: the end of the third window; READY; the lens has not moved");
     snprintf(l, sizeof l, "* resend %llu msg=1D giveup why=timeout", (unsigned long long)((t0 + 3000 * MS) / 1000));
-    CHECK(jline(l), "journal : l'abandon du 0x1D, à 3 s");
+    CHECK(jline(l), "log: the give-up of the 0x1D, at 3 s");
 }
 
-/* Un 0x1D reçu n'est jamais renvoyé : le 135 démarre, ou l'accuse (1D 00 pour une cible égale à sa position,
- * samyang.md § 4.3), bien avant 1 s. Un renvoi l'évincerait et recevrait 1D 00 : une fausse arrivée. */
+/* A received 0x1D is never resent: the 135 starts, or acknowledges it (1D 00 for a target equal to its position,
+ * samyang.md § 4.3), well before 1 s. A resend would evict it and receive 1D 00: a false arrival. */
 static void t_resend_goto_none(void)
 {
     static const uint8_t mv_settle[] = {MOTION_COMMANDED, MOTION_SETTLING, MOTION_ARRIVED};
     size_t from, m0;
     uint32_t q;
-    printf("goto : un 0x1D reçu n'est jamais renvoyé, une cible égale à la position comprise\n");
+    printf("goto: a received 0x1D is never resent, a target equal to the position included\n");
     ready();
     from = n_log;
     m0 = n_mchg;
@@ -2829,19 +3073,19 @@ static void t_resend_goto_none(void)
     run_for(5000 * MS);
     CHECK(nth_1d(from, 0) >= 0 && nth_1d(from, 1) < 0 && accepted_then(q, ACK_COMPLETED, E_OK, NULL) &&
               motion_seq(m0, MV_FULL, 4),
-          "un goto : un seul 0x1D, ARRIVED");
+          "a goto: a single 0x1D, ARRIVED");
     from = n_log;
     m0 = n_mchg;
     q = cmd(CMD_FOCUS_GOTO, 20000);
     run_for(5000 * MS);
     CHECK(nth_1d(from, 0) >= 0 && nth_1d(from, 1) < 0 && accepted_then(q, ACK_COMPLETED, E_OK, NULL) &&
               motion_seq(m0, mv_settle, 3),
-          "la cible égale à la position : un seul 0x1D, accusé 1D 00, SETTLING, ARRIVED");
+          "the target equal to the position: a single 0x1D, ack 1D 00, SETTLING, ARRIVED");
 }
 
-/* ─────────────────────────── la surveillance de l'arrêt ─────────────────────────── */
+/* ─────────────────────────── the stop watch ─────────────────────────── */
 
-/* L'entrée du k-ième 0x1C émis depuis `from` ; -1 sinon. */
+/* The entry of the k-th 0x1C sent since `from`; -1 otherwise. */
 static long nth_1c(size_t from, unsigned k)
 {
     for (size_t i = from; i < n_log && i < LOG_CAP; i++)
@@ -2849,7 +3093,7 @@ static long nth_1c(size_t from, unsigned k)
     return -1;
 }
 
-/* Un 0x06 reçu depuis `from` que suit l'accusé `a v` (samyang.md § 4.4). */
+/* A 0x06 received since `from` followed by the ack `a v` (samyang.md § 4.4). */
 static long ack_rx(size_t from, uint8_t a, uint8_t v)
 {
     for (size_t i = from; i < n_log && i < LOG_CAP; i++) {
@@ -2861,7 +3105,7 @@ static long ack_rx(size_t from, uint8_t a, uint8_t v)
     return -1;
 }
 
-/* READY, un goto de 16384 à 30700 (1,45 s de mouvement), en mouvement depuis 50 ms. */
+/* READY, a goto from 16384 to 30700 (1.45 s of motion), moving for 50 ms. */
 static void moving_30700(void)
 {
     ready();
@@ -2870,9 +3114,9 @@ static void moving_30700(void)
     run_for(50 * MS);
 }
 
-/* q pendant un goto : le 0x1C perdu, ni accusé ni immobilité à 1,5 s (le 135 roule jusqu'à 30700, arrivé à 1,45 s du départ,
- * immobile 300 ms plus tard), le même 0x1C, puis l'arrêt accusé, 1C 00 ; reçu : 1C 00, jamais renvoyé ; q à l'arrêt, son
- * accusé perdu : l'immobilité éteint la surveillance, jamais renvoyé ; la session quittée l'oublie. */
+/* q during a goto: the 0x1C lost, neither ack nor stillness at 1.5 s (the 135 rolls on to 30700, arrived 1.45 s after
+ * the start, still 300 ms later), the same 0x1C, then the stop acknowledged, 1C 00; received: 1C 00, never resent; q
+ * when stopped, its ack lost: stillness ends the watch, never resent; leaving the session forgets it. */
 static void t_resend_stop(void)
 {
     rule_t *r;
@@ -2881,7 +3125,7 @@ static void t_resend_stop(void)
     uint32_t q;
     long b;
     char l[80];
-    printf("q : le 0x1C perdu, renvoyé à 1,5 s, 1C 00 ; reçu : jamais ; l'accusé perdu, immobile : jamais\n");
+    printf("q: the 0x1C lost, resent at 1.5 s, 1C 00; received: never; the ack lost, motionless: never\n");
     moving_30700();
     bsk_journal_init(phy_sim_now);
     bsk_journal_set(true, false);
@@ -2895,18 +3139,18 @@ static void t_resend_stop(void)
     b = nth_1c(from, 1);
     CHECK(r->hit == 1 && nth_1c(from, 0) >= 0 && LOG[nth_1c(from, 0)].t == tq && b >= 0 && LOG[b].t == tq + 1500 * MS &&
               nth_1c(from, 2) < 0,
-          "le 0x1C perdu : le même à 1,5 s exactement, une fois");
+          "the 0x1C lost: the same at exactly 1.5 s, once");
     CHECK(b >= 0 && ack_rx((size_t)b, 0x1C, 0x00) >= 0 && accepted_then(q, ACK_COMPLETED, E_OK, NULL),
-          "puis l'arrêt accusé, 1C 00 ; q : ACK_COMPLETED");
+          "then the stop acked, 1C 00; q: ACK_COMPLETED");
     snprintf(l, sizeof l, "* resend %llu msg=1C n=2 why=timeout", (unsigned long long)((tq + 1500 * MS) / 1000));
-    CHECK(jline(l), "journal : le renvoi du 0x1C, à 1,5 s");
+    CHECK(jline(l), "log: the resend of the 0x1C, at 1.5 s");
 
     moving_30700();
     from = n_log;
     (void)cmd(CMD_FOCUS_STOP, 0);
     run_for(6000 * MS);
     CHECK(nth_1c(from, 0) >= 0 && nth_1c(from, 1) < 0 && ack_rx(from, 0x1C, 0x00) >= 0 && l135_position(&L) < 30700,
-          "le 0x1C reçu : 1C 00, arrêté en route, jamais renvoyé");
+          "the 0x1C received: 1C 00, stopped on the way, never resent");
 
     ready();
     r = lose(false, 0x1C, 1, PHY_SIM_LOSE);
@@ -2914,9 +3158,9 @@ static void t_resend_stop(void)
     (void)cmd(CMD_FOCUS_STOP, 0);
     run_for(6000 * MS);
     CHECK(r->hit == 1 && nth_1c(from, 0) >= 0 && nth_1c(from, 1) < 0 && ack_rx(from, 0x1C, 0x00) < 0,
-          "à l'arrêt, son accusé 1C 00 perdu : l'immobilité suffit, jamais renvoyé");
+          "at the stop, its ack 1C 00 lost: stillness is enough, never resent");
 
-    moving_30700();                                 /* la session quittée : la surveillance oubliée avec elle */
+    moving_30700();                                 /* the session left: the watch forgotten with it */
     r = lose(true, 0x1C, 1, PHY_SIM_LOSE);
     from = n_log;
     (void)cmd(CMD_FOCUS_STOP, 0);
@@ -2925,21 +3169,20 @@ static void t_resend_stop(void)
     run_for(5000 * MS);
     CHECK(r->hit == 1 && entered(SESSION_POWERING, T0 + 1) > 0 && status().session_state == SESSION_READY &&
               nth_1c(from, 1) < 0,
-          "le 0x1C perdu, puis une nouvelle session (CMD_ATTACH) : jamais renvoyé");
+          "the 0x1C lost, then a new session (CMD_ATTACH): never resent");
 }
 
-/* ─────────────────────────── perte, reprise, faute ─────────────────────────── */
+/* ─────────────────────────── loss, recovery, fault ─────────────────────────── */
 
-/* Le critère de sortie de la phase 2 (spec § 13), en simulation : un objectif en mouvement vers une cible, une marque rangée,
- * perd l'alimentation. Le faux 135 READY en 16384 ; un goto à 20000, la marque posée là (CMD_SET_MARK, ici : 20000, sens
- * croissant, la valeur 0x14E20) ; un goto à 28000, et l'alimentation coupée en plein mouvement (l135_power) : il se tait. La
- * perte 2 s après sa dernière télémétrie (plus 1 µs, on_frame), le goto en vol fini ACK_FAILED E_LOST à cet instant ;
- * l'alimentation revient 1 s après (un choix du test : une coupure brève, l'objectif rallumé pendant l'attente de la reprise) ;
- * POWERING 3 s après la perte, la poignée de main, l'init d'un objectif froid (son homing le ramène en 16384), puis RESTORING :
- * une reprise vise la cible du goto qui était en vol, 28000, pas la marque (décision de l'humain du 2026-10-22, ticket
- * #674) ; arrivée en croissant (de 20000 vers 28000), au-dessus de 16384 : du bon côté, un seul goto, 28000 ; READY en
- * 28000, la marque intacte. Rien d'autre n'est écrit dans le magasin que la marque posée. L'essai au banc reste à faire par
- * l'humain. */
+/* A lens moving towards a target, with a mark stored, loses power. The fake 135 READY at 16384; a goto to 20000, the
+ * mark set there (CMD_SET_MARK, here: 20000, direction increasing, the value 0x14E20); a goto to 28000, and the power
+ * cut in mid-motion (l135_power): it goes silent. The loss 2 s after its last telemetry (plus 1 µs, on_frame), the goto
+ * in flight ended ACK_FAILED E_LOST at that instant; power comes back 1 s later (a choice of the test: a brief cut, the
+ * lens powered back on while waiting for the recovery); POWERING 3 s after the loss, the handshake, the init of a cold
+ * lens (its homing brings it back to 16384), then RESTORING: a recovery aims at the target of the goto that was in
+ * flight, 28000, not the mark (by design); arrival increasing (from 20000 towards 28000), above 16384: on the right
+ * side, a single goto, 28000; READY at 28000, the mark intact. Nothing other than the mark set is written to the
+ * store. */
 static void t_power_loss_restore(void)
 {
     uint16_t t[4] = {0};
@@ -2947,65 +3190,65 @@ static void t_power_loss_restore(void)
     uint64_t toff, tl, tr, tf = 0, ton;
     size_t from, n, k;
     bool home = false;
-    printf("perte d'alimentation en plein goto, une marque rangée : perte, reprise, init, RESTORING, la cible du goto (§ 13)\n");
+    printf("power loss in the middle of a goto, a stored mark: loss, resume, init, RESTORING, the goto's target (§ 13)\n");
     ready();
     g = cmd(CMD_FOCUS_GOTO, 20000);
     run_for(3000 * MS);
-    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 20000, "en 20000");
+    CHECK(accepted_then(g, ACK_COMPLETED, E_OK, NULL) && status().focus_position == 20000, "at 20000");
     mk = cmd(CMD_SET_MARK, BSK_MARK_HERE);
     run_for(100 * MS);
     CHECK(accepted_then(mk, ACK_COMPLETED, E_OK, NULL) && store_sim_peek(KEY135, &v) && v == 0x14E20 && g_store_sim.writes == 1,
-          "la marque rangée sous " KEY135 " : 20000, croissant, 0x14E20 (0x%X)", v);
+          "the mark stored under " KEY135 ": 20000, increasing, 0x14E20 (0x%X)", v);
     g = cmd(CMD_FOCUS_GOTO, 28000);
     while (status().motion_state != MOTION_MOVING && phy_sim_now() < T0 + 20000 * MS) run_for(1 * MS);
     run_for(100 * MS);
     CHECK(status().motion_state == MOTION_MOVING && l135_position(&L) > 20000 && l135_position(&L) < 28000,
-          "en mouvement vers 28000 (%ld)", (long)l135_position(&L));
+          "moving towards 28000 (%ld)", (long)l135_position(&L));
     toff = phy_sim_now();
     l135_power(&L, toff, false);
     while (status().session_state != SESSION_RECOVERING && phy_sim_now() < toff + 5000 * MS) run_for(1 * MS);
     tl = last_telemetry();
     tr = entered(SESSION_RECOVERING, toff);
-    CHECK(tl <= toff && tr == tl + 2000 * MS + 1, "la perte : RECOVERING 2 s après la dernière télémétrie (%lld µs)",
+    CHECK(tl <= toff && tr == tl + 2000 * MS + 1, "the loss: RECOVERING 2 s after the last telemetry (%lld µs)",
           (long long)(tr - tl));
     CHECK(accepted_then(g, ACK_FAILED, E_LOST, &tf) && tf == tr && status().motion_state == MOTION_IDLE,
-          "le goto en vol : ACK_FAILED, E_LOST, à l'entrée en RECOVERING ; le mouvement oublié");
+          "the goto in flight: ACK_FAILED, E_LOST, on entering RECOVERING; the motion forgotten");
     ton = tr + 1000 * MS;
     run_to(ton);
     from = n_log;
     l135_power(&L, ton, true);
     run_for(15000 * MS);
-    CHECK(entered(SESSION_POWERING, tr) == tr + 3000 * MS, "la reprise : POWERING 3 s après la perte");
+    CHECK(entered(SESSION_POWERING, tr) == tr + 3000 * MS, "the resume: POWERING 3 s after the loss");
     for (k = 0; k < n_chg && chg[k].t < tr; k++) {}
     CHECK(n_chg == k + 5 && chg[k].state == SESSION_RECOVERING && chg[k + 1].state == SESSION_POWERING &&
               chg[k + 2].state == SESSION_IDENTIFYING && chg[k + 3].state == SESSION_RESTORING && chg[k + 4].state == SESSION_READY,
-          "RECOVERING, POWERING, IDENTIFYING, RESTORING, READY, et rien d'autre (%zu changements)", n_chg - k);
+          "RECOVERING, POWERING, IDENTIFYING, RESTORING, READY, and nothing else (%zu changes)", n_chg - k);
     CHECK(find(from, A_SEND, 2, 0x01) >= 0 && find((size_t)find(from, A_SEND, 2, 0x01), A_RX, 0, 0x01) >= 0 &&
               find(from, A_SEND, 2, 0x0A) >= 0,
-          "une nouvelle init : le 0x01 répondu, jusqu'au 0x0A");
+          "a new init: the 0x01 answered, up to the 0x0A");
     for (long i = find(from, A_RX, 0, 0x06); i >= 0 && !home; i = find((size_t)i + 1, A_RX, 0, 0x06))
         home = (LOG[i].frame.msg[3] | LOG[i].frame.msg[4] << 8) == 16384;
-    CHECK(home, "l'init de la reprise l'a ramené en 16384");
+    CHECK(home, "the resume's init brought it back to 16384");
     n = targets_1d(from, t, 4);
-    CHECK(n == 1 && t[0] == 28000, "RESTORING : un 0x1D, 28000, la cible du goto perdu, du bon côté (%zu : %u)", n, t[0]);
+    CHECK(n == 1 && t[0] == 28000, "RESTORING: one 0x1D, 28000, the target of the lost goto, from the right side (%zu: %u)", n, t[0]);
     CHECK(status().session_state == SESSION_READY && status().motion_state == MOTION_ARRIVED && status().position_valid &&
               status().focus_position == 28000 && l135_position(&L) == 28000 && status().mark_valid &&
               status().mark_position == 20000 && status().last_error == E_OK,
-          "READY en 28000, ARRIVED (%ld), la marque intacte en 20000", (long)status().focus_position);
-    CHECK(g_store_sim.writes == 1 && n_acks == 6, "rien d'écrit de plus dans le magasin (la marque ne s'écrit que sur un geste), aucun accusé de plus (%zu)", n_acks);
-    CHECK(!any_40() && lens_clean() && bsk_bench_refused() == refused0, "ni 0x40, ni refus, ni hors modèle");
+          "READY at 28000, ARRIVED (%ld), the mark intact at 20000", (long)status().focus_position);
+    CHECK(g_store_sim.writes == 1 && n_acks == 6, "nothing more written to the store (the mark is written only on a gesture), no more ack (%zu)", n_acks);
+    CHECK(!any_40() && lens_clean() && bsk_bench_refused() == refused0, "no 0x40, no refusal, nothing off-model");
 }
 
-/* Les commandes de sortie en RECOVERING (spec § 3.1) : CMD_DETACH refusé, E_BUSY, comme pendant un
- * démarrage ; CMD_CLEAR_FAULT sans effet hors FAULT ; CMD_ATTACH, POWERING tout de suite, le compteur à zéro. Le
- * faux 135 muet : chaque essai échoue (six 0x01, le reset soft). Trois échecs comptés, la troisième reprise : CMD_ATTACH y repart
- * avec un compteur à zéro, quatre essais (24 0x01) avant le FAULT, là où le compteur gardé n'en laisserait qu'un (6). */
+/* The exit commands in RECOVERING: CMD_DETACH refused, E_BUSY, as during a startup; CMD_CLEAR_FAULT without effect
+ * outside FAULT; CMD_ATTACH, POWERING at once, the counter at zero. The fake 135 silent: each attempt fails (six 0x01,
+ * the soft reset). Three failures counted, the third recovery: CMD_ATTACH restarts there with a counter at zero, four
+ * attempts (24 0x01) before the FAULT, where a kept counter would leave only one (6). */
 static void t_recovering_cmds(void)
 {
     uint32_t q;
     uint64_t tr, tc;
     size_t nr = 0, from;
-    printf("RECOVERING : CMD_DETACH refusé, CMD_CLEAR_FAULT sans effet, CMD_ATTACH POWERING et compteur à zéro\n");
+    printf("RECOVERING: CMD_DETACH refused, CMD_CLEAR_FAULT without effect, CMD_ATTACH POWERING and counter at zero\n");
     bench();
     L.f.silent = true;
     mount();
@@ -3014,43 +3257,43 @@ static void t_recovering_cmds(void)
     run_for(1000 * MS);
     from = n_log;
     q = cmd(CMD_DETACH, 0);
-    CHECK(rejected(q, E_BUSY) && status().session_state == SESSION_RECOVERING, "CMD_DETACH en RECOVERING : E_BUSY, toujours RECOVERING");
+    CHECK(rejected(q, E_BUSY) && status().session_state == SESSION_RECOVERING, "CMD_DETACH in RECOVERING: E_BUSY, still RECOVERING");
     q = cmd(CMD_CLEAR_FAULT, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_RECOVERING,
-          "CMD_CLEAR_FAULT en RECOVERING : ACK_COMPLETED, toujours RECOVERING");
-    CHECK(quiet_from(from), "ni l'une ni l'autre ne fait rien sur le fil");
+          "CMD_CLEAR_FAULT in RECOVERING: ACK_COMPLETED, still RECOVERING");
+    CHECK(quiet_from(from), "neither one does anything on the wire");
     run_for(2500 * MS);
     CHECK(tr != 0 && entered(SESSION_OFF, tr) == 0 && entered(SESSION_POWERING, tr) == tr + 3000 * MS,
-          "la reprise suit son cours : POWERING 3 s après RECOVERING, jamais OFF");
+          "the resume runs its course: POWERING 3 s after RECOVERING, never OFF");
     while (phy_sim_now() < T0 + 30000 * MS) {
         nr = 0;
         for (size_t k = 0; k < n_chg; k++) nr += chg[k].state == SESSION_RECOVERING;
         if (nr == 3 && status().session_state == SESSION_RECOVERING) break;
         run_for(1 * MS);
     }
-    CHECK(nr == 3 && status().session_state == SESSION_RECOVERING, "trois échecs comptés : la troisième reprise");
+    CHECK(nr == 3 && status().session_state == SESSION_RECOVERING, "three failures counted: the third resume");
     tc = phy_sim_now();
     q = cmd(CMD_ATTACH, 0);
     CHECK(accepted_then(q, ACK_COMPLETED, E_OK, NULL) && status().session_state == SESSION_POWERING &&
               entered(SESSION_POWERING, tc) == tc,
-          "CMD_ATTACH en RECOVERING : POWERING tout de suite, ACK_COMPLETED");
-    CHECK(tries_to_fault() == 24, "compteur à zéro : quatre essais de six 0x01 avant le FAULT");
+          "CMD_ATTACH in RECOVERING: POWERING at once, ACK_COMPLETED");
+    CHECK(tries_to_fault() == 24, "counter at zero: four tries of six 0x01 before the FAULT");
 }
 
-/* Le bouton du fût hors de READY (un appui commencé hors de READY est oublié, toute sortie de READY oublie l'appui avec
- * la session). Le faux 135 publie son bouton dans chaque 0x05 (lens135.c,
- * offset 64 bit 3) ; resté alimenté, en flux (t_powered), ses 0x05 sont lus dès la boucle lancée avec le 0x10 de l'init
- * (IDENTIFYING). (1) Né et relâché en IDENTIFYING, pendant le 0x10 de l'init : une ligne `* btn … result=ignore
- * why=identifying`, ni marque ni goto. (2) Né en READY, puis CMD_ATTACH
- * (READY -> POWERING) ; le bouton tenu, relâché dans le READY de la session suivante, 3 s après l'appui : l'appui de la session
- * quittée est oublié, celui que la session suivante voit naît à son premier 0x05, en IDENTIFYING, et il est ignoré ; un appui
- * né en READY et relâché 3 s après poserait la marque (appui long). */
+/* The barrel button outside READY (a press begun outside READY is forgotten, any exit from READY forgets the press
+ * along with the session). The fake 135 publishes its button in each 0x05 (lens135.c, offset 64 bit 3); left
+ * powered, streaming (t_powered), its 0x05 are read as soon as the loop starts with the init's 0x10 (IDENTIFYING).
+ * (1) Born and released in IDENTIFYING, during the init's 0x10: a `* btn … result=ignore why=identifying` line,
+ * neither mark nor goto. (2) Born in READY, then CMD_ATTACH (READY -> POWERING); the button held, released in the
+ * READY of the next session, 3 s after the press: the press of the session left is forgotten, the one the next
+ * session sees is born at its first 0x05, in IDENTIFYING, and it is ignored; a press born in READY and released 3 s
+ * later would set the mark (long press). */
 static void t_button_outside(void)
 {
     long i10;
     uint64_t tp;
     bool ok_ready;
-    printf("bouton : né et relâché en IDENTIFYING ; né en READY, relâché après une sortie de READY : ignorés\n");
+    printf("button: pressed and released in IDENTIFYING; pressed in READY, released after leaving READY: ignored\n");
     bench();
     bsk_journal_init(phy_sim_now);
     l135_start_powered(&L, phy_sim_now(), true, false);
@@ -3059,20 +3302,20 @@ static void t_button_outside(void)
     run_for(100 * MS);
     bsk_journal_set(true, false);
     jdrain();
-    CHECK(i10 >= 0 && status().session_state == SESSION_IDENTIFYING, "le 0x10 de l'init en vol : IDENTIFYING");
+    CHECK(i10 >= 0 && status().session_state == SESSION_IDENTIFYING, "the init's 0x10 in flight: IDENTIFYING");
     L.in.button = true;
     run_for(300 * MS);
     L.in.button = false;
     run_for(50 * MS);
-    CHECK(status().session_state == SESSION_IDENTIFYING, "relâché toujours en IDENTIFYING");
+    CHECK(status().session_state == SESSION_IDENTIFYING, "released still in IDENTIFYING");
     jdrain();
     CHECK(jfind(0, "* btn ", NULL) >= 0 && jfind(0, "* btn ", " press=short result=ignore why=identifying") == jfind(0, "* btn ", NULL) &&
               jfind((size_t)jfind(0, "* btn ", NULL) + 1, "* btn ", NULL) < 0,
-          "une ligne : « * btn <t> press=short result=ignore why=identifying »");
+          "one line: '* btn <t> press=short result=ignore why=identifying'");
     bsk_journal_set(false, false);
     run_for(4000 * MS);
     CHECK(status().session_state == SESSION_READY && !status().mark_valid && g_store_sim.writes == 0 && acks_of(BSK_SEQ_BOARD) == 0,
-          "READY : ni marque posée, ni goto du bouton");
+          "READY: no mark set, no goto from the button");
 
     bsk_journal_set(true, false);
     jdrain();
@@ -3087,22 +3330,22 @@ static void t_button_outside(void)
     run_for(50 * MS);
     jdrain();
     bsk_journal_set(false, false);
-    CHECK(ok_ready && status().session_state == SESSION_READY, "une nouvelle session, READY avant le relâchement");
+    CHECK(ok_ready && status().session_state == SESSION_READY, "a new session, READY before the release");
     CHECK(jfind(0, "* btn ", NULL) >= 0 && jfind(0, "* btn ", " result=ignore why=identifying") == jfind(0, "* btn ", NULL) &&
               jfind((size_t)jfind(0, "* btn ", NULL) + 1, "* btn ", NULL) < 0,
-          "une ligne : « * btn <t> press=… result=ignore why=identifying »");
-    CHECK(!status().mark_valid && g_store_sim.writes == 0 && acks_of(BSK_SEQ_BOARD) == 0, "ni marque posée, ni goto du bouton");
+          "one line: '* btn <t> press=… result=ignore why=identifying'");
+    CHECK(!status().mark_valid && g_store_sim.writes == 0 && acks_of(BSK_SEQ_BOARD) == 0, "no mark set, no goto from the button");
 }
 
-/* RESTORING contre le faux 135 : la marque 20000 rangée, sa
- * lecture jamais rendue (le magasin la retient, g_store_sim.hold). Le 135 froid ne publie son flux qu'après son 0x0A (lens135.c :
- * le flux posé par le 0x0A) : la fin du démarrage est son premier 0x05 (S_FIRST05, S_PROBE05) ; READY 500 ms après lui
- * (MARK_WAIT_MS), sans RESTORING ni 0x1D, `* restore <t> skip=timeout` ; la lecture rendue ensuite ne relance rien. */
+/* RESTORING against the fake 135: mark 20000 stored, its read never returned (the store holds it back,
+ * g_store_sim.hold). The cold 135 publishes its stream only after its 0x0A (lens135.c: the stream set by the 0x0A):
+ * the end of startup is its first 0x05 (S_FIRST05, S_PROBE05); READY 500 ms after it (MARK_WAIT_MS), without
+ * RESTORING nor 0x1D, `* restore <t> skip=timeout`; the read returned afterwards restarts nothing. */
 static void t_restore_expired(void)
 {
     uint16_t t[4] = {0};
     long i0a, r0a, f05;
-    printf("RESTORING, faux 135 : la lecture de la marque jamais rendue, READY à 500 ms sans retour\n");
+    printf("RESTORING, fake 135: the mark read never answered, READY at 500 ms without return\n");
     bench();
     store_sim_poke(KEY135, 20000);
     g_store_sim.hold = true;
@@ -3119,33 +3362,34 @@ static void t_restore_expired(void)
     f05 = r0a > 0 ? find((size_t)r0a, A_RX, 0, 0x05) : -1;
     CHECK(f05 > 0 && find(0, A_RX, 0, 0x05) == f05 && entered(SESSION_READY, 0) == LOG[f05].t + 500 * MS &&
               entered(SESSION_RESTORING, 0) == 0,
-          "READY 500 ms après le premier 0x05, qui suit la réponse au 0x0A, sans RESTORING");
+          "READY 500 ms after the first 0x05, which follows the reply to the 0x0A, without RESTORING");
     CHECK(jfind(0, "* restore ", " skip=timeout") >= 0 && jfind(0, "* restore ", NULL) == jfind(0, "* restore ", " skip=timeout"),
-          "« * restore <t> skip=timeout »");
+          "'* restore <t> skip=timeout'");
     store_sim_flush();
     g_store_sim.hold = false;
     run_for(3000 * MS);
     CHECK(targets_1d(0, t, 4) == 0 && status().session_state == SESSION_READY && status().focus_position == 16384 &&
               status().motion_state == MOTION_IDLE && status().mark_valid && status().mark_position == 20000,
-          "la lecture rendue ensuite : la marque publiée, aucun 0x1D, toujours en 16384");
-    CHECK(g_store_sim.writes == 0, "rien d'écrit dans le magasin (la marque ne s'écrit que sur un geste)");
+          "the read answered afterwards: the mark published, no 0x1D, still at 16384");
+    CHECK(g_store_sim.writes == 0, "nothing written to the store (the mark is written only on a gesture)");
 }
 
-/* RESTORING contre le faux 135 bloqué après son init (frozen_position : le moteur commandé, la position ne change plus) : la marque 20000,
- * croissante, du bon côté depuis 16384 : un goto à 20000 ; ni démarrage ni accusé : le même 0x1D à 1 s et à 2 s, STALLED à
- * 3 s ; READY au même instant, position valide, 16384 ; `* restore <t> end=stall`. */
+/* RESTORING against the fake 135 stuck after its init (frozen_position: the motor commanded, the position does not
+ * change): mark 20000, increasing, on the right side from 16384: a goto to 20000; neither start nor ack: the same
+ * 0x1D at 1 s and at 2 s, STALLED at 3 s; READY at the same instant, position valid, 16384;
+ * `* restore <t> end=stall`. */
 static void t_restore_blocked(void)
 {
     uint16_t t[4] = {0};
     uint64_t tr, ts;
     size_t n;
-    printf("RESTORING, faux 135 bloqué : le 0x1D trois fois, STALLED à 3 s, READY, position valide\n");
+    printf("RESTORING, fake 135 stuck: the 0x1D three times, STALLED at 3 s, READY, position valid\n");
     bench();
     store_sim_poke(KEY135, 20000 | INC);
     bsk_journal_init(phy_sim_now);
     mount();
     while (find(0, A_SEND, 2, 0x0A) < 0 && phy_sim_now() < T0 + 3000 * MS) run_for(1 * MS);
-    L.f.frozen_position = true;                     /* après son homing, en 16384 : bloqué là */
+    L.f.frozen_position = true;                     /* after its homing, at 16384: stuck there */
     bsk_journal_set(true, false);
     jdrain();
     run_for(6000 * MS);
@@ -3155,48 +3399,47 @@ static void t_restore_blocked(void)
     ts = mv_entered(MOTION_STALLED, 0);
     n = targets_1d(0, t, 4);
     CHECK(tr != 0 && ts == tr + 3000 * MS && entered(SESSION_READY, 0) == ts,
-          "STALLED 3 s après l'entrée en RESTORING, READY au même instant");
-    CHECK(n == 3 && t[0] == 20000 && t[1] == 20000 && t[2] == 20000, "le 0x1D trois fois, 20000 (%zu)", n);
+          "STALLED 3 s after entering RESTORING, READY at the same instant");
+    CHECK(n == 3 && t[0] == 20000 && t[1] == 20000 && t[2] == 20000, "the 0x1D three times, 20000 (%zu)", n);
     CHECK(status().session_state == SESSION_READY && status().position_valid && status().focus_position == 16384 &&
               l135_position(&L) == 16384,
-          "READY, position valide, 16384 (%ld)", (long)status().focus_position);
-    CHECK(jfind(0, "* restore ", " end=stall") >= 0, "« * restore <t> end=stall »");
-    CHECK(n_acks == 0 && g_store_sim.writes == 0, "aucun accusé, rien d'écrit dans le magasin (la marque ne s'écrit que sur un geste)");
+          "READY, position valid, 16384 (%ld)", (long)status().focus_position);
+    CHECK(jfind(0, "* restore ", " end=stall") >= 0, "'* restore <t> end=stall'");
+    CHECK(n_acks == 0 && g_store_sim.writes == 0, "no ack, nothing written to the store (the mark is written only on a gesture)");
 }
 
-/* Un goto de l'hôte vers le faux 135 bloqué (frozen_position) : ni démarrage ni accusé en 1 s, le 0x1D renvoyé à 1 s et à 2 s ;
- * le 135 accuse `1D 00` le 0x1D évincé par le renvoi (samyang.md § 4.4) : ce n'est pas une
- * arrivée. STALLED à 3 s, ACK_FAILED E_STALL ; jamais ACK_COMPLETED pour un objectif qui n'a pas bougé. */
+/* A host goto towards the stuck fake 135 (frozen_position): neither start nor ack within 1 s, the 0x1D resent at 1 s
+ * and at 2 s; the 135 acknowledges with `1D 00` the 0x1D evicted by the resend (samyang.md § 4.4): this is not an
+ * arrival. STALLED at 3 s, ACK_FAILED E_STALL; never ACK_COMPLETED for a lens that has not moved. */
 static void t_goto_blocked(void)
 {
     uint32_t g;
     uint64_t tg, tf = 0;
     size_t from;
-    printf("goto vers le faux 135 bloqué : l'accusé du 0x1D évincé n'est pas une arrivée, STALLED à 3 s\n");
+    printf("goto to the stuck fake 135: the ack of the evicted 0x1D is not an arrival, STALLED at 3 s\n");
     ready();
     L.f.frozen_position = true;
     from = n_log;
     tg = phy_sim_now();
     g = cmd(CMD_FOCUS_GOTO, 20000);
     run_for(5000 * MS);
-    CHECK(count_1d(from, NULL) == 3 && ack_rx(from, 0x1D, 0x00) >= 0, "le 0x1D trois fois ; un 1D 00 reçu (l'évincé)");
+    CHECK(count_1d(from, NULL) == 3 && ack_rx(from, 0x1D, 0x00) >= 0, "the 0x1D three times; a 1D 00 received (the evicted one)");
     CHECK(accepted_then(g, ACK_FAILED, E_STALL, &tf) && tf == tg + 3000 * MS && status().motion_state == MOTION_STALLED,
-          "ACK_FAILED, E_STALL, à 3 s ; STALLED");
-    CHECK(mv_entered(MOTION_ARRIVED, tg) == 0 && mv_entered(MOTION_SETTLING, tg) == 0, "jamais SETTLING ni ARRIVED");
+          "ACK_FAILED, E_STALL, at 3 s; STALLED");
+    CHECK(mv_entered(MOTION_ARRIVED, tg) == 0 && mv_entered(MOTION_SETTLING, tg) == 0, "never SETTLING nor ARRIVED");
     CHECK(status().focus_position == 16384 && l135_position(&L) == 16384 && status().session_state == SESSION_READY,
-          "READY, toujours en 16384");
+          "READY, still at 16384");
     L.f.frozen_position = false;
 }
 
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage : test_session135 <répertoire des traces de l'objectif>\n");
+        fprintf(stderr, "usage: test_session135 <lens traces directory>\n");
         return 2;
     }
     const char *traces = argv[1];
-    signal(SIGALRM, too_long);
-    alarm(GARDE_S);
+    duration_guard_arm();
     t_cold_start(traces);
     t_powered();
     t_silent();
@@ -3231,6 +3474,7 @@ int main(int argc, char **argv)
     t_ring_custom_resume();
     t_ring_af();
     t_log_all_minute();
+    t_capture_bus();
     t_sony_late_55();
     t_rx_window();
     t_restore_paths();
@@ -3256,7 +3500,7 @@ int main(int argc, char **argv)
     t_restore_expired();
     t_restore_blocked();
     t_goto_blocked();
-    CHECK(wire_faults == 0, "règle des lignes tenue dans tous les tests : %u faute(s)", wire_faults);
-    printf("session contre le faux 135 : %d vérifications, %d échec(s)\n", checks, fails);
+    CHECK(wire_faults == 0, "lines rule held in every test: %u violation(s)", wire_faults);
+    printf("session against the fake 135: %d checks, %d failure(s)\n", checks, fails);
     return fails ? 1 : 0;
 }

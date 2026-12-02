@@ -1,17 +1,11 @@
-/* SOURCE: composant session — la bague de l'objectif
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — en-tête privé de la SESSION, inclus par session.c, ring.c et cmd.c
+/* The lens ring, private to SESSION: its role and, in the aperture role, its gestures turned into
+ * third-stops of SESSION's shared aperture target. The reported AF/MF switch selects the role on any
+ * lens that reports it, not only a Samyang: a Sony in AF also has its ring on aperture. In the focus
+ * role the ring stays lens-controlled.
  *
- * Le rôle de la bague, focus ou ouverture : il suit le commutateur (offset 62 du 0x05) sur tout objectif qui le publie,
- * pas seulement un Samyang (décision de l'humain : un Sony en AF a lui aussi sa bague sur l'ouverture). En
- * rôle ouverture, la bague pilote la consigne d'ouverture. */
-
-/* Piège : l'offset 60 est à la fois l'impulsion de la bague et l'octet de mouvement que lit MOUVEMENT. Sans garde, un
- * goto ferait tourner l'ouverture. Rien n'est donc compté tant qu'une commande de mouvement est en vol, puis tant que
- * l'offset 60 n'est pas revenu à 0 (après `q` ou STALLED, l'objectif peut encore publier son mouvement). « Tant que
- * MOUVEMENT n'est pas IDLE » serait faux : MOUVEMENT ne revient jamais à IDLE dans une session, la bague s'arrêterait
- * au premier goto. */
+ * Offset 60 also reports focus movement. Ignore it while movement commands block ring input,
+ * then wait for zero before resuming so residual motion after q/STALLED cannot become an
+ * aperture gesture. Do not gate on MOTION_IDLE: completed movement retains ARRIVED or ABORTED. */
 #ifndef BSK_RING_H
 #define BSK_RING_H
 
@@ -20,21 +14,24 @@
 
 #include "bsk_contract.h"
 
-/* Fournie par cmd.c : la consigne d'ouverture, bornée à la plage du 0x08 et posée pour le prochain 0x03 (le chemin de
- * CMD_APERTURE_SET) ; sans plage, rien n'est posé. Fournie par session.c : sa valeur. */
+/* Submit an aperture code (lens code 256(Av + 16)), clamped to the published range; without a valid
+ * 0x08 range it has no effect. Provided by cmd.c. */
 void session_aperture(int32_t code);
+/* The retained aperture target, in lens codes. Provided by session.c. */
 uint16_t session_aperture_target(void);
 
-/* Au bsk_session_init : tout à zéro. */
+/* Reset all ring state, the rate-cap timestamp included; called once, by bsk_session_init. */
 void ring_init(void);
 
-/* Une nouvelle session : rôle inconnu, bit du 0x04 retiré, le journal repart. */
+/* Forget role and logged offsets, clear the 0x04 role bit, and retain the rate-cap timestamp
+ * across sessions. */
 void ring_forget(void);
 
-/* Une trame reçue à t (µs), décodée par lens_rx : son type. `turn` : READY et aucune commande de mouvement en vol ; la
- * bague ne fait l'ouverture qu'avec lui, une fois l'offset 60 revenu à 0 depuis qu'il était faux. */
+/* Process a decoded frame at t microseconds. turn permits aperture input only in READY without a
+ * tracked movement command; wait for offset 60 to return to zero after turn was false. */
 void ring_frame(uint8_t type, uint64_t t, bool turn);
 
+/* The current role; RING_UNKNOWN until a 0x05 carrying offset 62 reports the switch in this session. */
 bsk_ring_t ring_role(void);
 
 #endif

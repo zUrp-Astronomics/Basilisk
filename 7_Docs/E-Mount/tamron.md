@@ -1,5 +1,6 @@
 # Tamron E-mount lenses — what the body sees
 
+[Français](tamron.fr.md)
 
 ## 0. What this document is
 
@@ -601,10 +602,10 @@ What the code of this repository does; none of it has met a real Tamron.
 - **A Tamron left powered in stream** while the board restarts: it refuses the `0x01` with a `0x02`,
   so the `0x01` runs to its deadline three times; the board's soft reset, a lone `0x0A`, then returns
   the lens to init, and the init is served (`init.c`, comment of `INIT0A`; `4_Firmware/sim/test/test_std.c`,
-  scenario `reste_alimente_reset`). Against the fake, the first `0x01` after the board's handshake is
+  scenario `stays_powered_reset`). Against the fake, the first `0x01` after the board's handshake is
   misread: the handshake's last BODY_CS pulse makes the fake close an empty frame slot, and what the
-  real F051 does with one is not established (`4_Firmware/sim/test/constats_std.txt`, scenario
-  `reste_alimente`).
+  real F051 does with one is not established (`4_Firmware/sim/test/findings_std.txt`, scenario
+  `stays_powered`).
 - **Moves.** The board sends `1D lo hi 00 00`: absolute, steps, no wait, direct arrival
   (`drive.c`, `drive_goto()`), a combination the F051 serves (§ 4.2). It reads `0x05` offset 60 as
   movement and `0x06` offsets 2-3 as the position (`protocol.md` § 11, points 1 and 2); on a Tamron,
@@ -629,7 +630,7 @@ What the code of this repository does; none of it has met a real Tamron.
 | `0x1D` | units 3 (absolute) and 2 (relative), bit 3, bits 4-5, bits 6-7 served | counted "not modelled", the job set then dropped without movement or acknowledgement (S6) |
 | iris, `0x1B` | a condition on the iris module | a delay, `iris_1b_us`, and a parameter reply `r1b` (S5) |
 | link mode at start-up | chosen from the level of an input pin; the level a body imposes is not readable | the lens is in the serial link mode (S2), and the same pin is the lens's serial receive line (header, "Couche physique") |
-| an empty frame slot | not read | misreads the next frame (`constats_std.txt`, `reste_alimente`) |
+| an empty frame slot | not read | misreads the next frame (`findings_std.txt`, `stays_powered`) |
 
 ---
 

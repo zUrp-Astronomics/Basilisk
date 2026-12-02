@@ -1,18 +1,18 @@
-# La campagne libFuzzer de F4 (4_Firmware/sim/fuzz/README.md, « libFuzzer ») : sur le runner, sous ubuntu:24.04, clang 18
-# et libFuzzer installés par apt (clang, libclang-rt-18-dev ; llvm-18 pour llvm-symbolizer, qui nomme les lignes de la
-# couverture), gcc 13 pour le rejeu. Chaque cible de DUREES est jouée sa durée au plus, plafond posé avant de lancer
-# (-max_total_time, fuzz.sh libfuzzer), ses trouvailles rejouées par le pilote gcc et imprimées en hexadécimal, sa
-# couverture comparée à celle des graines. Il ne juge pas le projet : le banc est hors de la suite et de la CI ; il ne
-# rougit que si un harnais ne se construit pas.
+# The libFuzzer campaign (4_Firmware/sim/fuzz/README.md § libFuzzer and the host line): on the runner, under
+# ubuntu:24.04, clang 18 and libFuzzer installed by apt (clang, libclang-rt-18-dev; llvm-18 for llvm-symbolizer, which
+# names the lines of the coverage), gcc 13 for the replay. Each target of DUREES is played for its duration at most, a
+# cap set before launching (-max_total_time, fuzz.sh libfuzzer), its findings replayed by the gcc driver and printed
+# in hexadecimal, its coverage compared with that of the seeds. It does not judge the project: the bench is outside
+# the suite and the CI; it fails only if a harness does not build.
 #
-# Le runner est partagé avec les juges et leurs sondes : un seul essai à la fois, 10 minutes au plus. Un essai joue les
-# quatre cibles l'une après l'autre, chacune sous son plafond (DUREES : 450 s en tout, le reste du temps du job va à
-# l'outillage, aux constructions, aux graines et à la couverture) ; son -seed est le numéro du run, imprimé, si bien que
-# deux essais du même commit explorent autrement. Chaque essai est compté dans le budget de la campagne (RAPPORT.txt, F4).
+# The runner is shared: one trial at a time, 10 minutes at most. A trial plays the four targets one after the other,
+# each under its cap (DUREES: 450 s in all; the rest of the job's time goes to the tooling, the builds, the seeds and
+# the coverage); its -seed is the run number, printed, so that two trials of the same commit explore differently.
+# Each trial counts in the campaign's budget (4_Firmware/sim/fuzz/RAPPORT.txt).
 #
-# Relancer : `ci_trial` (workflow: trial-804-libfuzzer.yml), ou Actions > « essai-fuzz-libfuzzer-f4 » > Run workflow.
+# Rerun: Actions > "essai-fuzz-libfuzzer-f4" > Run workflow.
 #
-# ⚠ `name:` ne commence pas par `CI` : ses statuts ne tombent pas sous le glob `CI / *` exigé par la protection de `main`.
+# `name:` does not start with `CI`: its statuses do not fall under the glob `CI / *` that the protection of `main` requires.
 name: essai-fuzz-libfuzzer-f4
 
 on: workflow_dispatch
@@ -23,12 +23,12 @@ jobs:
     container: ubuntu:24.04
     timeout-minutes: 10
     env:
-      DUREES: "ligne:180 rx:150 lens_rx:60 bench:60"
+      DUREES: "line:180 rx:150 lens_rx:60 bench:60"
     defaults:
       run:
         shell: bash
     steps:
-      - name: Outillage (git, gcc, clang 18, libFuzzer, llvm-symbolizer)
+      - name: Tooling (git, gcc, clang 18, libFuzzer, llvm-symbolizer)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -38,8 +38,8 @@ jobs:
           gcc --version | head -n 1
           clang --version | head -n 1
           ls /usr/lib/llvm-18/bin/llvm-symbolizer
-      # La récupération du job `firmware` de ci.yml (voir là-bas pourquoi le jeton passe par un en-tête).
-      - name: Récupérer le commit essayé
+      # The fetch of the `firmware` job of ci.yml (the reason the token goes through a header is given there).
+      - name: Fetch the tried commit
         env:
           FORGE_TOKEN: ${{ github.token }}
         run: |
@@ -49,22 +49,22 @@ jobs:
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           recup() { git -c http.extraHeader="$auth" -c protocol.version=2 fetch -q --no-tags --depth=1 origin "$1"; }
           if ! recup "$GITHUB_SHA"; then
-            echo "récupération par sha refusée par la forge ; repli sur la ref ${GITHUB_REF}"
+            echo "fetch by sha refused by the forge; falling back to the ref ${GITHUB_REF}"
             recup "$GITHUB_REF"
           fi
           obtenu=$(git rev-parse FETCH_HEAD)
           if [ "$obtenu" != "$GITHUB_SHA" ]; then
-            echo "commit récupéré ${obtenu} ≠ commit essayé ${GITHUB_SHA}" >&2
+            echo "fetched commit ${obtenu} ≠ tried commit ${GITHUB_SHA}" >&2
             exit 1
           fi
           git checkout -q --detach FETCH_HEAD
           git log -1 --oneline
-      - name: La campagne, cible par cible
+      - name: The campaign, target by target
         run: |
           export PATH="/usr/lib/llvm-18/bin:$PATH"
-          echo "runner : $(nproc) processeurs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+          echo "runner: $(nproc) processors, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
           seed=${GITHUB_RUN_NUMBER:-1}
-          echo "-seed de libFuzzer : $seed (le numéro du run) ; plafonds : $DUREES"
+          echo "libFuzzer -seed: $seed (the run number); caps: $DUREES"
           for cd in $DUREES; do
             bash 4_Firmware/sim/fuzz/fuzz.sh libfuzzer /tmp/fz "${cd%%:*}" "${cd#*:}" "$seed"
           done

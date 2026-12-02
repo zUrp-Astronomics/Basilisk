@@ -1,41 +1,37 @@
-# SOURCE: scaffold LCARS (priv/catalogue/project_template/main/), réécrit en CI réelle
-# AUTHOR: engineer
-# DATE: 2026-09-23
-# STATUS: actif — la suite du projet ; la sonde probe-test-relevance.yml rejoue le job `test`
+# The project's CI on the forge: the suites of § Test of CLAUDE.md, the INDI driver and the firmware build. The probe
+# .gitea/workflows/probe-test-relevance.yml replays the `test` job.
 name: CI
 
-# Quatre jobs, et plus aucun placeholder. Chaque étape appelle le script d'entrée d'un composant, qui
-# vit dans ce composant et résout ses chemins depuis sa propre place : la CI ne connaît de l'arbre que
-# le nom de ces scripts.
-#   - `test`  : les trois copies d'apt_update comparées (.gitea/garde_apt_update.sh), puis les tests de la
-#               page de banc (5_App/run.sh — la première commande de `## Test` du CLAUDE.md) :
-#               test_app_vm.cjs, test_app.js ; puis le test de l'outil tool_station (5_App/tool_station/run.sh) ;
-#   - `indi`  : le driver INDI 6_Driver/indi/ compilé ET lié par son CMakeLists.txt (6_Driver/indi/build.sh),
-#               puis ce que démontre 6_Driver/indi/test.sh : l'amont et ses deux séries de patchs, le style
-#               d'indilib, les trois états joués contre un faux contrôleur Pinefeat et une fausse carte Basilisk ;
-#               contre la libindi-dev 2 du PPA d'INDI, sur Ubuntu 26.04 ;
-#   - `firmware` : le firmware : ses en-têtes partagés compilés, le faux
-#               Samyang AF 135 compilé, ses tests de comportements et de pannes, son rejeu contre
-#               les traces de l'objectif, puis l'outillage de release (4_Firmware/run.sh) ;
-#   - `firmware-build` : le firmware construit par ESP-IDF 5.3.2 pour sa cible, esp32c3 (la carte
-#               v1.0), console muette vérifiée sur le build, flash_args hors de la NVS (4_Firmware/build.sh).
+# Four jobs. Each step calls the entry script of a component, which lives in that component and resolves its paths
+# from its own location: the CI knows of the tree only the names of these scripts. One step is the exception: the
+# check of the zUrp-Astronomics organisation, at the end of `test`, which the organisation owns.
+#   - `test`: the three copies of apt_update and the two of the ESP-IDF image compared (.gitea/garde_apt_update.sh),
+#     then the tests of the bench page (5_App/run.sh, the first command of § Test of CLAUDE.md): test_app_vm.cjs,
+#     test_app.js; then the test of the tool_station tool (5_App/tool_station/run.sh); then the check of the
+#     organisation (readme-kit/member-check.yml of zUrp-Astronomics/.github);
+#   - `indi`: the INDI driver of 6_Driver/indi/ compiled and linked by its CMakeLists.txt (6_Driver/indi/build.sh),
+#     then what 6_Driver/indi/test.sh demonstrates: upstream and its two patch series, indilib's style, the three
+#     states played against a fake Pinefeat controller and a fake Basilisk board; against libindi-dev 2 from INDI's
+#     PPA, on Ubuntu 26.04;
+#   - `firmware`: the firmware's shared headers compiled, the fake Samyang AF 135 compiled, its behaviour and fault
+#     tests, its replay against the lens traces, then the release tooling and the pin map (4_Firmware/run.sh);
+#   - `firmware-build`: the firmware built by ESP-IDF 5.3.2 for its target, esp32c3 (the v1.0 board), the mute
+#     console checked on the build, flash_args kept off the NVS (4_Firmware/build.sh).
 #
-# ⚠ LE WORKFLOW S'APPELLE `CI` ET DOIT LE RESTER. Gitea compose le contexte d'un statut ainsi :
-# `<workflow> / <job> (<déclencheur>)` → `CI / test (push)`, `CI / firmware-build (pull_request)`…
-# tous sous le glob `CI / *` exigé par la protection de `main`. L'ancien job `no-harness-yet` a
-# disparu exprès : sa disparition est le signal, lu par la fleet, que le projet a posé sa suite.
+# The workflow is named `CI` and must stay so. Gitea builds the context of a status as
+# `<workflow> / <job> (<event>)`, so `CI / test (push)`, `CI / firmware-build (pull_request)` and the others all
+# fall under the glob `CI / *` that the protection of `main` requires. Renaming the workflow or a job blocks every
+# merge.
 #
-# ⚠ POURQUOI `container:` ET PAS `runs-on: <label-gras>`. Le label `shell` est le contrat MINIMAL
-# que tout runner LCARS sert (le déploiement de référence le mappe sur `alpine:3.20` — pas de node,
-# pas de git, pas de bash). `container:` fait tirer l'image nommée quelle que soit la config du
-# label ; le runner la cache, seul le premier job d'un runner neuf paie le téléchargement.
+# Why `container:` and not a richer `runs-on:` label: `shell` is the minimal label every runner of the forge serves,
+# and the reference deployment maps it to `alpine:3.20` (no node, no git, no bash). `container:` pulls the named
+# image whatever the label maps to; the runner caches it, so only the first job on a new runner pays the download.
 #
-# ⚠ AUCUN JOB NE SE NEUTRALISE POUR OBTENIR LE VERT : ni `continue-on-error`, ni `|| true`, ni
-# `if: false`. Un vert obtenu en masquant un job, ou en compilant la mauvaise configuration, est pire
-# que pas de CI.
+# No job is neutralised to get a green run: no `continue-on-error`, no `|| true`, no `if: false`. A green run
+# obtained by masking a job, or by compiling the wrong configuration, is worse than no CI.
 #
-# Le runner joue le `ci.yml` du commit TESTÉ : corriger ce fichier dans sa branche et repousser
-# suffit, rien à merger d'abord.
+# The runner plays the `ci.yml` of the tested commit: a change to this file is tried by pushing it on its branch,
+# nothing has to be merged first.
 
 on:
   push:
@@ -43,10 +39,10 @@ on:
   pull_request:
 
 jobs:
-  # ── Suite hôte ──
-  # Image de référence de gitea/act : node (donc `actions/checkout@v4`), python3, bash, git, gcc.
-  # ⚠ LA SONDE (probe-test-relevance.yml) DOIT TOURNER DANS LA MÊME IMAGE ET LE MÊME OUTILLAGE
-  # (.gitea/setup_host.sh) : changer l'un ici, c'est changer l'autre là-bas dans le même geste.
+  # ── Host suite ──
+  # The reference image of gitea/act: node (hence `actions/checkout@v4`), python3, bash, git, gcc.
+  # The probe (probe-test-relevance.yml) must run in the same image with the same tooling (.gitea/setup_host.sh):
+  # a change to one here is a change to the other there, in the same commit.
   test:
     runs-on: shell
     container: catthehacker/ubuntu:act-latest
@@ -61,31 +57,43 @@ jobs:
             /opt/pw-browsers
             node_modules
           key: playwright-${{ hashFiles('package.json') }}
-      # apt_update vit en trois copies (setup_host.sh, et en ligne dans `indi` et `firmware`) : une dérive rougit ici.
-      - name: apt_update identique dans ses trois copies (.gitea/garde_apt_update.sh)
+      # apt_update lives in three copies (setup_host.sh, and inline in `indi` and `firmware`), the ESP-IDF image in two
+      # (`firmware-build`, and .github/workflows/firmware.yml): a drift fails here.
+      - name: apt_update and the ESP-IDF image identical in their copies (.gitea/garde_apt_update.sh)
         run: bash .gitea/garde_apt_update.sh
-      # gcc, le module playwright (node_modules/ à la racine) et Chromium sous /opt/pw-browsers —
-      # hors de $HOME, pour que la sonde les trouve aussi sous `env -i` avec un HOME vierge.
-      - name: Outillage (gcc, Playwright, Chromium)
+      # gcc, the playwright module (node_modules/ at the root) and Chromium under /opt/pw-browsers: outside $HOME,
+      # so that the probe finds them too, under `env -i` with a blank HOME.
+      - name: Tooling (gcc, Playwright, Chromium)
         run: bash .gitea/setup_host.sh
-      - name: Tests de la page de banc (5_App/run.sh)
+      - name: Bench page tests (5_App/run.sh)
         run: bash 5_App/run.sh
-      - name: Test de l'outil tool_station (5_App/tool_station/run.sh)
+      - name: tool_station test (5_App/tool_station/run.sh)
         run: bash 5_App/tool_station/run.sh
+      # The check of the zUrp-Astronomics organisation: the step of readme-kit/member-check.yml of zUrp-Astronomics/.github.
+      # The build of the organisation's site looks for its `node` line, character for character, in this file: the
+      # line is the organisation's and is not edited here. At each run it fetches the check (member-check.mjs) and its
+      # configuration from the HEAD of that repository on raw.githubusercontent.com, unpinned, and runs them on this
+      # repository as the site's build reads it: the step fails when the check finds an error. When the files cannot
+      # be fetched, it prints the warning `NO CHECK RAN` and passes. It is not a suite of the project, and the probe
+      # does not replay it. It needs node 18 or later (global fetch), which this image provides.
+      - name: Check of zUrp-Astronomics
+        run: |
+          node --input-type=module -e 'import{mkdtempSync as m,writeFileSync as w}from"node:fs";import{tmpdir as t}from"node:os";import{join as j}from"node:path";import{spawnSync as s}from"node:child_process";const u="https://raw.githubusercontent.com/zUrp-Astronomics/.github/HEAD/readme-kit/check/",f=["member-check.mjs","zurp-o-matic.yml"],d=m(j(t(),"member-check-"));try{for(const n of f){const r=await fetch(u+n,{signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error("HTTP "+r.status+" for "+u+n);w(j(d,n),Buffer.from(await r.arrayBuffer()))}}catch(e){console.log("::warning title=zurp-o-matic::NO CHECK RAN - the check of the organisation could not be fetched from "+u+" ("+(e.cause?.code??e.cause?.message??e.message)+") - this step passes without it");process.exit(0)}const g=process.env.GITHUB_REPOSITORY;process.exit(s(process.execPath,[j(d,f[0]),"--config",j(d,f[1]),...(g?["--repo",g.split("/").pop()]:[])],{stdio:"inherit"}).status??1)'
 
-  # ── Driver INDI ──
-  # 6_Driver/indi/build.sh compile ET lie le driver par son CMakeLists.txt, tel que son README le prescrit (cmake puis
-  # make) ; 6_Driver/indi/test.sh démontre ce que dit son README (§ Ce que la CI démontre) : le driver est l'amont nommé
-  # puis ses deux séries de patchs, au style d'indilib, et les trois états (l'amont, l'amont et les correctifs, le
-  # driver) joués sous libindi contre un faux contrôleur Pinefeat, le driver aussi contre une fausse carte Basilisk.
-  # Ce script n'est pas dans `## Test` du CLAUDE.md : la sonde (probe-test-relevance.yml) rejoue `## Test` dans l'image
-  # du job `test`, où libindi 2 n'existe pas.
-  # ⚠ INDI 2, PAR LE PPA D'INDI (ppa:mutlaqja/ppa), PAS LA libindi-dev D'UBUNTU (décision de l'humain, ticket #645 : on
-  # ne construit pas pour 1.9.9, on ne compile pas INDI). Le PPA ne publie libindi 2 (2.2.5 au 2026-10-19) que pour
-  # Ubuntu 26.04 (resolute) : d'où l'image `ubuntu:26.04`, étiquette fixe. Le PPA, lui, remplace ses paquets à chaque
-  # construction : la version jugée est celle qu'il sert le jour du run, écrite au journal. Sa clé est prise au serveur
-  # de clés d'Ubuntu et refusée si son empreinte n'est pas celle que Launchpad publie pour ce PPA (ci-dessous). Ni node
-  # ni git dans l'image, donc pas d'`actions/checkout` : git vient d'apt, puis un clone manuel (ci-dessous).
+  # ── INDI driver ──
+  # 6_Driver/indi/build.sh compiles and links the driver through its CMakeLists.txt, as its README prescribes (cmake,
+  # then make); 6_Driver/indi/test.sh demonstrates what its README says (§ What the CI demonstrates): the driver is the
+  # named upstream then its two patch series, in indilib's style, and the three states (upstream, upstream and the
+  # fixes, the driver) are played under libindi against a fake Pinefeat controller, the driver also against a fake
+  # Basilisk board.
+  # That script is not in § Test of CLAUDE.md: the probe (probe-test-relevance.yml) replays § Test in the image of the
+  # `test` job, where libindi 2 does not exist.
+  # INDI 2 comes from INDI's PPA (ppa:mutlaqja/ppa), not from Ubuntu's libindi-dev: the driver is not built for 1.9.9,
+  # and INDI is not compiled here. The PPA publishes libindi 2 only for Ubuntu 26.04 (resolute), hence the image
+  # `ubuntu:26.04`, a fixed tag. The PPA replaces its packages at each build: the version judged is the one it serves
+  # on the day of the run, written to the log. Its key is taken from Ubuntu's key server and refused if its
+  # fingerprint is not the one Launchpad publishes for this PPA (below). Neither node nor git in the image, hence no
+  # `actions/checkout`: git comes from apt, then a manual clone (below).
   indi:
     runs-on: shell
     container: ubuntu:26.04
@@ -93,19 +101,19 @@ jobs:
       run:
         shell: bash
     steps:
-      # pkg-config et make sont nommés : CMakeLists.txt passe par pkg-config (libindi-dev n'expédie pas de
-      # FindINDI.cmake), et make n'est qu'une recommandation de cmake, que --no-install-recommends ne tire pas.
-      - name: Outillage (git, cmake, make, g++, pkg-config, astyle, python3, libindi-dev 2 du PPA d'INDI)
+      # pkg-config and make are named: CMakeLists.txt goes through pkg-config (libindi-dev ships no FindINDI.cmake),
+      # and make is only a recommendation of cmake, which --no-install-recommends does not pull.
+      - name: Tooling (git, cmake, make, g++, pkg-config, astyle, python3, libindi-dev 2 from the INDI PPA)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          # apt_update : la fonction de .gitea/setup_host.sh, au caractère près (voir là-bas son repli sur
-          # l'instantané de l'archive, et pourquoi) ; en ligne parce qu'apt vient ici avant git.
+          # apt_update: the function of .gitea/setup_host.sh, character for character (its fallback to the archive's
+          # snapshot, and why, are explained there); inline because apt comes before git here.
           apt_update() {
               apt-get update -qq && return
               local veille
               veille=$(date -u -d '1 day ago' +%Y%m%dT%H%M%SZ)
-              echo "apt-get update : miroir de l'image en échec, sources Ubuntu sur l'instantané $veille" >&2
+              echo "apt-get update: image mirror failing, Ubuntu sources switched to the snapshot $veille" >&2
               printf '%s\n' 'Types: deb' "URIs: https://snapshot.ubuntu.com/ubuntu/$veille/" \
                   "Suites: $(. /etc/os-release && echo "$VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security")" \
                   'Components: main restricted universe multiverse' \
@@ -119,19 +127,18 @@ jobs:
           empreinte=F81D4F8C16975C8882D7B38333E72D44A5F2E962
           curl -fsS "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x$empreinte" -o /tmp/indi-ppa.asc
           lue=$(gpg --show-keys --with-colons /tmp/indi-ppa.asc | awk -F: '$1 == "fpr" { print $10; exit }')
-          if [ "$lue" != "$empreinte" ]; then echo "clé du PPA : empreinte $lue, attendue $empreinte" >&2; exit 1; fi
+          if [ "$lue" != "$empreinte" ]; then echo "PPA key: fingerprint $lue, expected $empreinte" >&2; exit 1; fi
           gpg --dearmor < /tmp/indi-ppa.asc > /usr/share/keyrings/indi-ppa.gpg
           printf '%s\n' 'Types: deb' 'URIs: https://ppa.launchpadcontent.net/mutlaqja/ppa/ubuntu' 'Suites: resolute' \
             'Components: main' 'Signed-By: /usr/share/keyrings/indi-ppa.gpg' > /etc/apt/sources.list.d/indi-ppa.sources
           apt_update
           apt-get install -y -qq --no-install-recommends libindi-dev >/dev/null
           echo "libindi $(dpkg-query -W -f='${Version}' libindi-dev), $(g++ --version | head -n 1), $(cmake --version | head -n 1), $(astyle --version)"
-      # Clone manuel avec le jeton du job (pas d'`actions/checkout`, action JS node20 : ni cette image
-      # ni l'image espressif/idf ne garantissent node). Le jeton passe par un en-tête HTTP (comme le
-      # fait actions/checkout), jamais dans l'URL : il n'est ni écrit dans .git/config ni recraché
-      # par un message d'erreur de git. Le commit récupéré est comparé à GITHUB_SHA : on ne compile
-      # jamais un autre commit.
-      - name: Récupérer le commit testé
+      # Manual clone with the job's token (no `actions/checkout`, a node20 JavaScript action: neither this image nor
+      # the espressif/idf image guarantees node). The token goes through an HTTP header (as actions/checkout does it),
+      # never in the URL: it is neither written to .git/config nor echoed by an error message of git. The fetched
+      # commit is compared with GITHUB_SHA: no other commit is ever compiled.
+      - name: Fetch the tested commit
         env:
           FORGE_TOKEN: ${{ github.token }}
         run: |
@@ -141,32 +148,31 @@ jobs:
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           recup() { git -c http.extraHeader="$auth" -c protocol.version=2 fetch -q --no-tags --depth=1 origin "$1"; }
           if ! recup "$GITHUB_SHA"; then
-            echo "récupération par sha refusée par la forge ; repli sur la ref ${GITHUB_REF}"
+            echo "fetch by sha refused by the forge; falling back to the ref ${GITHUB_REF}"
             recup "$GITHUB_REF"
           fi
           obtenu=$(git rev-parse FETCH_HEAD)
           if [ "$obtenu" != "$GITHUB_SHA" ]; then
-            echo "commit récupéré ${obtenu} ≠ commit testé ${GITHUB_SHA} : on ne compile pas autre chose" >&2
+            echo "fetched commit ${obtenu} ≠ tested commit ${GITHUB_SHA}: nothing else gets compiled" >&2
             exit 1
           fi
           git checkout -q --detach FETCH_HEAD
           git log -1 --oneline
-      - name: Compiler et lier 6_Driver/indi/ (6_Driver/indi/build.sh)
+      - name: Compile and link 6_Driver/indi/ (6_Driver/indi/build.sh)
         run: bash 6_Driver/indi/build.sh
-      - name: Démontrer le driver (6_Driver/indi/test.sh)
+      - name: Demonstrate the driver (6_Driver/indi/test.sh)
         run: bash 6_Driver/indi/test.sh
 
-  # ── Firmware, build ESP-IDF ──
-  # 4_Firmware/build.sh : le projet ESP-IDF de 4_Firmware/ (PHY réelle, bench_core, app_main), pour
-  # sa cible, esp32c3, dans 4_Firmware/build/esp32c3, avec la même récupération du commit que le job
-  # `indi` ; il échoue si le build ne porte pas la console muette (journal et bootloader à 0), ou si une entrée de
-  # flash_args écrit sur la partition nvs de la table du build (4_Firmware/garde_nvs.py). À chaque
-  # run, PR comprises, il publie un artefact, `firmware-esp32c3` : le dossier build/esp32c3/artefact/ que
-  # build.sh a rempli, à plat (les fichiers basilisk_FW-v<version>-esp32c3…, l'image unique -full.bin,
-  # flash_args, flash.sh et flash.cmd).
-  # ⚠ ON CHANGE L'UN, ON CHANGE L'AUTRE : le job `build` de .github/workflows/firmware.yml est la copie de ce job pour
-  # GitHub (même image, même build.sh, même artefact), dont l'image fusionnée est publiée sur la release d'un tag. Une
-  # image, un script ou un artefact changés ici se changent là-bas dans le même commit, et inversement.
+  # ── Firmware, ESP-IDF build ──
+  # 4_Firmware/build.sh: the ESP-IDF project of 4_Firmware/ (real PHY, bench_core, app_main), for its target, esp32c3,
+  # in 4_Firmware/build/esp32c3, with the same fetch of the commit as the `indi` job; it fails if the build does not
+  # carry the mute console (log and bootloader at 0), or if an entry of flash_args writes to the nvs partition of the
+  # build's table (4_Firmware/nvs_guard.py). At every run, pull requests included, it publishes an artifact,
+  # `firmware-esp32c3`: the folder build/esp32c3/artefact/ that build.sh filled, flat (the files
+  # basilisk_FW-v<version>-esp32c3…, the single image -full.bin, flash_args, flash.sh and flash.cmd).
+  # Change one, change the other: the `build` job of .github/workflows/firmware.yml is the copy of this job for GitHub
+  # (same image, same build.sh, same artifact), whose merged image is published on the release of a tag. An image, a
+  # script or an artifact changed here is changed there in the same commit, and the other way round.
   firmware-build:
     runs-on: shell
     container: espressif/idf:v5.3.2
@@ -174,8 +180,8 @@ jobs:
       run:
         shell: bash
     steps:
-      # Même récupération que le job `indi` (voir là-bas pourquoi le jeton passe par un en-tête).
-      - name: Récupérer le commit testé
+      # The same fetch as the `indi` job (the reason the token goes through a header is given there).
+      - name: Fetch the tested commit
         env:
           FORGE_TOKEN: ${{ github.token }}
         run: |
@@ -185,23 +191,23 @@ jobs:
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           recup() { git -c http.extraHeader="$auth" -c protocol.version=2 fetch -q --no-tags --depth=1 origin "$1"; }
           if ! recup "$GITHUB_SHA"; then
-            echo "récupération par sha refusée par la forge ; repli sur la ref ${GITHUB_REF}"
+            echo "fetch by sha refused by the forge; falling back to the ref ${GITHUB_REF}"
             recup "$GITHUB_REF"
           fi
           obtenu=$(git rev-parse FETCH_HEAD)
           if [ "$obtenu" != "$GITHUB_SHA" ]; then
-            echo "commit récupéré ${obtenu} ≠ commit testé ${GITHUB_SHA} : on ne compile pas autre chose" >&2
+            echo "fetched commit ${obtenu} ≠ tested commit ${GITHUB_SHA}: nothing else gets compiled" >&2
             exit 1
           fi
           git checkout -q --detach FETCH_HEAD
           git log -1 --oneline
-      # L'image fixe IDF_PATH mais son entrypoint (qui source export.sh) est court-circuité par le
-      # runner : on charge l'environnement ESP-IDF nous-mêmes.
+      # The image sets IDF_PATH, but the runner bypasses its entrypoint (which sources export.sh): the step loads
+      # the ESP-IDF environment itself.
       - name: Build ESP-IDF (firmware, esp32c3)
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
           bash 4_Firmware/build.sh
-      - name: node pour upload-artifact (absent de l'image IDF)
+      - name: node for upload-artifact (missing from the IDF image)
         run: |
           set -euo pipefail
           v=v20.18.0; f=node-$v-linux-x64.tar.xz
@@ -216,13 +222,12 @@ jobs:
           if-no-files-found: error
 
   # ── Firmware ──
-  # 4_Firmware/run.sh : les en-têtes partagés du firmware compilés un par un, puis le faux
-  # Samyang AF 135 compilé sans avertissement, ses tests (comportements de la référence, pannes
-  # reçues et émises) et son rejeu contre les traces de l'objectif, puis l'outillage de release (garde de la NVS,
-  # manifeste). gcc et python3.
-  # ⚠ IMAGE `ubuntu:24.04`, étiquette fixe : le compilateur jugé (gcc 13 de noble) ne change pas sans commit, et
-  # -Werror ne rougit pas sur une montée d'image.
-  # Ni node ni git dans l'image : git vient d'apt, puis le même clone manuel que le job `indi`.
+  # 4_Firmware/run.sh: the firmware's shared headers compiled one by one, then the fake Samyang AF 135 compiled
+  # without warnings, its tests (behaviours of the reference, faults received and emitted) and its replay against the
+  # lens traces, then the release tooling (the NVS guard, the manifest). gcc and python3.
+  # The image is `ubuntu:24.04`, a fixed tag: the compiler judged (gcc 13 of noble) does not change without a commit,
+  # and -Werror does not fail on an image upgrade.
+  # Neither node nor git in the image: git comes from apt, then the same manual clone as the `indi` job.
   firmware:
     runs-on: shell
     container: ubuntu:24.04
@@ -230,17 +235,17 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Outillage (git, gcc, python3)
+      - name: Tooling (git, gcc, python3)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          # apt_update : la fonction de .gitea/setup_host.sh, au caractère près (voir là-bas son repli sur
-          # l'instantané de l'archive, et pourquoi) ; en ligne parce qu'apt vient ici avant git.
+          # apt_update: the function of .gitea/setup_host.sh, character for character (its fallback to the archive's
+          # snapshot, and why, are explained there); inline because apt comes before git here.
           apt_update() {
               apt-get update -qq && return
               local veille
               veille=$(date -u -d '1 day ago' +%Y%m%dT%H%M%SZ)
-              echo "apt-get update : miroir de l'image en échec, sources Ubuntu sur l'instantané $veille" >&2
+              echo "apt-get update: image mirror failing, Ubuntu sources switched to the snapshot $veille" >&2
               printf '%s\n' 'Types: deb' "URIs: https://snapshot.ubuntu.com/ubuntu/$veille/" \
                   "Suites: $(. /etc/os-release && echo "$VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security")" \
                   'Components: main restricted universe multiverse' \
@@ -252,8 +257,8 @@ jobs:
           apt-get install -y -qq --no-install-recommends ca-certificates git gcc libc6-dev python3 >/dev/null
           gcc --version | head -n 1
           python3 --version
-      # Même récupération que le job `indi` (voir là-bas pourquoi le jeton passe par un en-tête).
-      - name: Récupérer le commit testé
+      # The same fetch as the `indi` job (the reason the token goes through a header is given there).
+      - name: Fetch the tested commit
         env:
           FORGE_TOKEN: ${{ github.token }}
         run: |
@@ -263,15 +268,15 @@ jobs:
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           recup() { git -c http.extraHeader="$auth" -c protocol.version=2 fetch -q --no-tags --depth=1 origin "$1"; }
           if ! recup "$GITHUB_SHA"; then
-            echo "récupération par sha refusée par la forge ; repli sur la ref ${GITHUB_REF}"
+            echo "fetch by sha refused by the forge; falling back to the ref ${GITHUB_REF}"
             recup "$GITHUB_REF"
           fi
           obtenu=$(git rev-parse FETCH_HEAD)
           if [ "$obtenu" != "$GITHUB_SHA" ]; then
-            echo "commit récupéré ${obtenu} ≠ commit testé ${GITHUB_SHA} : on ne compile pas autre chose" >&2
+            echo "fetched commit ${obtenu} ≠ tested commit ${GITHUB_SHA}: nothing else gets compiled" >&2
             exit 1
           fi
           git checkout -q --detach FETCH_HEAD
           git log -1 --oneline
-      - name: firmware (en-têtes, faux 135, tests de pannes, rejeu)
+      - name: firmware (headers, fake 135, fault tests, replay)
         run: bash 4_Firmware/run.sh

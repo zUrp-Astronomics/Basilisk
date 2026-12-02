@@ -1,6 +1,6 @@
-/* La couche HOTE de la carte (components/host/host.c, incluse telle quelle) et, pour test_host seul, le seq qu'elle a alloué
- * en dernier, posé par le test : son rebouclage, après 2^32 − 1 commandes, se joue sans les déposer (t_seq_wrap). Rien
- * d'autre n'est ajouté : test_host compile ce fichier à la place de host.c (sim/test/programmes.sh). */
+/* The board's HOST layer (components/host/host.c, included as is) plus one setter for test_host: the last seq it
+ * allocated, set by the test, so that its wraparound after 2^32 − 1 commands is played without submitting them
+ * (t_seq_wrap). Nothing else is added: test_host compiles this file in place of host.c (sim/test/programs.sh). */
 #include "../../components/host/host.c"
 
 void host_seq_set(uint32_t seq);

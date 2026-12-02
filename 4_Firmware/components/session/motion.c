@@ -1,11 +1,6 @@
-/* SOURCE: spec de l'atelier § 3.2 — MOUVEMENT (voir motion.h)
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — C pur, sans ESP-IDF : compilé aussi par les tests hôte
- *
- * Un goto sans fin explicite : démarrage constaté en 1 s (position du 0x06 ou octet de mouvement du 0x05), puis
- * l'immobilité en 10 s au plus, ou l'accusé 1D qui suit le 0x06. Aucune approche et aucune tolérance sur la position
- * finale : l'objectif borne lui-même la cible, la position où il s'arrête est publiée. */
+/* MOTION (motion.h): commanded movement and stop confirmation, tracked from decoded lens state.
+ * restore.c owns approach planning; cmd.c admits commands by state, motion_admit judges their
+ * target. The retry/acknowledgement ambiguity is handled in mv_frame. */
 #include "motion.h"
 
 #include <string.h>
@@ -14,42 +9,48 @@
 #include "bsk_txn.h"
 #include "drive.h"
 #include "lens_rx.h"
+#include "sends.h"
 #include "still.h"
 
 #define MS             1000u
-#define START_MS       1000u  /* démarrage d'un goto constaté */
-#define MOVE_STILL_MS  10000u /* immobilité après un goto */
-#define SENDS          3      /* décision de l'humain : trois envois du 0x1D (et du 0x1C) au total au plus */
-#define STOP_MS        1500u  /* au-delà de la machine d'arrêt de 1,2 s du 135 (automate du 135, § 1.7.4) */
+#define START_MS       1000u  /* Startup observation window per goto attempt. */
+#define MOVE_STILL_MS  10000u /* Settling deadline after movement begins. */
+/* Stop-confirmation window per 0x1C: longer than the AF 135's 1.2 s forced-stop interval
+ * (7_Docs/E-Mount/samyang.md § 4.5). */
+#define STOP_MS        1500u
 
 static struct {
     bsk_motion_state_t state;
     uint16_t target, pos0;
-    uint16_t prev06;                  /* position du 0x06 précédent */
-    bool     move_nz;                 /* l'octet de mouvement du 0x05 a été non nul depuis le dépôt */
-    uint8_t  sends;                   /* les envois du 0x1D de ce goto */
-    bool     wait;                    /* COMMANDED, le 0x1D pas encore déposé : il attend la fin de l'arrêt surveillé */
-    uint64_t due;                     /* démarrage (1 s) ou immobilité (10 s) ; UINT64_MAX hors mouvement, et en attente */
-    still_t  still;                   /* l'immobilité du mouvement, suivie à part de celle du homing */
+    uint16_t prev06;
+    bool     move_nz;
+    uint8_t  sends;                   /* 0x1D attempt count for this goto. */
+    /* COMMANDED but not yet submitted to drive: waiting for stop monitoring to finish. */
+    bool     wait;
+    /* Startup or settling deadline; UINT64_MAX while inactive or waiting for stop. */
+    uint64_t due;
+    /* Track movement stillness independently of startup homing. */
+    still_t  still;
 
-    /* la commande en vol : CMD_FOCUS_GOTO ou CMD_FOCUS_MOVE */
+    /* Host/button movement command awaiting its final acknowledgement. */
     bool     busy;
     uint32_t busy_seq;
 
-    /* la surveillance de l'arrêt, après le 0x1C de q ou de STALLED */
-    uint8_t  stop_sends;              /* envois du 0x1C ; 0 : éteinte */
-    bool     stop_tracked;            /* c'est l'arrêt d'un déplacement suivi (une commande en vol) ; lu allumée seulement */
-    uint16_t unconfirmed;             /* les abandons de l'arrêt d'un déplacement suivi, jamais oubliés (motion_unconfirmed) */
-    uint64_t stop_due;                /* UINT64_MAX éteinte */
-    still_t  stop_still;              /* l'immobilité depuis le 0x1C, suivie à part */
+    uint8_t  stop_sends;              /* Stop attempts; zero disables monitoring. */
+    /* This stop belongs to a tracked command; meaningful only while monitoring. */
+    bool     stop_tracked;
+    /* Tracked stops abandoned without confirmation; retained across session forget. */
+    uint16_t unconfirmed;
+    uint64_t stop_due;                /* UINT64_MAX when stop monitoring is disabled. */
+    /* Independent stillness window starting with stop, not the earlier movement. */
+    still_t  stop_still;
 
-    /* les q dont le 0x1C est retenu jusqu'au 0x04, par sa place dans la file de TRANSACTION : leur accusé final attend
-     * son départ (motion_q_end) */
+    /* Deferred q acknowledgements indexed by TRANSACTION held-send slot. motion_q_end completes
+     * them when the original send finishes. */
     bool     q_held[BSK_TXN_HELD_MAX];
     uint32_t q_seq[BSK_TXN_HELD_MAX];
 } m;
 
-/* La surveillance de l'arrêt, allumée (`sends` envois déjà faits, la fenêtre depuis `now`) ou éteinte (0). */
 static void stop_watch(uint8_t sends, uint64_t now)
 {
     m.stop_sends = sends;
@@ -57,8 +58,8 @@ static void stop_watch(uint8_t sends, uint64_t now)
     m.stop_still.have = false;
 }
 
-/* Le mouvement n'est journalisé que s'il change : motion_forget le remet au repos à chaque session. Un goto n'attend qu'en
- * COMMANDED : ABORTED par q, ou la session oubliée, son 0x1D ne part plus. */
+/* Only COMMANDED may retain a waiting goto; leaving it must cancel m.wait so an abort cannot
+ * later launch that target. */
 static void motion(bsk_motion_state_t st)
 {
     if (m.state != st) bsk_journal_motion((uint8_t)st);
@@ -68,7 +69,6 @@ static void motion(bsk_motion_state_t st)
 
 bool motion_moving(void) { return m.state == MOTION_COMMANDED || m.state == MOTION_MOVING || m.state == MOTION_SETTLING; }
 
-/* L'accusé final de la commande en vol, s'il y en a une. */
 static void cmd_end(bsk_ack_result_t r, bsk_err_t why)
 {
     if (!m.busy) return;
@@ -83,8 +83,8 @@ static void mv_end(bsk_motion_state_t st, bsk_ack_result_t r, bsk_err_t why)
     cmd_end(r, why);
 }
 
-/* COMMANDED -> MOVING : l'immobilité est attendue 10 s au plus, et son suivi repart d'ici : ce qui a été suivi avant le
- * démarrage ne compte pas. */
+/* Restart stillness tracking when movement begins; pre-start stationary samples must not count
+ * towards arrival. */
 static void mv_moving(uint64_t now)
 {
     motion(MOTION_MOVING);
@@ -92,14 +92,12 @@ static void mv_moving(uint64_t now)
     m.still.have = false;
 }
 
-/* -> SETTLING : l'objectif a déclaré l'arrêt ; ARRIVED à l'immobilité. */
 static void mv_settling(uint64_t due)
 {
     motion(MOTION_SETTLING);
     m.due = due;
 }
 
-/* Le 0x1D de la cible, déposé pour la prochaine trame 0x04 : le démarrage attendu 1 s, suivi depuis la position lue. */
 static void mv_send(uint64_t now)
 {
     m.wait = false;
@@ -111,39 +109,41 @@ static void mv_send(uint64_t now)
     m.due = now + (uint64_t)START_MS * MS;
 }
 
-/* La surveillance finie, l'arrêt confirmé ou abandonné : le goto qui attendait part (mv_start). */
+/* Re-admit a tracked goto (host or button) at each 0x1D the SESSION emits: the deferred start
+ * (stop_end) and every retry (motion_expire). Limits that narrowed around the target or became
+ * unknown (lim false) do not guarantee lens_rx's 5-step margin, so the 0x1D is not sent.
+ * Restoration is untracked and not re-admitted: restore.c (changed()) abandons it on different
+ * limits before any retry, since restore_track runs before motion_expire in each step. TRANSACTION
+ * repeating a 0x1D after a failed 0x04 (drive_goto_failed) is not a SESSION emission. */
+static bool aim_ok(void) { return !m.busy || motion_admit(m.target); }
+
+/* Stop monitoring ended: release the waiting goto if its target is still admitted; otherwise it
+ * ends STALLED with nothing emitted, neither 0x1D nor 0x1C. */
 static void stop_end(uint64_t now)
 {
     stop_watch(0, now);
-    if (m.wait) mv_send(now);
+    if (!m.wait) return;
+    if (aim_ok()) mv_send(now);
+    else mv_end(MOTION_STALLED, ACK_FAILED, E_STALL);
 }
 
-/* PLANNING -> COMMANDED : la cible telle quelle. PLANNING n'est jamais publié : la recette d'approche du retour à la
- * marque est calculée par restore.c. Une cible égale à la position mène à ARRIVED dès l'immobilité, bien avant 1 s.
- * Ticket #787 : un arrêt surveillé (le 0x1C de q ou de STALLED, motion_stop, motion_expire) n'est peut-être pas fini dans
- * l'objectif. Le 135 reprend 0x1D et 0x1C au même traitement de trame, le 0x1D d'abord (samyang.md § 2.4, § 4.1) : le
- * 0x1C efface le goto que le 0x1D vient d'armer, ou le goto retarde l'arrêt jusqu'à l'arrêt forcé de 1,2 s (§ 4.5). Le
- * 0x1D attend donc la fin de la surveillance (stop_end) : l'arrêt confirmé, ou le 0x1C abandonné après son troisième
- * envoi, 4,5 s au plus. Jusque-là rien de ce goto n'est émis, ni échu (m.due, UINT64_MAX hors mouvement, le reste) : il
- * n'est ni renvoyé ni STALLED pour avoir attendu ; un 0x1C renvoyé ne peut pas l'évincer, il n'est pas parti. */
+/* The AF 135 can process 0x1D before 0x1C in one cycle, cancelling the new goto or postponing stop
+ * (7_Docs/E-Mount/samyang.md § 2.4, § 4.1, § 4.5). Keep the goto COMMANDED without a deadline
+ * until stop_end confirms or abandons the preceding stop. */
 static void mv_start(uint16_t target, uint64_t now)
 {
     motion(MOTION_COMMANDED);
     m.target = target;
-    m.pos0 = lens_rx()->pos;          /* la position au dépôt (motion_aim), relue au départ du 0x1D */
+    /* Initial position exposed by motion_aim; refreshed when drive receives the target. */
+    m.pos0 = lens_rx()->pos;
     if (m.stop_sends) m.wait = true;
     else mv_send(now);
 }
 
-/* À chaque 0x05 ou 0x06 ; `acked` : un accusé 1D suit le 0x06 dans la trame.
- * Piège : un 0x1D évincé par un nouveau reçoit `1D 00` chez Samyang (automate du 135, § 1.7.4), qu'un goto en COMMANDED
- * lit « borné sur place ». Après un renvoi, cet accusé est donc celui de l'évincé, pas une arrivée : un 135 bloqué reçoit
- * le 0x1D sans bouger ni l'accuser, et le renvoi fabriquait une fausse arrivée. Un renvoi, c'est celui d'ici (m.sends), ou
- * le report par TRANSACTION d'un 0x1D dont le 0x04 a été tenté et a raté, peut-être parti quand même (drive_goto_failed) :
- * l'arrivée se juge alors sur l'état, la position égale à la cible et l'immobilité, ou c'est le renvoi, puis STALLED
- * (décision de l'humain du 2026-10-09). Un report sans émission tentée compte comme une émission unique. Une cible égale à
- * la position arrive toujours par l'immobilité ; une cible que l'objectif bornerait n'est pas émise (bornes du 0x06
- * resserrées). */
+/* A replacement 0x1D can acknowledge the displaced command. After a retry or failed carrying
+ * frame, an acknowledgement alone must not turn a stalled COMMANDED goto into an arrival.
+ * Require movement evidence, or target equality plus stillness; once MOVING, ordinary settling
+ * applies without a target-equality requirement. */
 static void mv_frame(uint8_t type, bool acked, uint64_t now)
 {
     const lens_rx_t *l = lens_rx();
@@ -151,7 +151,7 @@ static void mv_frame(uint8_t type, bool acked, uint64_t now)
     if (m.state == MOTION_COMMANDED) {
         if ((type == 0x06 && l->pos != m.pos0) || (type == 0x05 && l->move != 0)) mv_moving(now);
         else if (acked && m.sends == 1 && !drive_goto_failed())
-            mv_settling(now + (uint64_t)MOVE_STILL_MS * MS);   /* bornée sur place : 1D 00 */
+            mv_settling(now + (uint64_t)MOVE_STILL_MS * MS);
         else if (l->pos == m.target && still(&m.still, now)) mv_end(MOTION_ARRIVED, ACK_COMPLETED, E_OK);
     }
     if (m.state == MOTION_MOVING) {
@@ -164,17 +164,18 @@ static void mv_frame(uint8_t type, bool acked, uint64_t now)
     if (type == 0x06) m.prev06 = l->pos;
 }
 
-/* ─────────────────────────── motion.h ─────────────────────────── */
 
 void motion_init(void) { memset(&m, 0, sizeof m); }
 
 void motion_forget(void)
 {
-    drive_forget();                   /* la boucle vient d'être arrêtée */
+    drive_forget();                   /* Caller has already stopped the transaction loop. */
     motion(MOTION_IDLE);
     m.due = UINT64_MAX;
     stop_watch(0, 0);
-    motion_q_end(0);                  /* un q retenu : son 0x1C abandonné avec la boucle, ACK_FAILED, E_ABORTED */
+    /* Complete held stops as E_ABORTED after loop shutdown, rather than leaving host replies
+     * pending. */
+    motion_q_end(0);
 }
 
 bsk_motion_state_t motion_state(void) { return m.state; }
@@ -191,14 +192,12 @@ bool motion_aim(uint16_t *target, uint16_t *from)
 
 uint16_t motion_unconfirmed(void) { return m.unconfirmed; }
 
-/* Sans bornes connues (lim : sans 0x06, ou un intervalle invalide), toute cible est refusée. */
 bool motion_admit(int64_t target)
 {
     const lens_rx_t *l = lens_rx();
     return l->lim && target >= l->fmin && target <= l->fmax;
 }
 
-/* CMD_FOCUS_GOTO (arg : la cible) et CMD_FOCUS_MOVE (arg : ±n depuis la position lue). */
 void motion_command(const bsk_cmd_t *c, uint64_t now)
 {
     int64_t target = c->op == CMD_FOCUS_MOVE ? (int64_t)lens_rx()->pos + c->arg : (int64_t)c->arg;
@@ -214,21 +213,23 @@ void motion_command(const bsk_cmd_t *c, uint64_t now)
 
 void motion_restore(uint16_t target, uint64_t now) { mv_start(target, now); }
 
-/* Le 0x1C part même sans mouvement. Le mouvement en cours est ABORTED même si le 0x1C n'est pas parti : la consigne est
- * retirée. L'accusé de q est le résultat du premier envoi. */
+/* Withdraw the target and mark current movement ABORTED even if stop transmission fails. q
+ * reports that first send outcome separately from later physical stop confirmation. */
 bsk_err_t motion_stop(uint64_t now)
 {
-    m.stop_tracked = m.busy || (m.stop_sends && m.stop_tracked);   /* un second q reste l'arrêt du goto qu'il surveille */
+    /* A repeated q still monitors the original tracked movement. */
+    m.stop_tracked = m.busy || (m.stop_sends && m.stop_tracked);
     bsk_err_t e = drive_stop();
     if (motion_moving()) mv_end(MOTION_ABORTED, ACK_FAILED, E_ABORTED);
-    stop_watch(e == E_OK ? 1 : 0, now);   /* pas parti, q le dit (ACK_FAILED) : rien à surveiller */
+    /* Immediate send failure is reported to q; disable this stop monitor even though E_BUS
+     * cannot rule out partial transmission. */
+    stop_watch(e == E_OK ? 1 : 0, now);
     return e;
 }
 
-/* L'issue du premier envoi du 0x1C de q, à `now` : son accusé final, et la surveillance s'il est parti. Pas parti, q le dit
- * (ACK_FAILED) : rien à surveiller, et un goto déposé après lui, qui attendait (mv_start), part. Aucun 0x1C ne part
- * après le 0x1D d'un goto : un goto dont le 0x1D est parti (la surveillance finie pendant la retenue) ne la rallume
- * pas. */
+/* Complete q on the original stop-send result. Start monitoring from successful completion, or
+ * release a waiting goto on failure. Do not rearm old stop monitoring after another goto has
+ * already been released; that could send 0x1C after the new 0x1D. */
 static void q_sent(uint32_t seq, bsk_err_t e, uint64_t now)
 {
     if (!motion_moving() || m.wait) {
@@ -242,7 +243,7 @@ void motion_q(uint32_t seq, uint64_t now)
 {
     uint8_t k;
     bsk_err_t e = motion_stop(now);
-    if (e == E_OK && drive_stop_held(&k)) {   /* retenu jusqu'au 0x04 : accusé, et surveillé de nouveau, à son départ */
+    if (e == E_OK && drive_stop_held(&k)) {
         m.q_held[k] = true;
         m.q_seq[k] = seq;
         return;
@@ -262,13 +263,12 @@ void motion_q_end(uint64_t now)
 
 void motion_leave(bsk_err_t why) { cmd_end(ACK_FAILED, why); }
 
-/* L'arrêt confirmé éteint la surveillance : un accusé 1C de toute valeur (1C 00 du 135, 1C 01 du Tamron), ou l'immobilité,
- * pour un objectif qui s'arrête sans accuser (le Sony, peut-être : son accusé du 0x1C n'est pas établi). Seuls les 0x1C de q
- * (motion_stop) et de STALLED (motion_expire) sont surveillés, pas celui du homing de démarrage. */
+/* Accept stillness for lenses without a usable stop acknowledgement; startup homing has its own
+ * monitor. */
 static bool stopped(uint64_t now) { return lens_rx()->ack1c || still(&m.stop_still, now); }
 
-/* Le goto qui attend ne lit pas la trame qui finit l'arrêt : son 0x1D n'est pas parti, l'accusé 1D qu'elle peut porter
- * est celui du goto arrêté (le 135 l'accuse 1D 00 au moteur arrêté, dans le 0x06 de l'accusé 1C). */
+/* Do not feed the frame that ends stop monitoring into the waiting goto: any 1D acknowledgement
+ * in it belongs to the old movement, before the new target was submitted. */
 void motion_frame(uint8_t type, uint64_t now)
 {
     if (type != 0x05 && type != 0x06) return;
@@ -278,15 +278,17 @@ void motion_frame(uint8_t type, uint64_t now)
 
 uint64_t motion_due(void) { return m.stop_due < m.due ? m.stop_due : m.due; }
 
-/* La fenêtre de l'arrêt échue sans accusé 1C ni immobilité : le même 0x1C, ou l'abandon (« arrêt non confirmé »), compté
- * si c'est l'arrêt d'un déplacement suivi (motion_unconfirmed). */
+/* Retry stop after each unconfirmed window; on final give-up increment unconfirmed only for a
+ * tracked host/button movement. */
 static void stop_expire(uint64_t now)
 {
     if (m.stop_sends < SENDS) {
         uint8_t n = (uint8_t)(m.stop_sends + 1);
         bsk_journal_resend(0x1C, n, E_TIMEOUT);
-        (void)drive_stop();           /* le résultat de l'envoi ne change rien : la fenêtre repart */
-        m.stop_sends = n;             /* l'immobilité reste suivie depuis le premier 0x1C */
+        /* Continue monitoring after a retry regardless of its immediate send result. */
+        (void)drive_stop();
+        /* Keep the stillness history from the first stop attempt across retries. */
+        m.stop_sends = n;
         m.stop_due = now + (uint64_t)STOP_MS * MS;
     } else {
         bsk_journal_giveup(0x1C, E_TIMEOUT);
@@ -295,32 +297,32 @@ static void stop_expire(uint64_t now)
     }
 }
 
-/* -> STALLED : ni démarrage ni accusé en 1 s, trois fois, ou pas immobile en 10 s. Le 0x1C part, surveillé comme celui de
- * q : l'état du moteur est inconnu (un 135 bloqué peut se débloquer et finir le goto). Seule différence : un premier 0x1C
- * qui n'est pas parti est surveillé aussi, comme un renvoi (stop_expire) ; q, lui, le dit à l'hôte (ACK_FAILED), STALLED
- * n'a personne à qui le dire. Un 0x1D encore accroché (aucune paire partie depuis le dernier envoi, bsk_txn_attach) est
- * retiré par drive_stop : il ne part pas après l'arrêt.
- * Le même 0x1D n'est renvoyé que là où la carte conclurait à un échec : ni démarrage ni accusé en START_MS. Un objectif
- * qui l'a reçu bouge, ou l'accuse, bien avant ; le renvoyer plus tôt à un 135 qui a reçu le premier fabriquerait une
- * fausse arrivée (mv_frame). */
+/* Retry 0x1D only at the startup-failure boundary, never speculatively while progress is
+ * visible. After retries, a retry refused by aim_ok, or settling timeout, withdraw any attached
+ * target and request stop because a stalled lens can resume later.
+ * Unlike q, STALLED keeps stop monitoring even after an immediate send failure: there is no
+ * separate stop command response to report it through. */
 bool motion_expire(uint64_t now)
 {
-    if (now >= m.stop_due) {          /* jamais avec un 0x1D parti : un goto déposé attend la fin (mv_start) */
+    if (now >= m.stop_due) {
         stop_expire(now);
         return true;
     }
     if (now < m.due) return false;
-    if (m.state == MOTION_COMMANDED && m.sends < SENDS) {
+    if (m.state == MOTION_COMMANDED && m.sends < SENDS && aim_ok()) {
         m.sends++;
         bsk_journal_resend(0x1D, m.sends, E_TIMEOUT);
         drive_goto(m.target);
         m.due = now + (uint64_t)START_MS * MS;
         return true;
     }
-    if (m.state == MOTION_COMMANDED) bsk_journal_giveup(0x1D, E_TIMEOUT);
-    (void)drive_stop();               /* l'objectif arrêté ; parti ou non, la surveillance renvoie (stop_expire) */
+    /* A retry refused by aim_ok is not a give-up after three sends; the journal reports it as
+     * motion stalled. */
+    if (m.state == MOTION_COMMANDED && m.sends >= SENDS) bsk_journal_giveup(0x1D, E_TIMEOUT);
+    (void)drive_stop();
+    /* An earlier 0x1D may have been received, so stop the lens even for a refused target. */
     stop_watch(1, now);
-    m.stop_tracked = m.busy;          /* un goto de l'hôte ou du bouton ; pas le retour à la marque */
+    m.stop_tracked = m.busy;
     mv_end(MOTION_STALLED, ACK_FAILED, E_STALL);
     return true;
 }

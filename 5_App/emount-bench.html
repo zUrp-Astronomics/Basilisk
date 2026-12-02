@@ -1,4 +1,7 @@
 <!doctype html>
+<!-- emount-bench: the bench page of the board, one self-contained file (styles, script, texts). It talks to the board
+     over Web Serial in the line protocol of 7_Docs/PROTOCOL.md and shows its interface in French or English. A copy is
+     attached to each release (basilisk_<version>_bench.html). Tested by 5_App/run.sh. -->
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -65,6 +68,12 @@ input[type=number]{width:96px}
 details summary{cursor:pointer;color:var(--ink2);font-size:12px}
 #btnLang span{color:var(--ink2)}
 #btnLang span.on{color:var(--acc);font-weight:600}
+[hidden]{display:none!important}
+a.btn{background:#2b333b;color:var(--ink);border:1px solid #3b4650;border-radius:4px;padding:6px 10px;text-decoration:none;display:inline-block}
+a.btn:hover{background:#354049}
+.dbg{font-family:var(--mono);font-size:11px;word-break:break-all;color:var(--ink)}
+#capList .st{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px;margin:4px 0}
+#capList button{padding:2px 8px}
 </style>
 </head>
 <body>
@@ -93,6 +102,14 @@ details summary{cursor:pointer;color:var(--ink2);font-size:12px}
       <button id="btnPowerOff" class="danger" data-i18n-title="tip.powerOff" data-i18n="btn.powerOff"></button>
       <button id="btnPowerOn" data-i18n-title="tip.powerOn" data-i18n="btn.powerOn"></button>
       <span class="hint" id="s_power"></span>
+    </div>
+  </section>
+
+  <section class="box" id="secDebug">
+    <h2 data-i18n="box.debug"></h2>
+    <div class="dbg" id="s_debug">—</div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnDebug" data-i18n-title="tip.debug" data-i18n="btn.debug"></button>
     </div>
   </section>
 
@@ -132,7 +149,7 @@ details summary{cursor:pointer;color:var(--ink2);font-size:12px}
     <h2><span data-i18n="box.iris"></span> <span class="hint" id="irisBy"></span></h2>
     <div class="big"><span id="s_fnum">f/—</span> <span class="hint" id="s_irange">—</span></div>
     <div class="slider" id="irisSlider">
-      <input type="range" id="irisRange" min="0" max="21" step="1" value="0">
+      <input type="range" id="irisRange" min="0" max="0" step="1" value="0">
       <span class="val" id="irisRangeVal">f/—</span>
       <div class="stops"></div>
     </div>
@@ -141,6 +158,25 @@ details summary{cursor:pointer;color:var(--ink2);font-size:12px}
       <button id="btnIm">−⅓</button><button id="btnIp">+⅓</button>
     </div>
     <div class="hint" data-i18n="iris.hint"></div>
+  </section>
+
+  <section class="box" id="secCap">
+    <h2 data-i18n="box.cap"></h2>
+    <div class="hint" id="capHint"></div>
+    <div class="row" style="margin-top:6px">
+      <input type="text" id="capName" style="flex:1" autocomplete="off" data-i18n-placeholder="cap.namePh" data-i18n-title="cap.nameTip">
+    </div>
+    <div class="row">
+      <button id="btnCapStart" class="primary" data-i18n-title="tip.capStart" data-i18n="btn.capStart"></button>
+      <button id="btnCapStop" class="warn" data-i18n-title="tip.capStop" data-i18n="btn.capStop"></button>
+      <button id="btnCapNext" data-i18n-title="tip.capNext" data-i18n="btn.capNext"></button>
+    </div>
+    <div class="hint" id="capMsg"></div>
+    <div id="capList"></div>
+    <div class="row" style="margin-top:6px">
+      <button id="btnCapSave" data-i18n-title="tip.capSave" data-i18n="btn.capSave"></button>
+      <a id="capIssue" class="btn" target="_blank" rel="noopener" hidden data-i18n-title="tip.capIssue" data-i18n="btn.capIssue"></a>
+    </div>
   </section>
 
   <details id="bench">
@@ -172,17 +208,16 @@ details summary{cursor:pointer;color:var(--ink2);font-size:12px}
 
 <script>
 'use strict';
-/* ───────────── Langue de l'interface : FR / EN ─────────────
- * TEXTS : chaque texte que la page ecrit pour l'humain, une cle, [francais, anglais] sur une ligne. Les textes restent
- * dans la page (pas de fichier voisin) : ouverte en file://, Chrome refuse d'en lire un. Ne se traduisent pas : le
- * protocole (lignes envoyees et recues, leurs jetons, les noms et champs des trames, NAMES) et les donnees d'objectifs
- * (LENS_NAMES, LENS_BRANDS : le dictionnaire n'entre jamais entre leurs marqueurs, que gen_lens_names.py reecrit).
- * {0}, {1}… : les valeurs inserees. La langue : le choix retenu (localStorage), sinon celle du navigateur (fr… -> FR,
- * toute autre ou absente -> EN). La bascule reecrit l'interface sur place ; le journal est un releve : ses lignes
- * restent dans la langue ou elles ont ete ecrites. */
+/* ───────────── Interface language: FR / EN ─────────────
+ * TEXTS: every text the page writes for the user, one key, [French, English] on one line. The texts stay in the page
+ * (no neighbouring file): opened from file://, Chrome refuses to read one. Not translated: the protocol (lines sent and
+ * received, their tokens, the names and fields of frames, NAMES) and the lens data (LENS_NAMES, LENS_BRANDS: the
+ * dictionary never goes between their markers, which gen_lens_names.py rewrites). {0}, {1}…: the inserted values. The
+ * language: the remembered choice (localStorage), else the browser's (fr… -> FR, any other or none -> EN). The switch
+ * rewrites the interface in place; the journal is a record: its lines stay in the language they were written in. */
 const LANGS=['fr','en'];
-/* Les nombres et les heures suivent la langue. en-GB et non en-US : l'heure du journal en 24 h sans dependre de ce que
- * hour12:false donne pour une locale en 12 h. */
+/* Numbers and times follow the language. en-GB rather than en-US: the journal's time in 24 h, without depending on what
+ * hour12:false gives for a 12 h locale. */
 const LOCALES={fr:'fr-FR',en:'en-GB'};
 const TEXTS={
  'hdr.sub':["objectif Sony E · un protocole (PROTOCOL.md) · poll 5 Hz","Sony E lens · one protocol (PROTOCOL.md) · 5 Hz poll"],
@@ -206,9 +241,9 @@ const TEXTS={
  'unit.celsius':["{0} °C","{0} °C"],
  'unit.rh':["{0} %HR","{0} %RH"],
  'btn.reboot':["Redémarrer l'objectif","Restart lens"],
- 'tip.reboot':["b : oublier l'objectif et refaire toute la séquence de démarrage, sans couper l'alim (en fault : coupée puis rétablie, si câblée)","b: forget the lens and redo the whole start-up sequence, without cutting power (in fault: cut then restored, if wired)"],
+ 'tip.reboot':["b : oublier l'objectif et refaire toute la séquence de démarrage, sans couper l'alim (en fault : coupée puis rétablie)","b: forget the lens and redo the whole start-up sequence, without cutting power (in fault: cut then restored)"],
  'btn.powerOff':["Alim OFF","Power OFF"],
- 'tip.powerOff':["p0 : couper les deux alimentations (si câblées)","p0: cut both power rails (if wired)"],
+ 'tip.powerOff':["p0 : couper les deux alimentations","p0: cut both power rails"],
  'btn.powerOn':["Alim ON","Power ON"],
  'tip.powerOn':["p1 : rétablir (l'objectif reboote tout seul)","p1: restore (the lens reboots by itself)"],
  'box.focus':["Focus","Focus"],
@@ -237,7 +272,7 @@ const TEXTS={
  'log.showPoll':["afficher le poll (f/e/o…)","show the poll (f/e/o…)"],
  'log.decode':["décoder les trames","decode frames"],
  'tip.logOn':["LOG ON : la carte journalise ce qu'elle fait (« * session », « * motion », « * restore »…) et les trames non périodiques « * rx / * tx »","LOG ON: the board logs what it does (“* session”, “* motion”, “* restore”…) and the non-periodic frames “* rx / * tx”"],
- 'tip.logAll':["LOG ALL : chaque trame, les périodiques comprises (0x02, 0x03/0x04, 0x05/0x06 à chaque VD). firmware2 : aucune perdue à 60 Hz, chacune avec son instant ; une trame de la boucle n'y porte que ce qui a changé depuis la précédente de son type (« ~05 60=01 » : l'offset 60 vaut 01 ; « ~03 » seul : identique), la page la reconstruit et la décode ; « * lost » dit des lignes perdues. Firmware v1 : 30 lignes/s au plus, l'excédent est compté","LOG ALL: every frame, periodic ones included (0x02, 0x03/0x04, 0x05/0x06 at each VD). firmware2: none lost at 60 Hz, each with its time; a loop frame carries only what changed since the previous one of its type (“~05 60=01”: offset 60 is 01; “~03” alone: unchanged), the page rebuilds and decodes it; “* lost” reports lost lines. Firmware v1: 30 lines/s at most, the excess is counted"],
+ 'tip.logAll':["LOG ALL : chaque trame, les périodiques comprises (0x02, 0x03/0x04, 0x05/0x06 à chaque VD). Sans plafond de lignes, chacune avec son instant ; une trame de la boucle n'y porte que ce qui a changé depuis la précédente de son type (« ~05 60=01 » : l'offset 60 vaut 01 ; « ~03 » seul : identique), la page la reconstruit et la décode ; « * lost » dit des lignes perdues","LOG ALL: every frame, periodic ones included (0x02, 0x03/0x04, 0x05/0x06 at each VD). No line cap, each with its time; a loop frame carries only what changed since the previous one of its type (“~05 60=01”: offset 60 is 01; “~03” alone: unchanged), the page rebuilds and decodes it; “* lost” reports lost lines"],
  'tip.logOff':["LOG OFF : la carte se tait","LOG OFF: the board goes quiet"],
  'btn.clear':["Effacer","Clear"],
  'btn.export':["Exporter","Export"],
@@ -274,6 +309,7 @@ const TEXTS={
  'log.mute':["carte muette : aucune réponse à « v » en 12 s — déconnexion","board silent: no reply to “v” in 12 s — disconnecting"],
  'log.linkLost':["liaison perdue","link lost"],
  'log.readErr':["lecture : {0}","read: {0}"],
+ 'log.overrun':["plus de {0} octets sans fin de ligne : réception jetée jusqu'à la prochaine fin de ligne","more than {0} bytes without a line end: reception dropped up to the next line end"],
  'log.qDropped':["q : « {0} » retiré de la file","q: “{0}” removed from the queue"],
  'log.notSent':["« {0} » non envoyée : pas de réponse à la resynchronisation (v)","“{0}” not sent: no reply to the resync (v)"],
  'log.unexpected':["(réponse inattendue à « {0} », ignorée) {1}","(unexpected reply to “{0}”, ignored) {1}"],
@@ -286,17 +322,55 @@ const TEXTS={
  'dec.badCk':["checksum faux","bad checksum"],
  'dec.table':["table {0}","table {0}"],
  'dec.untiled':["non pavé","untiled"],
- 'dec.badFrame':["longueur ou fin invalide","bad length or end byte"]
+ 'dec.badFrame':["longueur ou fin invalide","bad length or end byte"],
+ 'box.debug':["Diagnostic de la carte","Board diagnostics"],
+ 'btn.debug':["Relire DEBUG","Read DEBUG again"],
+ 'tip.debug':["DEBUG : le diagnostic de la carte (redémarrage, lignes perdues, tas, piles…), lu à la connexion et affiché tel quel ; la page n'en tire que la cause du dernier redémarrage, affichée à la ligne carte","DEBUG: the board's diagnostics (restart, lost lines, heap, stacks…), read at connection and shown as is; the page takes from it only the cause of the last restart, shown on the board line"],
+ 'box.cap':["Enregistrer un objectif","Record a lens"],
+ 'cap.hintInit':["Première étape, le démarrage : objectif démonté, lancez l'étape, montez l'objectif, attendez « prêt », puis arrêtez-la. Objectif déjà monté : passez à l'étape suivante.","First step, the start-up: with the lens unmounted, start the step, mount the lens, wait for “ready”, then stop it. Lens already mounted: go to the next step."],
+ 'cap.hintStep':["Lancez l'étape, faites le geste qu'elle nomme, puis arrêtez-la : la carte en tient environ 20 s.","Start the step, make the gesture it names, then stop it: the board holds about 20 s of it."],
+ 'cap.namePh':["nom de l'étape","step name"],
+ 'cap.nameTip':["Le nom de l'étape, écrit dans le fichier ; vous pouvez le changer","The step's name, written in the file; you can change it"],
+ 'btn.capStart':["Lancer l'étape","Start step"],
+ 'tip.capStart':["CAPTURE START : la carte enregistre en mémoire tout ce que LOG ALL écrirait, sans plafond ni perte (112 Ko, environ 20 s)","CAPTURE START: the board records in memory everything LOG ALL would write, with no cap and no loss (112 KB, about 20 s)"],
+ 'btn.capStop':["Arrêter l'étape","Stop step"],
+ 'tip.capStop':["CAPTURE STOP puis CAPTURE DUMP : l'enregistrement est arrêté, puis déchargé dans la page","CAPTURE STOP then CAPTURE DUMP: the recording is stopped, then unloaded into the page"],
+ 'btn.capNext':["Étape suivante","Next step"],
+ 'tip.capNext':["Passer cette étape et proposer la suivante","Skip this step and propose the next one"],
+ 'btn.capRedo':["Refaire","Redo"],
+ 'btn.capSave':["Télécharger l'enregistrement (.txt)","Download the recording (.txt)"],
+ 'tip.capSave':["Un seul fichier : l'identité (i) et le diagnostic (DEBUG) relus, puis chaque étape telle que déchargée","One file: the identity (i) and the diagnostics (DEBUG) read again, then each step as unloaded"],
+ 'btn.capIssue':["Ouvrir l'issue GitHub « nouvel objectif »","Open the GitHub “new lens” issue"],
+ 'tip.capIssue':["Le formulaire de GitHub, version du firmware et identité de l'objectif préremplies, dans un nouvel onglet","The GitHub form, firmware version and lens identity filled in, in a new tab"],
+ 'cap.n.init':["démarrage, objectif monté pendant l'enregistrement","start-up, lens mounted during the recording"],
+ 'cap.n.idle':["au repos, commutateurs tels quels","idle, switches as they are"],
+ 'cap.n.switch':["chaque commutateur basculé, un par un","each switch flipped, one at a time"],
+ 'cap.n.ring':["bague tournée dans un sens puis dans l'autre","ring turned one way then the other"],
+ 'cap.n.button':["chaque bouton appuyé, un par un","each button pressed, one at a time"],
+ 'cap.n.more':["étape {0}","step {0}"],
+ 'cap.recording':["Enregistrement en cours : « {0} ». Arrêtez l'étape une fois le geste fait.","Recording: “{0}”. Stop the step once the gesture is done."],
+ 'cap.stepDone':["Étape « {0} » enregistrée : {1} lignes.","Step “{0}” recorded: {1} lines."],
+ 'cap.stepFull':["Étape « {0} » enregistrée, mais arrêtée pleine : la mémoire de la carte s'est remplie ({1} lignes gardées). Refaites-la plus courte si le geste n'y est pas en entier.","Step “{0}” recorded, but stopped full: the board's memory filled up ({1} lines kept). Redo it shorter if the gesture is not all in it."],
+ 'cap.mismatch':["Étape « {0} » incomplète : {1} lignes reçues sur {2} annoncées, {3} octets sur {4}. Refaites l'étape.","Step “{0}” incomplete: {1} lines received out of {2} announced, {3} bytes out of {4}. Redo the step."],
+ 'cap.tooOld':["Le firmware de la carte est trop ancien pour enregistrer (CAPTURE START : « {0} ») : mettez-le à jour.","The board's firmware is too old to record (CAPTURE START: “{0}”): update it."],
+ 'cap.refused':["La carte refuse : {0}","The board refuses: {0}"],
+ 'cap.noReply':["Pas de réponse de la carte à « {0} ».","No reply from the board to “{0}”."],
+ 'cap.dumpFailed':["Étape « {0} » : déchargement raté ({1}). Arrêtez à nouveau l'étape pour le reprendre.","Step “{0}”: unloading failed ({1}). Stop the step again to retry it."],
+ 'cap.lost':["Étape « {0} » perdue : la carte n'a plus son enregistrement ({1}). Relancez l'étape.","Step “{0}” lost: the board no longer has its recording ({1}). Start the step again."],
+ 'cap.redo':["Refaire l'étape {0} : lancez-la, elle remplacera « {1} ».","Redo step {0}: start it, it will replace “{1}”."],
+ 'cap.rowLines':["{0} lignes","{0} lines"],
+ 'cap.rowFull':["arrêtée pleine","stopped full"],
+ 'cap.rowBad':["incomplète","incomplete"],
+ 'cap.saved':["Fichier « {0} » téléchargé. Ouvrez l'issue GitHub et glissez-y ce fichier (champ « Trace file / Fichier de trace »).","File “{0}” downloaded. Open the GitHub issue and drop this file in it (field “Trace file / Fichier de trace”)."]
 };
 const LANG_KEY='emount-bench.lang';
 let LANG=(()=>{ try{ const l=localStorage.getItem(LANG_KEY); if(LANGS.includes(l)) return l; }catch(e){} return /^fr/i.test(navigator.language||'')?'fr':'en'; })();
 const loc=()=>LOCALES[LANG];
-/* Le texte d'une cle dans la langue courante ; une cle absente s'affiche telle quelle (test_app.js les veut toutes). */
+/* The text of a key in the current language; a missing key is shown as is (test_app.js requires every one). */
 function tr(k,...a){ const v=TEXTS[k]; return v?v[LANGS.indexOf(LANG)].replace(/\{(\d)\}/g,(_,i)=>a[i]):k; }
-/* ───────────── Tables de messages (Samyang AF135, rapport 01) ─────────────
- * 0x1B deplace l'iris sur le 135
- * (7_Docs/E-Mount/samyang.md § 4.9), 0x02 est le refus (7_Docs/E-Mount/tamron.md § 2.3), 0x1F n'a pas de
- * role etabli (msg1F). */
+/* ───────────── Message tables (Samyang AF 135) ─────────────
+ * 0x1B moves the iris on the 135 (7_Docs/E-Mount/samyang.md § 4.9), 0x02 is the refusal (7_Docs/E-Mount/tamron.md
+ * § 2.3), 0x1F has no established role (msg1F). */
 const NAMES={0x01:'capabilities',0x02:'refus',0x03:'body-control',0x04:'frame-tick',0x05:'status-main',0x06:'status-focus',
  0x07:'init7',0x08:'body-info',0x09:'init9',0x0A:'info-groups',0x0B:'initB',0x0C:'speed-change',0x0D:'frame-rate',0x10:'homing',
  0x14:'FW-UPDATE-ARM',0x15:'FW-UPDATE-DATA',0x16:'sleep',0x17:'status17',0x19:'msg19',0x1B:'iris-move',0x1C:'af-stop',
@@ -305,15 +379,14 @@ const NAMES={0x01:'capabilities',0x02:'refus',0x03:'body-control',0x04:'frame-ti
 const SIZE_B2L={0x01:33,0x03:21,0x04:14,0x07:2,0x08:9,0x09:5,0x0A:17,0x0B:3,0x0C:2,0x0D:2,0x10:2,0x14:16,0x15:1032,0x16:2,0x19:2,0x1B:6,0x1C:1,0x1D:5,0x1E:5,0x1F:14,0x22:3,0x26:2,0x28:2,0x2E:3,0x2F:3,0x34:24,0x35:2,0x3A:24,0x3B:8,0x3C:8,0x3D:24,0x3E:9,0x3F:2,0x40:19,0x4B:3,0x4C:8};
 const SIZE_L2B={0x01:33,0x02:8,0x07:35,0x08:202,0x09:12,0x0A:17,0x0B:3,0x0C:2,0x0D:2,0x10:2,0x14:2,0x15:2,0x16:2,0x17:3,0x19:2,0x1B:11,0x1C:2,0x1D:2,0x1E:2,0x1F:2,0x22:3,0x26:5,0x28:36,0x2E:3,0x34:24,0x35:40,0x3A:24,0x3B:492,0x3C:4,0x3D:64,0x3E:12,0x3F:66,0x40:19,0x4B:2,0x4C:8};
 
-/* Noms par code LensType2 (0x07 octets 9-10), generes depuis ExifTool par 4_Firmware/gen_lens_names.py */
+/* Names by LensType2 code (0x07 bytes 9-10), generated from ExifTool by 4_Firmware/gen_lens_names.py */
 /*LENS_NAMES_BEGIN*/const LENS_NAMES={1:"Sony LA-EA1 or Sigma MC-11 Adapter",2:"Sony LA-EA2 Adapter",3:"Sony LA-EA3 Adapter",6:"Sony LA-EA4 Adapter",7:"Sony LA-EA5 Adapter",13:"Samyang AF 35-150mm F2-2.8",17:"Samyang RS 21mm F3.5",18:"Samyang RS 28mm F3.5",19:"Samyang RS 32mm F2.8",20:"Samyang AF 35mm F1.4 P FE",21:"Samyang AF 14-24mm F2.8",22:"Samyang AF 24-60mm F2.8",24:"Samyang AF 85mm F1.8 P FE",44:"Metabones Canon EF Smart Adapter",78:"Metabones Canon EF Smart Adapter Mark III or Other Adapter",184:"Metabones Canon EF Speed Booster Ultra",234:"Metabones Canon EF Smart Adapter Mark IV",239:"Metabones Canon EF Speed Booster",24593:"LA-EA4r MonsterAdapter",32784:"Sony E 16mm F2.8",32785:"Sony E 18-55mm F3.5-5.6 OSS",32786:"Sony E 55-210mm F4.5-6.3 OSS",32787:"Sony E 18-200mm F3.5-6.3 OSS",32788:"Sony E 30mm F3.5 Macro",32789:"Sony E 24mm F1.8 ZA or Samyang AF 50mm F1.4",32790:"Sony E 50mm F1.8 OSS or Samyang AF 14mm F2.8",32791:"Sony E 16-70mm F4 ZA OSS",32792:"Sony E 10-18mm F4 OSS",32793:"Sony E PZ 16-50mm F3.5-5.6 OSS",32794:"Sony FE 35mm F2.8 ZA or Samyang Lens",32795:"Sony FE 24-70mm F4 ZA OSS",32796:"Sony FE 85mm F1.8 or Viltrox PFU RBMH 85mm F1.8",32797:"Sony E 18-200mm F3.5-6.3 OSS LE",32798:"Sony E 20mm F2.8",32799:"Sony E 35mm F1.8 OSS",32800:"Sony E PZ 18-105mm F4 G OSS",32801:"Sony FE 12-24mm F4 G",32802:"Sony FE 90mm F2.8 Macro G OSS",32803:"Sony E 18-50mm F4-5.6",32804:"Sony FE 24mm F1.4 GM",32805:"Sony FE 24-105mm F4 G OSS",32807:"Sony E PZ 18-200mm F3.5-6.3 OSS",32808:"Sony FE 55mm F1.8 ZA",32810:"Sony FE 70-200mm F4 G OSS",32811:"Sony FE 16-35mm F4 ZA OSS",32812:"Sony FE 50mm F2.8 Macro",32813:"Sony FE 28-70mm F3.5-5.6 OSS",32814:"Sony FE 35mm F1.4 ZA",32815:"Sony FE 24-240mm F3.5-6.3 OSS",32816:"Sony FE 28mm F2",32817:"Sony FE PZ 28-135mm F4 G OSS",32819:"Sony FE 100mm F2.8 STF GM OSS",32820:"Sony E PZ 18-110mm F4 G OSS",32821:"Sony FE 24-70mm F2.8 GM",32822:"Sony FE 50mm F1.4 ZA",32823:"Sony FE 85mm F1.4 GM or Samyang AF 85mm F1.4",32824:"Sony FE 50mm F1.8",32826:"Sony FE 21mm F2.8 (SEL28F20 + SEL075UWC)",32827:"Sony FE 16mm F3.5 Fisheye (SEL28F20 + SEL057FEC)",32828:"Sony FE 70-300mm F4.5-5.6 G OSS",32829:"Sony FE 100-400mm F4.5-5.6 GM OSS",32830:"Sony FE 70-200mm F2.8 GM OSS",32831:"Sony FE 16-35mm F2.8 GM",32848:"Sony FE 400mm F2.8 GM OSS",32849:"Sony E 18-135mm F3.5-5.6 OSS",32850:"Sony FE 135mm F1.8 GM",32851:"Sony FE 200-600mm F5.6-6.3 G OSS",32852:"Sony FE 600mm F4 GM OSS",32853:"Sony E 16-55mm F2.8 G",32854:"Sony E 70-350mm F4.5-6.3 G OSS",32855:"Sony FE C 16-35mm T3.1 G",32858:"Sony FE 35mm F1.8",32859:"Sony FE 20mm F1.8 G",32860:"Sony FE 12-24mm F2.8 GM",32862:"Sony FE 50mm F1.2 GM",32863:"Sony FE 14mm F1.8 GM",32864:"Sony FE 28-60mm F4-5.6",32865:"Sony FE 35mm F1.4 GM",32866:"Sony FE 24mm F2.8 G",32867:"Sony FE 40mm F2.5 G",32868:"Sony FE 50mm F2.5 G",32871:"Sony FE PZ 16-35mm F4 G",32873:"Sony E PZ 10-20mm F4 G",32874:"Sony FE 70-200mm F2.8 GM OSS II",32875:"Sony FE 24-70mm F2.8 GM II",32876:"Sony E 11mm F1.8",32877:"Sony E 15mm F1.4 G",32878:"Sony FE 20-70mm F4 G",32879:"Sony FE 50mm F1.4 GM",32880:"Sony FE 16mm F1.8 G",32881:"Sony FE 24-50mm F2.8 G",32882:"Sony FE 16-25mm F2.8 G",32884:"Sony FE 70-200mm F4 Macro G OSS II",32885:"Sony FE 16-35mm F2.8 GM II",32886:"Sony FE 300mm F2.8 GM OSS",32887:"Sony E PZ 16-50mm F3.5-5.6 OSS II",32888:"Sony FE 85mm F1.4 GM II",32889:"Sony FE 28-70mm F2 GM",32890:"Sony FE 400-800mm F6.3-8 G OSS",32891:"Sony FE 50-150mm F2 GM",32893:"Sony FE 100mm F2.8 Macro GM OSS",32895:"Sony FE 100-400mm F4.5 GM OSS",33072:"Sony FE 70-200mm F2.8 GM OSS + 1.4X Teleconverter",33073:"Sony FE 70-200mm F2.8 GM OSS + 2X Teleconverter",33076:"Sony FE 100mm F2.8 STF GM OSS (macro mode)",33077:"Sony FE 100-400mm F4.5-5.6 GM OSS + 1.4X Teleconverter",33078:"Sony FE 100-400mm F4.5-5.6 GM OSS + 2X Teleconverter",33079:"Sony FE 400mm F2.8 GM OSS + 1.4X Teleconverter",33080:"Sony FE 400mm F2.8 GM OSS + 2X Teleconverter",33081:"Sony FE 200-600mm F5.6-6.3 G OSS + 1.4X Teleconverter",33082:"Sony FE 200-600mm F5.6-6.3 G OSS + 2X Teleconverter",33083:"Sony FE 600mm F4 GM OSS + 1.4X Teleconverter",33084:"Sony FE 600mm F4 GM OSS + 2X Teleconverter",33085:"Sony FE 70-200mm F2.8 GM OSS II + 1.4X Teleconverter",33086:"Sony FE 70-200mm F2.8 GM OSS II + 2X Teleconverter",33087:"Sony FE 70-200mm F4 Macro G OSS II + 1.4X Teleconverter",33088:"Sony FE 70-200mm F4 Macro G OSS II + 2X Teleconverter",33089:"Sony FE 300mm F2.8 GM OSS + 1.4X Teleconverter",33090:"Sony FE 300mm F2.8 GM OSS + 2X Teleconverter",33091:"Sony FE 400-800mm F6.3-8 G OSS + 1.4X Teleconverter",33092:"Sony FE 400-800mm F6.3-8 G OSS + 2X Teleconverter",33093:"Sony FE 100mm F2.8 Macro GM OSS + 1.4X Teleconverter",33094:"Sony FE 100mm F2.8 Macro GM OSS + 2X Teleconverter",33095:"Sony FE 100-400mm F4.5 GM OSS + 1.4X Teleconverter",33096:"Sony FE 100-400mm F4.5 GM OSS + 2X Teleconverter",49201:"Zeiss Touit 12mm F2.8 or other Touit lens",49202:"Zeiss Touit 32mm F1.8",49203:"Zeiss Touit 50mm F2.8 Macro",49216:"Zeiss Batis 25mm F2",49217:"Zeiss Batis 85mm F1.8",49218:"Zeiss Batis 18mm F2.8",49219:"Zeiss Batis 135mm F2.8",49220:"Zeiss Batis 40mm F2 CF",49232:"Zeiss Loxia 50mm F2",49233:"Zeiss Loxia 35mm F2",49234:"Zeiss Loxia 21mm F2.8",49235:"Zeiss Loxia 85mm F2.4",49236:"Zeiss Loxia 25mm F2.4",49456:"Tamron E 18-200mm F3.5-6.3 Di III VC",49457:"Tamron 28-75mm F2.8 Di III RXD",49458:"Tamron 17-28mm F2.8 Di III RXD",49459:"Tamron 35mm F2.8 Di III OSD M1:2",49460:"Tamron 24mm F2.8 Di III OSD M1:2",49461:"Tamron 20mm F2.8 Di III OSD M1:2",49462:"Tamron 70-180mm F2.8 Di III VXD",49463:"Tamron 28-200mm F2.8-5.6 Di III RXD",49464:"Tamron 70-300mm F4.5-6.3 Di III RXD",49465:"Tamron 17-70mm F2.8 Di III-A VC RXD",49466:"Tamron 150-500mm F5-6.7 Di III VC VXD",49467:"Tamron 11-20mm F2.8 Di III-A RXD",49468:"Tamron 18-300mm F3.5-6.3 Di III-A VC VXD",49469:"Tamron 35-150mm F2-F2.8 Di III VXD",49470:"Tamron 28-75mm F2.8 Di III VXD G2",49471:"Tamron 50-400mm F4.5-6.3 Di III VC VXD",49472:"Tamron 20-40mm F2.8 Di III VXD",49473:"Tamron 17-50mm F4 Di III VXD or Tokina or Viltrox lens",49474:"Tamron 70-180mm F2.8 Di III VXD G2 or Viltrox lens",49475:"Tamron 50-300mm F4.5-6.3 Di III VC VXD",49476:"Tamron 28-300mm F4-7.1 Di III VC VXD",49477:"Tamron 90mm F2.8 Di III Macro VXD",49478:"Tamron 16-30mm F2.8 Di III VXD G2",49479:"Tamron 25-200mm F2.8-5.6 Di III VXD G2",49480:"Tamron 35-100mm F2.8 Di III VXD",49712:"Tokina FiRIN 20mm F2 FE AF",49713:"Tokina FiRIN 100mm F2.8 FE MACRO",49714:"Tokina atx-m 11-18mm F2.8 E",50480:"Sigma 30mm F1.4 DC DN | C",50481:"Sigma 50mm F1.4 DG HSM | A",50482:"Sigma 18-300mm F3.5-6.3 DC MACRO OS HSM | C + MC-11",50483:"Sigma 18-35mm F1.8 DC HSM | A + MC-11",50484:"Sigma 24-35mm F2 DG HSM | A + MC-11",50485:"Sigma 24mm F1.4 DG HSM | A + MC-11",50486:"Sigma 150-600mm F5-6.3 DG OS HSM | C + MC-11",50487:"Sigma 20mm F1.4 DG HSM | A + MC-11",50488:"Sigma 35mm F1.4 DG HSM | A",50489:"Sigma 150-600mm F5-6.3 DG OS HSM | S + MC-11",50490:"Sigma 120-300mm F2.8 DG OS HSM | S + MC-11",50492:"Sigma 24-105mm F4 DG OS HSM | A + MC-11",50493:"Sigma 17-70mm F2.8-4 DC MACRO OS HSM | C + MC-11",50495:"Sigma 50-100mm F1.8 DC HSM | A + MC-11",50499:"Sigma 85mm F1.4 DG HSM | A",50501:"Sigma 100-400mm F5-6.3 DG OS HSM | C + MC-11",50503:"Sigma 16mm F1.4 DC DN | C",50507:"Sigma 105mm F1.4 DG HSM | A",50508:"Sigma 56mm F1.4 DC DN | C",50512:"Sigma 70-200mm F2.8 DG OS HSM | S + MC-11",50513:"Sigma 70mm F2.8 DG MACRO | A",50514:"Sigma 45mm F2.8 DG DN | C",50515:"Sigma 35mm F1.2 DG DN | A",50516:"Sigma 14-24mm F2.8 DG DN | A",50517:"Sigma 24-70mm F2.8 DG DN | A",50518:"Sigma 100-400mm F5-6.3 DG DN OS | C",50521:"Sigma 85mm F1.4 DG DN | A",50522:"Sigma 105mm F2.8 DG DN MACRO | A",50523:"Sigma 65mm F2 DG DN | C",50524:"Sigma 35mm F2 DG DN | C",50525:"Sigma 24mm F3.5 DG DN | C",50526:"Sigma 28-70mm F2.8 DG DN | C",50527:"Sigma 150-600mm F5-6.3 DG DN OS | S",50528:"Sigma 35mm F1.4 DG DN | A",50529:"Sigma 90mm F2.8 DG DN | C",50530:"Sigma 24mm F2 DG DN | C",50531:"Sigma 18-50mm F2.8 DC DN | C",50532:"Sigma 20mm F2 DG DN | C",50533:"Sigma 16-28mm F2.8 DG DN | C",50534:"Sigma 20mm F1.4 DG DN | A",50535:"Sigma 24mm F1.4 DG DN | A",50536:"Sigma 60-600mm F4.5-6.3 DG DN OS | S",50537:"Sigma 50mm F2 DG DN | C",50538:"Sigma 17mm F4 DG DN | C",50539:"Sigma 50mm F1.4 DG DN | A",50540:"Sigma 14mm F1.4 DG DN | A",50543:"Sigma 70-200mm F2.8 DG DN OS | S",50544:"Sigma 23mm F1.4 DC DN | C",50545:"Sigma 24-70mm F2.8 DG DN II | A",50546:"Sigma 500mm F5.6 DG DN OS | S",50547:"Sigma 10-18mm F2.8 DC DN | C",50548:"Sigma 15mm F1.4 DG DN DIAGONAL FISHEYE | A",50549:"Sigma 50mm F1.2 DG DN | A",50550:"Sigma 28-105mm F2.8 DG DN | A",50551:"Sigma 28-45mm F1.8 DG DN | A",50552:"Sigma 35mm F1.2 DG II | A",50553:"Sigma 300-600mm F4 DG OS | S",50554:"Sigma 16-300mm F3.5-6.7 DC OS | C",50555:"Sigma 12mm F1.4 DC | C",50556:"Sigma 17-40mm F1.8 DC | A",50557:"Sigma 200mm F2 DG OS | S",50558:"Sigma 20-200mm F3.5-6.3 DG | C",50559:"Sigma 135mm F1.4 DG | A",50563:"Sigma 35mm F1.4 DG II | A",50564:"Sigma 15mm F1.4 DC | C",50992:"Voigtlander SUPER WIDE-HELIAR 15mm F4.5 III",50993:"Voigtlander HELIAR-HYPER WIDE 10mm F5.6",50994:"Voigtlander ULTRA WIDE-HELIAR 12mm F5.6 III",50995:"Voigtlander MACRO APO-LANTHAR 65mm F2 Aspherical",50996:"Voigtlander NOKTON 40mm F1.2 Aspherical",50997:"Voigtlander NOKTON classic 35mm F1.4",50998:"Voigtlander MACRO APO-LANTHAR 110mm F2.5",50999:"Voigtlander COLOR-SKOPAR 21mm F3.5 Aspherical",51000:"Voigtlander NOKTON 50mm F1.2 Aspherical",51001:"Voigtlander NOKTON 21mm F1.4 Aspherical",51002:"Voigtlander APO-LANTHAR 50mm F2 Aspherical",51003:"Voigtlander NOKTON 35mm F1.2 Aspherical SE",51006:"Voigtlander APO-LANTHAR 35mm F2 Aspherical",51007:"Voigtlander NOKTON 50mm F1 Aspherical",51008:"Voigtlander NOKTON 75mm F1.5 Aspherical",51009:"Voigtlander NOKTON 28mm F1.5 Aspherical",51011:"Voigtlander APO-LANTHAR 28mm F2 Aspherical",51072:"ZEISS Otus ML 50mm F1.4",51073:"ZEISS Otus ML 85mm F1.4",51504:"Samyang AF 50mm F1.4",51505:"Samyang AF 14mm F2.8 or Samyang AF 35mm F2.8",51507:"Samyang AF 35mm F1.4",51508:"Samyang AF 45mm F1.8",51510:"Samyang AF 18mm F2.8 or Samyang AF 35mm F1.8",51512:"Samyang AF 75mm F1.8",51513:"Samyang AF 35mm F1.8",51514:"Samyang AF 24mm F1.8",51515:"Samyang AF 12mm F2.0",51516:"Samyang AF 24-70mm F2.8",51517:"Samyang AF 50mm F1.4 II",51518:"Samyang AF 135mm F1.8",61569:"LAOWA FFII 10mm F2.8 C&D Dreamer",61572:"LAOWA FFII 12mm F2.8 C&D Dreamer",61600:"Thypoch AF 24-50mm F2.8 FE",61760:"Viltrox 135mm F1.8 FE LAB",61761:"Viltrox 28mm F4.5 FE",61762:"Viltrox 35mm F1.2 FE LAB",61763:"Viltrox 85mm F1.4 FE Pro",61766:"Viltrox 40mm F2.5 FE Air",61767:"Viltrox 50mm F2.0 FE Air",61768:"Viltrox 25mm F1.7 E Air",61776:"Viltrox 50mm F1.4 FE Pro",61777:"Viltrox 9mm F2.8 E Air",61778:"Viltrox 14mm F4.0 FE Air",61779:"Viltrox 56mm F1.2 E Pro",61780:"Viltrox 85mm F2.0 FE EVO",61781:"Viltrox 55mm F1.8 FE EVO",61783:"Viltrox 15mm F1.7 E Air",61789:"Viltrox 35mm F1.8 II FE EVO"};const LENS_BRANDS={128:"Sony",129:"Sony",192:"Zeiss",193:"Tamron",194:"Tokina",197:"Sigma",199:"Voigtlander",201:"Samyang",241:"Viltrox"};/*LENS_NAMES_END*/
-/* Mise en page du flux (objectif -> boitier) : la longueur du 0x05 et du 0x06 n'est pas une
- * constante. L'objectif la recalcule a chaque 0x0A d'apres ses masques (7_Docs/E-Mount/samyang.md
- * § 2.3, protocol.md § 7.5 : 0x05 de 109 octets avant tout 0x0A, 97 et 40 avec le masque de la carte ; un
- * FE 24-105 donne aussi 97). La page ne refait pas ce calcul : elle lit la mise en page sur les trames. Le
- * 0x05 et le 0x06 ouvrent leur trame, et seuls des accuses (1D 1F 22 2E 1C 3C, trois au plus)
- * suivent le 0x06 (samyang.md § 4.4) : la zone utile la plus courte d'une trame qui commence par l'un
- * d'eux, depuis le dernier 0x0A vu, est sa longueur. Un 0x0A vu (* tx ou * rx) l'oublie. */
+/* Layout of the stream (lens -> body): the length of the 0x05 and of the 0x06 is not a constant. The lens recomputes it
+ * at each 0x0A from its masks (7_Docs/E-Mount/samyang.md § 2.3, protocol.md § 7.5: a 0x05 of 109 bytes before any
+ * 0x0A, 97 and 40 with the board's mask; an FE 24-105 also gives 97). The page does not redo this computation: it
+ * reads the layout on the frames. The 0x05 and the 0x06 open their frame, and only acknowledgements (1D 1F 22 2E 1C
+ * 3C, three at most) follow the 0x06 (samyang.md § 4.4): the shortest payload of a frame that starts with one of them,
+ * since the last 0x0A seen, is its length. A 0x0A seen (* tx or * rx) forgets it. */
 const LAYOUT={};
 function tile(bytes,len,table,dir){
   const msgs=[]; let i=5; const end=len-3;
@@ -328,15 +401,15 @@ function tile(bytes,len,table,dir){
 function decorate(m,dir){
   const t=m.type;
   if(t===0x40&&m.payload.length===18){ m.svc={main:String.fromCharCode(m.payload[0]),sub:m.payload[1],data:m.payload.slice(2)}; }
-  if(t===0x05&&dir==='L2B'&&m.payload.length>=28){ /* offsets verifies sur AF 135 et FE 24-105 */
+  if(t===0x05&&dir==='L2B'&&m.payload.length>=28){ /* offsets verified on the AF 135 and the FE 24-105 */
     const p=m.payload; m.fields={aperture:p[0]|(p[1]<<8),focus_unit:p[20]|(p[21]<<8),focus_255:p[23],focal_mm:((p[24]|(p[25]<<8))/10).toFixed(1),focal_nom_mm:((p[26]|(p[27]<<8))/10).toFixed(1),move:m.payload.length>60?((p[60]<<24)>>24):undefined};
   }
   if(t===0x07&&dir==='L2B'&&m.payload.length>=11){ const p=m.payload, id=p[9]|(p[10]<<8); m.fields={sig:p[1].toString(16).padStart(2,'0')+p[2].toString(16).padStart(2,'0'),fw:p[5]+'.'+String(p[6]).padStart(2,'0'),lens_id:id,name:LENS_NAMES[id]||(LENS_BRANDS[id>>8]?LENS_BRANDS[id>>8]+' ?':'?')}; }
   if(t===0x06&&dir==='L2B'&&m.payload.length>=4){ const p=m.payload; m.fields={limits:p[0],position:p[2]|(p[3]<<8)}; }
   if(t===0x1D&&dir==='B2L'&&m.payload.length>=4){ const p=m.payload; m.fields={value:p[0]|(p[1]<<8),byte3:p[2],unit:p[3]&3,dir:p[3]>>6,flags:'0x'+p[3].toString(16)}; }
 }
-/* Pavage par la table de tailles et la mise en page lue (LAYOUT), sinon toute la zone utile est
- * UN message (marque untiled), jamais lu au-dela de la zone utile. */
+/* Tiling by the size table and the layout read (LAYOUT); otherwise the whole payload is a single message (marked
+ * untiled), never read beyond the payload. */
 function decodeFrame(bytes, dir){
   if(bytes.length<8||bytes[0]!==0xF0) return null;
   const len=bytes[1]|(bytes[2]<<8);
@@ -354,9 +427,9 @@ function decodeFrame(bytes, dir){
 }
 const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0').toUpperCase()).join(' ');
 const $=id=>document.getElementById(id);
-/* Un texte d'interface affiche par le script se pose par setTr : l'element garde la fonction qui l'ecrit (DYN), et la
- * bascule de langue la rejoue. Cette fonction capture les valeurs du moment, elle ne relit pas l'etat courant : la
- * bascule change la langue de ce qui est affiche, pas ce qui est affiche. Une valeur brute (setText) l'efface. */
+/* An interface text the script displays is set by setTr: the element keeps the function that writes it (DYN), and
+ * the language switch replays it. That function captures the values of the moment, it does not read the current
+ * state again: the switch changes the language of what is shown, not what is shown. A raw value (setText) clears it. */
 const DYN=new Map();
 const setText=(id,t)=>{ DYN.delete(id); const e=$(id); if(e&&e.textContent!==t) e.textContent=t; };
 const setTr=(id,f)=>{ setText(id,f()); DYN.set(id,f); };
@@ -367,25 +440,25 @@ function applyLang(){
   document.querySelectorAll('[data-i18n-placeholder]').forEach(e=>{ e.placeholder=tr(e.dataset.i18nPlaceholder); });
   document.querySelectorAll('#btnLang [data-lang]').forEach(e=>e.classList.toggle('on',e.dataset.lang===LANG));
   for(const [id,f] of DYN){ const e=$(id); if(e) e.textContent=f(); }
+  capLang();
 }
-/* Le choix de l'humain, retenu d'une visite a l'autre quand le stockage le permet ; la page marche sans. */
+/* The user's choice, remembered from one visit to the next when storage allows; the page works without it. */
 function setLang(l){ LANG=l; try{ localStorage.setItem(LANG_KEY,l); }catch(e){} applyLang(); }
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
 /* ───────────── Journal ───────────── */
-/* LOG ALL (PROTOCOL.md, « LOG ALL ») : une trame entiere est la reference de son
- * sens et de son type (son 6e octet) ; « * rx|tx <t> ~<tt>[ s<hh>][ <o>=<hex>]… » en est la difference : le numero de
- * sequence (sinon celui de la reference plus le pas), les octets changes a partir de l'offset <o> compte apres l'octet de
- * type ; la longueur et la somme se recalculent. « * lost <n> » oublie les references. La page reconstruit la trame pour
- * la decoder comme une ligne entiere (la mise en page du 0x0A, les noms) ; le journal enregistre garde les lignes de la
- * carte telles quelles. */
+/* LOG ALL (PROTOCOL.md, "LOG ALL"): a whole frame is the reference of its direction and its type (its 6th byte);
+ * "* rx|tx <t> ~<tt>[ s<hh>][ <o>=<hex>]…" is the difference from it: the sequence number (else the reference's plus
+ * the step), the bytes changed from offset <o>, counted after the type byte; the length and the checksum are
+ * recomputed. "* lost <n>" forgets the references. The page rebuilds the frame to decode it as a whole line (the
+ * layout of the 0x0A, the names); the recorded journal keeps the board's lines as they are. */
 const REFS=new Map();
 function frameRef(dir,bytes){ REFS.set(dir+':'+bytes[5],{bytes:bytes.slice(),step:0}); }
-/* Ce que le decodeur a appris d'un flux (references, morceaux, mise en page) : oublie a chaque (de)connexion, aucun cache
- * d'un flux ne sert au suivant ; et a « * lost », ou la ligne perdue a pu etre un 0x0A. */
+/* What the decoder has learnt from a stream (references, fragments, layout): forgotten at each (dis)connection, no
+ * cache of one stream serves the next; and at "* lost", where the lost line may have been a 0x0A. */
 function forgetFrames(){ REFS.clear(); frags.clear(); for(const k in LAYOUT) delete LAYOUT[k]; }
 const DIFF_RE=/^\* (rx|tx) (\d+) ~([0-9A-F]{2})(?: s([0-9A-F]{2}))?((?: \d+=(?:[0-9A-F]{2})+)*)$/;
-/* La trame d'une ligne de difference : ses octets, null sans reference (ou incoherente), undefined pour une autre ligne. */
+/* The frame of a difference line: its bytes; null without a reference (or an inconsistent one); undefined for another line. */
 function diffFrame(text){
   if(text.startsWith('* lost ')){ forgetFrames(); return undefined; }
   const m=DIFF_RE.exec(text); if(!m) return undefined;
@@ -399,27 +472,30 @@ function diffFrame(text){
   r.bytes=b; return b;
 }
 const log=$('log'); const lines=[]; let lastLine='', lastEl=null, lastRep=0; const frags=new Map();
+/* The largest frame a piece may announce: the firmware's +<off>/<len> marker carries a 16-bit length (journal.c). The
+ * port is whichever the user chose, so a larger total comes from elsewhere, and it would size an array. */
+const FRAG_TOTAL_MAX=65535;
 function addLine(cls, text){
   const t=new Date().toLocaleTimeString(loc(),{hour12:false})+'.'+String(Date.now()%1000).padStart(3,'0');
   lines.push(t+' '+text); if(lines.length>20000) lines.splice(0,lines.length-20000);
-  /* Les references de LOG ALL, les morceaux et la mise en page (LAYOUT, decodeFrame) sont suivis que la case « decoder
-   * les trames » soit cochee ou non : decochee puis recochee, une difference n'est jamais reconstruite contre une
-   * reference perimee, ni une trame pavee d'apres une mise en page d'avant un 0x0A. Seul l'affichage en depend. */
+  /* The LOG ALL references, the fragments and the layout (LAYOUT, decodeFrame) are tracked whether the "decode frames"
+   * box is ticked or not: unticked then ticked again, a difference is never rebuilt against a stale reference, nor a
+   * frame tiled by a layout from before a 0x0A. Only the display depends on it. */
   const show=$('fFrames').checked;
-  const rebuilt=diffFrame(text);   /* avant le regroupement des lignes repetees : le numero avance */
+  const rebuilt=diffFrame(text);   /* before the grouping of repeated lines: the sequence number advances */
   if(text===lastLine&&lastEl){ lastRep++; let n=lastEl.querySelector('.n'); if(!n){ n=document.createElement('span'); n.className='n'; lastEl.appendChild(n); } n.textContent='×'+(lastRep+1); return; }
   lastLine=text; lastRep=0;
   const d=document.createElement('div'); d.className='l '+cls;
   let extra='';
   {
-    const m=rebuilt!==undefined?[text,text.substr(2,2)]:/^\* (rx|tx|b2l) (\d+) (?:\+(\d+)\/(\d+)(?:#(\d+))? )?([0-9A-F]{2}(?: [0-9A-F]{2})*)$/.exec(text);
+    const m=rebuilt!==undefined?[text,text.substr(2,2)]:/^\* (rx|tx) (\d+) (?:\+(\d+)\/(\d+)(?:#(\d+))? )?([0-9A-F]{2}(?: [0-9A-F]{2})*)$/.exec(text);
     if(rebuilt===null) extra='<div class="dec fld">↳ '+tr('dec.noRef')+'</div>';
-    else if(m){
+    else if(m&&!(+m[4]>FRAG_TOTAL_MAX)){ /* m[4]: the total of a piece, absent otherwise. Past the maximum, plain text. */
       let bytes=rebuilt||null; const dir=(m[1]==='rx')?'L2B':'B2L';
       if(!rebuilt&&!m[3]) bytes=m[6].split(' ').map(x=>parseInt(x,16));
-      else if(!rebuilt){ /* fragment « +off/len#id » : reassemble par (sens, numero de trame) — a defaut d'id
-                par (sens, horodatage, longueur) ; un nouveau debut (+0) remplace
-                un assemblage incomplet, qui est signale perdu ; les trous restent des trous */
+      else if(!rebuilt){ /* fragment "+off/len#id": reassembled by (direction, frame number), failing an id
+                by (direction, timestamp, length); a new start (+0) replaces
+                an incomplete assembly, which is reported lost; gaps stay gaps */
         const key=m[1]+':'+(m[5]!==undefined?'#'+m[5]:m[2]+':'+m[4]), off=+m[3], total=+m[4]; const part=m[6].split(' ').map(x=>parseInt(x,16));
         let f=frags.get(key);
         if(f&&off===0&&f.got>0){ extra='<div class="dec fld">↳ '+tr('dec.dropped',f.got,f.bytes.length)+'</div>'; frags.delete(key); f=null; }
@@ -427,7 +503,7 @@ function addLine(cls, text){
         part.forEach((b,k)=>{ if(off+k<total&&f.bytes[off+k]===null){ f.bytes[off+k]=b; f.got++; } });
         if(f.got===total){ bytes=f.bytes; frags.delete(key); } else extra+='<div class="dec">↳ '+tr('dec.fragment',off,total,f.got)+'</div>';
       }
-      if(bytes&&!rebuilt&&m[1]!=='b2l'&&bytes.length>5) frameRef(m[1],bytes);
+      if(bytes&&!rebuilt&&bytes.length>5) frameRef(m[1],bytes);
       const f=bytes?decodeFrame(bytes,dir):null;
       if(f&&show){
         if(!f.err) extra='<div class="dec">↳ len='+f.len+' cls='+f.cls+' seq='+f.seq+(f.ckOk?'':' <span class="fld">'+tr('dec.badCk')+'</span>')+(f.table!=='samyang'?' <span class="fld">'+tr('dec.table',f.table)+'</span>':'')+' · '+f.msgs.map(x=>x.type.toString(16).padStart(2,'0').toUpperCase()+':'+x.name+(x.untiled?' <span class="fld">'+tr('dec.untiled')+'</span>':'')+(x.svc?' <span class="fld">\''+x.svc.main+'\' '+x.svc.sub.toString(16).padStart(2,'0').toUpperCase()+' ['+hex(x.svc.data)+']</span>':'')+(x.fields?' <span class="fld">'+Object.entries(x.fields).filter(([k,v])=>v!==undefined).map(([k,v])=>k+'='+v).join(' ')+'</span>':'')).join(' | ')+'</div>';
@@ -441,19 +517,20 @@ function addLine(cls, text){
   log.scrollTop=log.scrollHeight;
 }
 $('btnClear').onclick=()=>{ log.innerHTML=''; lines.length=0; lastLine=''; lastEl=null; };
-/* L'URL du Blob (tout le journal, 20 000 lignes au plus) est liberee une fois le telechargement parti : le clic le
- * lance, la page n'en garde rien. */
-$('btnExport').onclick=()=>{ const blob=new Blob([lines.join('\n')+'\n'],{type:'text/plain'}); const a=document.createElement('a'), u=URL.createObjectURL(blob); a.href=u; a.download='emount-bench-'+new Date().toISOString().replace(/[:.]/g,'-')+'.txt'; a.click(); setTimeout(()=>URL.revokeObjectURL(u),100); };
+/* A text file offered for download: the journal (Export, 20,000 lines at most) or a recording (capSave). The Blob URL is
+ * released once the download has started: the click starts it, the page keeps nothing. */
+function download(name,text){ const blob=new Blob([text],{type:'text/plain'}); const a=document.createElement('a'), u=URL.createObjectURL(blob); a.href=u; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(u),100); }
+const fileStamp=d=>d.toISOString().replace(/[:.]/g,'-');
+$('btnExport').onclick=()=>download('emount-bench-'+fileStamp(new Date())+'.txt',lines.join('\n')+'\n');
 
-/* ───────────── Port serie : une requete en vol, la ligne suivante (hors « * ») est la reponse.
- * Chaque connexion a une generation : une attente, une file ou une lecture d'une connexion
- * precedente ne touche jamais la suivante. Apres un timeout, la reponse de la commande
- * suivante est validee par sa forme ; ce qui n'y ressemble pas est une tardive, journalisee et
- * ignoree. Les reponses Moonlite (':…#' -> 'XXXX#', ':GV#' -> 2 octets) ont leur propre cadrage. ───────────── */
+/* ───────────── Serial port: one request in flight, the next line (other than "* ") is the reply.
+ * Each connection has a generation: a wait, a queue or a read of a previous connection never touches the next one.
+ * After a timeout, the reply to the next command is validated by its form; what does not match it is a late reply,
+ * logged and ignored. Moonlite replies (':…#' -> 'XXXX#', ':GV#' -> 2 bytes) have their own framing. ───────────── */
 let port=null, reader=null, writer=null, queue=[], pumping=false, waiter=null, connGen=0;
 const enc=new TextEncoder(), dec=new TextDecoder();
-const POLL_CMDS=/^([feoldz]|t)$/;
-/* forme attendue de la reponse a une commande : un « ok », un nombre, y/n... ; null = tout */
+const POLL_CMDS=/^([feoz]|t)$/;
+/* the expected form of the reply to a command: an "ok", a number, y/n...; null = anything */
 function expectFor(cmd){
   const c=cmd[0];
   if(cmd.startsWith(':')) return null;
@@ -466,54 +543,72 @@ function expectFor(cmd){
     if(c==='o') return /^([\d.]+|nc|er\b.*)$/;
     if(c==='t') return /^ext=/;
     if(c==='v') return /^\d+\.\d+$/;
-    if(c==='p') return /^(\d \d|er\b.*)$/;
-    if(c==='g') return /^(ok|aborted|stall|unconfirmed|-)$/; /* PROTOCOL.md § 2 : repond dans tout etat */
-    if(c==='q') return /^(ok|er\b.*)$/; /* PROTOCOL.md § 2 : ok, er nocap stop, er busy boot, er link … */
-    if(c==='z') return /^(-?\d+\.\d\d \d+\.\d\d (-?\d+\.\d\d|-)|-)$/; /* PROTOCOL.md § 2 : <°C> <%RH> <seuil|->, ou - */
+    if(c==='g') return /^(ok|aborted|stall|unconfirmed|-)$/; /* PROTOCOL.md § 2: answers in any state */
+    if(c==='q') return /^(ok|er\b.*)$/; /* PROTOCOL.md § 2: ok, er busy home, er link …, er busy */
+    if(c==='z') return /^(-?\d+\.\d\d \d+\.\d\d (-?\d+\.\d\d|-)|-)$/; /* PROTOCOL.md § 2: <°C> <%RH> <threshold|->, or - */
     return null;
   }
   return /^(ok|er\b.*|nc)$/;
 }
-let lastRxAt=0, needSync=false; /* lastRxAt : derniere ligne de reponse (hors « * ») ; needSync : apres un timeout, resynchroniser avant la commande suivante */
-const MOON_MUTE=/^:(SN|SP|SD|SH|SF|SC|PO|C|\+|-|FG|FQ)/i; /* commandes Moonlite sans reponse : envoyees sans attente */
+let lastRxAt=0, needSync=false; /* lastRxAt: the last reply line (other than "* "); needSync: after a timeout, resynchronise before the next command */
+const MOON_MUTE=/^:(SN|SP|SD|SH|SF|SC|PO|C|\+|-|FG|FQ)/i; /* Moonlite commands without a reply: sent without waiting */
+/* CAPTURE DUMP (PROTOCOL.md § 3.2) is the one command answered by more than one line: the head `ok capture lines=<n>
+ * bytes=<b> full=0|1` (its reply), the n recorded lines, then `capture end lines=<n>`, nothing in between. From the head
+ * on, every line up to the end belongs to the dump (`dump`), whoever still waits for it: the recorded lines start with
+ * "* " but are not journal lines, they never reach addLine (their frame references are the recording's own, not the live
+ * ones). The board writes the dump as fast as USB takes it, which can outlast the 3 s deadline of a command: from the
+ * head on, the deadline is 3 s without a line, re-armed by each line. Past it, the caller gets null and the rest of the
+ * dump is still taken in, up to its end, and dropped: the resync `v` is answered after the end (§ 3.2: a line sent
+ * during the dump waits for its end). The caller judges the dump: lines and bytes received against the head and the
+ * end; nothing is repaired here. */
+const DUMP_CMD=/^CAPTURE DUMP$/i, DUMP_HEAD=/^ok capture lines=(\d+) bytes=(\d+) full=([01])$/, DUMP_END=/^capture end lines=\d+$/;
+let dump=null;
+function dumpLine(l){
+  const d=dump; lastRxAt=Date.now();
+  if(DUMP_END.test(l)){ dump=null; d.end=l; if(waiter===d.w){ waiter=null; d.w.finish(d); } return; }
+  d.lines.push(l); d.bytes+=l.length+1; if(waiter===d.w) d.w.arm();
+}
 function onLine(line){
-  if(line.startsWith('* ')){ addLine(/^\* (rx|b2l) /.test(line)?'rx':/^\* tx /.test(line)?'tx':'ev',line); return; }
-  lastRxAt=Date.now(); /* une ligne de reponse, pas une ligne de journal « * » : elle seule rompt le silence de resync */
+  if(line.startsWith('* ')){ addLine(/^\* rx /.test(line)?'rx':/^\* tx /.test(line)?'tx':'ev',line); return; }
+  lastRxAt=Date.now(); /* a reply line, not a "* " journal line: it alone breaks the resync silence */
   if(waiter){
     if(waiter.expect&&!waiter.expect.test(line)){ addLine('err',tr('log.unexpected',waiter.cmd,line)); return; }
-    const w=waiter; waiter=null; w.resolve(line); return;
+    const w=waiter, m=w.multi&&DUMP_HEAD.exec(line);
+    if(m){ dump={w,head:line,n:+m[1],b:+m[2],full:m[3]==='1',lines:[],bytes:0,end:null}; w.arm(); return; }
+    waiter=null; w.resolve(line); return;
   }
   addLine('ev',tr('log.unsolicited',line));
 }
-/* Une commande sur le fil, sa reponse ou null (timeout, deconnexion). Sans identifiant de requete,
- * la reponse tardive d'une commande expiree serait prise pour celle de la suivante quand elles ont
- * la meme forme (deux « ok », deux nombres) : apres un timeout, `needSync` impose une
- * resynchronisation (resync) avant la commande suivante. */
+/* A command on the wire; its reply, or null (timeout, disconnection). Without a request identifier, the late reply of
+ * an expired command would be taken for that of the next one when they have the same form (two "ok", two numbers):
+ * after a timeout, `needSync` forces a resynchronisation (resync) before the next command. */
 function send(cmd, quiet, gen){
   return new Promise(async res=>{
     if(!writer||gen!==connGen){ res(null); return; }
     const show=!(quiet||(POLL_CMDS.test(cmd)&&!$('fPoll').checked));
     if(show) addLine('cmd','> '+cmd);
     const moon=cmd.startsWith(':');
-    if(moon&&MOON_MUTE.test(cmd)){ /* muette : rien a attendre, pas de faux timeout */
+    if(moon&&MOON_MUTE.test(cmd)){ /* silent: nothing to wait for, no false timeout */
       try{ await writer.write(enc.encode(cmd)); res(''); }catch(e){ res(null); } return;
     }
-    /* l'echeance et l'echec de l'ecriture ne touchent que CETTE attente (w) : l'ecriture peut echouer apres l'echeance,
-       quand l'attente en place est deja celle de la commande suivante */
-    const w={cmd,gen,expect:expectFor(cmd),moonFixed:moon&&/^:GV#$/i.test(cmd)?2:0,moon,
+    /* the deadline and a failed write touch only this wait (w): the write can fail after the deadline, when the wait in
+       place already belongs to the next command. A dump (multi) resolves with what it received (finish: head, lines,
+       end), and re-arms its deadline at its head and at each line (arm, dumpLine). */
+    let timer=null; const secs=moon?0.8:3;
+    const w={cmd,gen,expect:expectFor(cmd),moonFixed:moon&&/^:GV#$/i.test(cmd)?2:0,moon,multi:!moon&&DUMP_CMD.test(cmd),
       resolve:l=>{ clearTimeout(timer); if(show) addLine(l.startsWith('er')?'err':'ok',l); res(l); },
-      cancel:()=>{ clearTimeout(timer); res(null); }};
-    const timer=setTimeout(()=>{ if(waiter===w){ waiter=null; needSync=true; if(show) addLine('err',tr('log.timeout',(moon?0.8:3).toLocaleString(loc()))); res(null); } },moon?800:3000);
-    waiter=w;
+      finish:d=>{ clearTimeout(timer); if(show){ addLine('ok',d.head); addLine('ok',d.end); } res(d); },
+      cancel:()=>{ clearTimeout(timer); res(null); },
+      arm:()=>{ clearTimeout(timer); timer=setTimeout(()=>{ if(waiter===w){ waiter=null; needSync=true; if(show) addLine('err',tr('log.timeout',secs.toLocaleString(loc()))); res(null); } },secs*1000); }};
+    w.arm(); waiter=w;
     try{ await writer.write(enc.encode(cmd+(moon?'':'\n'))); }catch(e){ clearTimeout(timer); if(waiter===w) waiter=null; res(null); }
   });
 }
-/* Resynchronisation : la carte traite les lignes dans l'ordre, donc quand elle a repondu sa version
- * (« 1.3 ») a un `v` envoye APRES la commande expiree, toute reponse tardive de celle-ci est deja
- * passee (et a ete ignoree par la forme « x.y » attendue). On exige ensuite 100 ms de silence (PROTOCOL.md § 6) :
- * sans ligne de reponse ; les lignes de journal « * » ne le rompent pas (sous LOG ON/ALL, jusqu'a
- * 30 par seconde, il n'arriverait jamais). Pas de plafond : la
- * commande ne part pas avant ce silence. Trois `v` sans reponse : le canal reste a resynchroniser (needSync). */
+/* Resynchronisation: the board handles lines in order, so once it has answered its version ("1.3") to a `v` sent
+ * after the expired command, any late reply of that command has already gone by (and was ignored by the expected
+ * "x.y" form). Then 100 ms of silence are required (PROTOCOL.md § 6): no reply line; the "* " journal lines do not
+ * break it (under LOG ON/ALL, up to 30 per second, it would never come). No cap: the command does not go out before
+ * this silence. Three `v` without a reply: the channel still has to be resynchronised (needSync). */
 async function resync(gen){
   for(let i=0;i<3&&gen===connGen;i++){
     const v=await send('v',true,gen);
@@ -523,14 +618,13 @@ async function resync(gen){
   }
   return false;
 }
-/* Les deplacements du focus (PROTOCOL.md § 2 : f<n>, f±n, m<n>, jg ; Moonlite :FG#) : q les retire de la file. */
+/* The focus moves (PROTOCOL.md § 2: f<n>, f±n, m<n>, jg; Moonlite :FG#): q withdraws them from the queue. */
 const MOVE_CMDS=/^(f[+-]?\d+|m\d+|jg|:FG#)$/i;
-/* File des requetes, une seule en vol. « q » (arret) passe devant toute requete en attente,
- * scrutation comprise, et retire de la file les deplacements en attente (leur promesse rend null) :
- * sinon ils partiraient juste apres lui et le moteur repartirait. Il attend la requete en vol (sa reponse ou
- * son echeance). Apres une echeance, la resynchronisation est une etape de la file, jouee avant la
- * requete suivante quelle qu'elle soit, q compris : q ne recoit jamais la tardive d'une autre
- * commande (le « ok » d'un f<n> a sa forme). Sans echeance, q ne paie aucun retard. */
+/* Request queue, one request in flight. "q" (stop) goes before any waiting request, polling included, and withdraws
+ * the waiting moves from the queue (their promise returns null): otherwise they would go out right after it and the
+ * motor would start again. It waits for the request in flight (its reply or its deadline). After a deadline, the
+ * resynchronisation is a step of the queue, played before the next request whatever it is, q included: q never
+ * receives the late reply of another command (the "ok" of an f<n> has its form). Without a deadline, q pays no delay. */
 function ask(cmd, quiet){
   return new Promise(res=>{
     const job={cmd,quiet,res};
@@ -544,45 +638,58 @@ function ask(cmd, quiet){
 }
 async function pump(){
   if(pumping) return;
-  pumping=true; const gen=connGen; /* la file est videe a chaque (de)connexion : ses requetes sont de cette generation */
+  pumping=true; const gen=connGen; /* the queue is emptied at each (dis)connection: its requests belong to this generation */
   try{
     while(gen===connGen&&queue.length){
-      /* une commande ne part jamais sur un canal non resynchronise : sans resynchronisation, elle rend null sans
-         partir, et la suivante la retente */
+      /* a command never goes out on a channel that is not resynchronised: without resynchronisation it returns null
+         without going out, and the next one retries it */
       if(needSync&&!await resync(gen)){
         if(gen!==connGen||!queue.length) break;
         const job=queue.shift(); addLine('err','[app] '+tr('log.notSent',job.cmd)); job.res(null); continue;
       }
       if(gen!==connGen||!queue.length) break;
-      const job=queue.shift(); /* relue apres la resync : un q arrive pendant passe devant */
+      const job=queue.shift(); /* read again after the resync: a q that arrived meanwhile goes first */
       job.res(await send(job.cmd,job.quiet,gen));
     }
   }finally{ if(gen===connGen) pumping=false; }
 }
-/* (de)connexion : toute requete en attente rend null, une pompe de l'ancienne generation s'arrete seule */
+/* (dis)connection: every waiting request returns null; a pump of the old generation stops by itself */
 function flushQueue(){ const q=queue; queue=[]; pumping=false; q.forEach(j=>j.res(null)); }
+/* The longest run the page holds without a line end, in characters of the decoded text, which never outnumber the bytes
+ * received: no real line reaches it (BSK_HOST_REPLY_MAX is 1536, a journal line at most 320, bsk_host.h, bsk_journal.h). */
+const RX_RUN_MAX=4096;
 async function readLoop(gen){
-  let buf='';
+  /* skipping: a run went past RX_RUN_MAX; everything is dropped through its line end, as rx_task does on the board, so
+     that the tail of the run never passes for a reply and one run is reported once, however long it lasts. */
+  let buf='', skipping=false;
   const rd=reader;
   try{
     while(gen===connGen&&rd){
       const {value,done}=await rd.read();
-      if(gen!==connGen) return; /* la connexion a change PENDANT la lecture : ces octets sont a l'ancienne, on ne les livre pas */
+      if(gen!==connGen) return; /* the connection changed during the read: these bytes belong to the old one and are not delivered */
       if(done) break;
       buf+=dec.decode(value,{stream:true});
       for(;;){
         const w=waiter;
-        if(buf.startsWith('*')){ /* ligne d'evenement « * … » : toujours terminee par \n, demultiplexee AVANT tout cadrage Moonlite (LOG ON pendant :GV#) */
+        /* the first line only: during a Moonlite wait, whole lines may queue behind a late reply until its 0.8 s deadline */
+        const eol=buf.indexOf('\n');
+        if(skipping){ if(eol<0){ buf=''; break; } buf=buf.slice(eol+1); skipping=false; continue; }
+        if((eol<0?buf.length:eol)>RX_RUN_MAX){ addLine('err','[app] '+tr('log.overrun',RX_RUN_MAX)); skipping=true; continue; }
+        if(dump){ /* a dump, between its head and its end: each line is its own, kept as received */
+          const i=buf.indexOf('\n'); if(i<0) break;
+          const l=buf.slice(0,i); buf=buf.slice(i+1); dumpLine(l); continue;
+        }
+        if(buf.startsWith('*')){ /* an event line "* …": always ended by \n, demultiplexed before any Moonlite framing (LOG ON during :GV#) */
           const i=buf.indexOf('\n'); if(i<0) break;
           const l=buf.slice(0,i).replace(/\r$/,''); buf=buf.slice(i+1); onLine(l); continue;
         }
-        if(w&&w.moon){ /* Moonlite : 2 octets fixes (GV) ou jusqu'au '#' */
+        if(w&&w.moon){ /* Moonlite: 2 fixed bytes (GV) or up to the '#' */
           if(w.moonFixed){ if(buf.length>=w.moonFixed){ const l=buf.slice(0,w.moonFixed); buf=buf.slice(w.moonFixed); onLine(l); continue; } break; }
           const k=buf.indexOf('#'); if(k>=0){ const l=buf.slice(0,k+1); buf=buf.slice(k+1); onLine(l); continue; } break;
         }
-        { /* reponse Moonlite sans attente Moonlite (hex + '#', sans fin de ligne, PROTOCOL.md § 4) : la
-             tardive d'une commande expiree. Cadree a son '#', jamais collee a la ligne qui suit ;
-             c'est une ligne de reponse : elle rompt le silence. */
+        { /* a Moonlite reply without a Moonlite wait (hex + '#', no line end, PROTOCOL.md § 4): the late reply of an
+             expired command. Framed at its '#', never glued to the line that follows; it is a reply line: it breaks
+             the silence. */
           const m=/^[0-9A-Fa-f]+#/.exec(buf);
           if(m){ buf=buf.slice(m[0].length); lastRxAt=Date.now(); addLine('err',tr('log.lateMoon',m[0])); continue; }
         }
@@ -594,8 +701,8 @@ async function readLoop(gen){
   }catch(e){ if(gen===connGen&&port) addLine('err','[app] '+tr('log.readErr',e.message)); }
   if(gen===connGen&&port){ addLine('err','[app] '+tr('log.linkLost')); await disconnect(); }
 }
-/* Une seule connexion a la fois : le bouton est rendu inactif des le clic, avant requestPort et open (deux clics
- * ouvraient deux ports) ; connecting tient jusqu'a la fin de connect, reussie ou non. */
+/* One connection at a time: the button is disabled from the click, before requestPort and open (otherwise two clicks
+ * open two ports); connecting holds until the end of connect, successful or not. */
 let connecting=false;
 async function connect(){
   if(connecting||port) return;
@@ -605,12 +712,11 @@ async function connect(){
     await port.open({baudRate:115200});
     const gen=++connGen;
     writer=port.writable.getWriter(); reader=port.readable.getReader();
-    /* Deux `v` au plus. L'ouverture du port peut redemarrer la carte : un `v` envoye pendant son
-     * demarrage est perdu. Le second passe par la resynchronisation que son echeance impose
-     * (PROTOCOL.md § 6 : jusqu'a 3 `v` de 3 s, puis 100 ms de silence), et ne part pas sans elle : une carte
-     * muette se voit en 4 echeances de `v`, 12 s, et la page se deconnecte.
-     * Une carte qui repond au premier `v` ne paie aucun retard. */
-    flushQueue(); waiter=null; needSync=false;
+    /* Two `v` at most. Opening the port can restart the board: a `v` sent during its start-up is lost. The second goes
+     * through the resynchronisation its deadline imposes (PROTOCOL.md § 6: up to 3 `v` of 3 s, then 100 ms of
+     * silence), and does not go out without it: a mute board shows in 4 deadlines of `v`, 12 s, and the page
+     * disconnects. A board that answers the first `v` pays no delay. */
+    flushQueue(); waiter=null; dump=null; needSync=false;
     readLoop(gen);
     setTr('connTxt',()=>tr('conn.opening')); $('btnConnect').disabled=true; $('btnDisconnect').disabled=false;
     let v=await ask('v',true);
@@ -618,20 +724,24 @@ async function connect(){
     if(gen!==connGen) return;
     if(v===null){ addLine('err','[app] '+tr('log.mute')); await disconnect(); return; }
     $('connDot').classList.add('on'); setTr('connTxt',()=>tr('conn.on'));
-    /* `v` est la version du firmware de la carte ; la cause de son dernier redemarrage est dans DEBUG
-     * (labo), lue une fois : un redemarrage de la carte fait tomber le port. */
+    /* `v` is the version of the board's firmware; the cause of its last restart is in DEBUG (lab), read once: a restart
+     * of the board drops the port. The DEBUG line is shown as is (and kept for a recording's file), then the page
+     * starts the board's journal itself: at connection the page, not the user, starts the journal and reads the
+     * diagnostics. */
     L.ver=v; addLine('ev','[app] '+tr('log.firmware',v));
-    const dbg=parseKV(await ask('DEBUG',true)); if(gen!==connGen) return; L.reset=dbg.reset||null;
+    const d0=await ask('DEBUG',true); if(gen!==connGen) return;
+    L.debug=d0; setText('s_debug',d0===null?'—':d0); L.reset=parseKV(d0).reset||null;
+    await ask('LOG ON'); if(gen!==connGen) return;
     await refreshAll(); if(gen!==connGen) return;
     startPoll();
   }catch(e){ addLine('err','[app] '+e.message); await disconnect(); }
   finally{ connecting=false; }
 }
 async function disconnect(){
-  connGen++;                       /* tout ce qui appartient a l'ancienne connexion est invalide */
+  connGen++;                       /* everything that belongs to the old connection is invalid */
   stopPoll(); busyPoll=false;
   if(waiter){ const w=waiter; waiter=null; w.cancel(); }
-  flushQueue(); needSync=false; forgetFrames();
+  flushQueue(); dump=null; needSync=false; forgetFrames();
   const p=port, r=reader, wr=writer; port=reader=writer=null;
   try{ if(r){ await r.cancel().catch(()=>{}); r.releaseLock(); } }catch(e){}
   try{ if(wr){ wr.releaseLock(); } }catch(e){}
@@ -643,23 +753,23 @@ $('btnConnect').onclick=connect; $('btnDisconnect').onclick=disconnect;
 if(!('serial' in navigator)){ $('serialNote').hidden=false; $('btnConnect').disabled=true; }
 $('cli').onsubmit=e=>{ e.preventDefault(); const c=$('cliIn').value.trim(); if(c){ ask(c); $('cliIn').value=''; } };
 
-/* ───────────── Etat objectif (a partir de t, i, j, r, a, o, f, e) ─────────────
- * `t` ne porte que l'etat de la carte (ext, present, boot_state, busy, power_off, last_op, mf, oss, et ring, que la page
- * n'affiche qu'avec la ligne `t`) ; l'identite, la marque (`j`) et les bornes se lisent par leur lettre. Le
- * role de la bague suit le commutateur de l'objectif : la page ne le force pas. n, w, l (er nocap) et d (toujours -)
- * ne sont pas servis : la page ne les lit pas. */
-/* moveWatch : un deplacement lance par la page (son `ok` recu), dont la fin (e -> n) fait lire `g` ; stopWatchUntil :
- * apres `aborted` ou `stall`, l'instant jusqu'ou `g` est relu, l'arret non confirme arrivant apres (PROTOCOL.md § 3 :
- * trois 0x1C, 4,5 s apres le premier). */
-const L={present:false,fault:false,ready:false,ext:false,ver:null,reset:null,pos:null,min:null,max:null,mark:null,moving:null,fnum:null,fmin:null,fmax:null,lastOp:'',moveWatch:false,stopWatchUntil:0};
-/* Un objectif pret : la carte en `ready` (boot_state, PROTOCOL.md § 5), son identite lue (refreshAll). De `powering` a
- * `restoring` et en `recovering`, les lettres qui ont besoin de l'objectif repondent `er busy boot` ; en fault,
- * `er fault` (§ 7). L.ready ne se pose qu'une fois `i` lu en `ready` : la page n'annonce jamais « pret » sans le nom
- * que rend la carte (la premiere trace sur la carte reelle, le 2026-10-19 : « [app] pret : - » en plein demarrage). */
+/* ───────────── Lens state (from t, i, j, r, a, o, f, e) ─────────────
+ * `t` carries only the state of the board (ext, present, boot_state, busy, power_off, last_op, mf, oss, and ring,
+ * which the page shows only with the `t` line); the identity, the mark (`j`) and the limits are read by their letter.
+ * The role of the ring follows the lens's switch: the page does not force it. n, w, l (er nocap) and d (always -) are
+ * not served: the page does not read them. */
+/* moveWatch: a move started by the page (its `ok` received), whose end (e -> n) makes `g` read; stopWatchUntil: after
+ * `aborted` or `stall`, the instant until which `g` is read again, the unconfirmed stop arriving later (PROTOCOL.md
+ * § 3: three 0x1C, 4.5 s after the first). */
+const L={present:false,fault:false,ready:false,ext:false,ver:null,reset:null,debug:null,pos:null,min:null,max:null,mark:null,moving:null,fnum:null,fmin:null,fmax:null,lastOp:'',moveWatch:false,stopWatchUntil:0};
+/* A ready lens: the board in `ready` (boot_state, PROTOCOL.md § 5), its identity read (refreshAll). From `powering` to
+ * `restoring` and in `recovering`, the letters that need the lens answer `er busy boot`; in fault, `er fault` (§ 7).
+ * L.ready is set only once `i` is read in `ready`: the page never announces a lens as ready without the name the board
+ * returns. A `t` in `ready` does not suffice: the board can leave `ready` before `i`, which then answers an error. */
 const lensReady=()=>L.present&&L.ready;
-/* La ligne d'etat : absent, FAULT avec sa raison (le jeton de last_op=boot:er:"<jeton>", § 5), pret, sinon l'etape du
- * demarrage ou de la reprise ou en est la carte (boot_state). En `ready` sans identite lue, refreshAll y ecrit
- * « prete, identite non lue ». */
+/* The state line: absent, FAULT with its reason (the token of last_op=boot:er:"<token>", § 5), ready, else the step
+ * of the start-up or of the recovery the board is at (boot_state). In `ready` without an identity read, refreshAll
+ * writes "ready, identity not read" there. */
 function stateText(t){
   const present=L.present, fault=L.fault;
   return ()=>{
@@ -668,7 +778,7 @@ function stateText(t){
     return t.boot_state==='ready'?tr('state.ready'):tr('state.busy',t.boot_state||'?');
   };
 }
-/* Ce qui n'est plus su (objectif retire ou en fault, deconnexion) s'affiche « — » et ne sert plus a calculer. */
+/* What the page stops knowing (lens removed or in fault, disconnection) shows "—" and enters no computation. */
 function forgetLens(){
   L.pos=L.min=L.max=L.mark=L.fnum=L.fmin=L.fmax=L.moving=null; irisTarget=null; L.moveWatch=false; L.stopWatchUntil=0;
   focusDragging=irisDragging=false;
@@ -677,17 +787,17 @@ function forgetLens(){
   applyPanels(); applyLimits();
 }
 const num=x=>(x===undefined||x===null||x==='-1'||x==='-')?null:parseInt(x,10);
-/* cle=valeur ; une valeur peut contenir des segments entre guillemets, avec des espaces, n'importe
- * ou (id="Sony 24.0mm …", last_op=boot:er:"lost") ; les guillemets qui entourent
- * toute la valeur sont retires */
+/* key=value; a value can contain quoted segments, with spaces, anywhere (id="Sony 24.0mm …", last_op=boot:er:"lost");
+ * the quotes that surround the whole value are removed */
 function parseKV(line){ const o={}; if(!line) return o; for(const m of line.matchAll(/(\w+)=((?:[^\s"]|"[^"]*")*)/g)){ const v=m[2]; o[m[1]]=/^"[^"]*"$/.test(v)?v.slice(1,-1):v; } return o; }
 function isNum(s){ return typeof s==='string'&&/^-?\d+$/.test(s); }
-/* Tout l'etat relu, a la connexion et a chaque changement de present, de fault ou de `ready` (pollSlow). Hors `ready`,
- * rien n'est lu de l'objectif. Chaque arrivee en `ready` s'annonce une fois au journal, avec le nom que rend `i` ; sans
- * ce nom (la carte sortie de `ready` entre `t` et `i`, ou pas de reponse), la page ne tient pas l'objectif pour pret
- * (L.ready reste faux), la ligne d'etat le dit des ce `t`, et le `t` suivant relance la lecture. */
+/* The whole state read again, at connection and at each change of present, of fault or of `ready` (pollSlow). Outside
+ * `ready`, nothing is read from the lens. Each arrival in `ready` is announced once in the journal, with the name `i`
+ * returns; without this name (the board left `ready` between `t` and `i`, or no reply), the page does not hold the
+ * lens for ready (L.ready stays false), the state line says so from this `t`, and the next `t` starts the reading
+ * again. */
 async function refreshAll(){
-  const gen=connGen; /* une continuation de l'ancienne connexion ne touche pas la nouvelle */
+  const gen=connGen; /* a continuation of the old connection does not touch the new one */
   const t=parseKV(await ask('t',true)); if(gen!==connGen) return;
   if(t.ext) setTr('s_board',boardLine(t));
   if(t.last_op) L.lastOp=t.last_op;
@@ -705,17 +815,17 @@ async function refreshAll(){
   if(m){ L.fmin=+m[1]; L.fmax=+m[2]; } else { L.fmin=L.fmax=null; }
   applyPanels(); applyLimits();
   await pollSlow(); if(gen!==connGen) return; await pollFast(); if(gen!==connGen) return;
-  if(!lensReady()) return; /* sortie de `ready` pendant la lecture : pollSlow l'a vu et relu */
+  if(!lensReady()) return; /* left `ready` during the reading: pollSlow has seen it and read again */
   setTr('s_state',stateText(t)); addLine('ev','[app] '+tr('log.ready',i));
 }
-/* Meme interface pour tout objectif : les commandes de mouvement (focus, marque, ouverture) sont actives en `ready`
- * seulement ; ce que l'objectif ne sert pas repond `er nocap …` dans le journal. Stop (`q`) est actif des qu'un objectif
- * est la, dans tout etat : seul moyen, depuis la page, d'arreter un mouvement qu'elle n'a pas lance (le retour qui finit
- * un demarrage, `restoring`) ; la carte decide de son effet et sa reponse s'affiche au journal (PROTOCOL.md § 2, `q`).
- * La page ne porte que ce que la carte sert. Inactif se voit par controle (:disabled, la feuille de style), le meme dans
- * les deux sections : aucune section n'est attenuee, Stop vit dans Focus et doit se voir actif. */
+/* The same interface for every lens: the motion commands (focus, mark, aperture) are active in `ready` only; what the
+ * lens does not serve answers `er nocap …` in the journal. Stop (`q`) is active as soon as a lens is there, in any
+ * state: the only way, from the page, to stop a motion it did not start (the return that ends a start-up,
+ * `restoring`); the board decides its effect and its reply is shown in the journal (PROTOCOL.md § 2, `q`). The page
+ * carries only what the board serves. Inactive shows per control (:disabled, the style sheet), the same in both
+ * sections: no section is dimmed, Stop lives in Focus and must look active. */
 function applyPanels(){
-  const on=lensReady(), ap=on&&L.fmin!==null; /* l'ouverture se regle dans la plage lue (a) : sans elle, rien a calculer */
+  const on=lensReady(), ap=on&&L.fmin!==null; /* the aperture is set within the range read (a): without it, nothing to compute */
   document.querySelectorAll('#secFocus button, #secFocus input').forEach(e=>e.disabled=!on);
   $('btnStop').disabled=!L.present;
   document.querySelectorAll('#secIris button, #secIris input').forEach(e=>e.disabled=!ap);
@@ -727,23 +837,22 @@ function applyLimits(){
     fr.min=L.min; fr.max=L.max; $('focusTarget').min=L.min; $('focusTarget').max=L.max;
     const mn=L.min, mx=L.max; setTr('scMin',()=>tr('scale.near',mn.toLocaleString(loc()))); setTr('scMax',()=>tr('scale.far',mx.toLocaleString(loc())));
     $('scHome').style.display='none';
-    const mk=$('scMark'), span=L.max-L.min; /* min = max : une seule position, a gauche (pas de division par zero) */
+    const mk=$('scMark'), span=L.max-L.min; /* min = max: a single position, on the left (no division by zero) */
     if(L.mark!==null&&L.mark>=L.min&&L.mark<=L.max){ mk.style.left=(span>0?(L.mark-L.min)/span*100:0).toFixed(1)+'%'; mk.style.display=''; } else mk.style.display='none';
     setTr('focusHint',()=>tr('focus.hintLimits',mn,mx));
   } else { fr.min=0; fr.max=65535; $('focusTarget').min=0; $('focusTarget').max=65535; setTr('scMin',()=>tr('limits.unknown',0)); setText('scMax','65535'); $('scHome').style.display='none'; $('scMark').style.display='none'; setTr('focusHint',()=>tr('focus.hintUnknown')); }
-  if(L.fmin!==null&&L.fmax!==null){
-    const st=stopsFor(L.fmin,L.fmax); if(st.join()!==STOPS.join()){ STOPS=st; ir.max=STOPS.length-1; irisScale(); }
-    { const a=L.fmin, b=L.fmax; setTr('s_irange',()=>tr('iris.range',a,b)); }
-  } else setText('s_irange','—');
+  const known=L.fmin!==null&&L.fmax!==null, st=known?stopsFor(L.fmin,L.fmax):[];
+  if(st.join()!==STOPS.join()){ STOPS=st; ir.max=STOPS.length-1; irisScale(); }
+  if(known){ const a=L.fmin, b=L.fmax; setTr('s_irange',()=>tr('iris.range',a,b)); } else setText('s_irange','—');
 }
 
-/* ───────────── Poll : f/e a 5 Hz ; z, t, r, j, o a 1 Hz ───────────── */
+/* ───────────── Poll: f/e at 5 Hz; z, t, r, j, o at 1 Hz ───────────── */
 let pollTimer=null, slowTick=0, busyPoll=false;
-/* Un rappel appartient a la connexion qui l'a lance : apres une (de)connexion, il ne continue pas (pas de pollSlow) et
- * ne rend pas busyPoll, qui est a la nouvelle. */
+/* A callback belongs to the connection that started it: after a (dis)connection it does not go on (no pollSlow) and
+ * does not release busyPoll, which belongs to the new one. */
 function startPoll(){ stopPoll(); const gen=connGen; pollTimer=setInterval(async()=>{ if(busyPoll||!writer||gen!==connGen) return; busyPoll=true; try{ await pollFast(); if(gen===connGen&&++slowTick%5===0) await pollSlow(); }finally{ if(gen===connGen) busyPoll=false; } },200); }
 function stopPoll(){ if(pollTimer){ clearInterval(pollTimer); pollTimer=null; } }
-/* La version vient de `v`, la cause du redemarrage de DEBUG (lus a la connexion), l'etat de `t`. */
+/* The version comes from `v`, the cause of the restart from DEBUG (both read at connection), the state from `t`. */
 function boardLine(t){ const ver=L.ver, reset=L.reset; return ()=>tr('board.fw',ver||'?')+(reset?tr('board.reset',reset):'')+tr('board.boot',t.boot_state)+(t.last_op&&t.last_op!=='-:ok'?tr('board.lastOp',t.last_op):''); }
 function powerLine(t){ return ()=>t.power_off==='1'?tr('power.off'):''; }
 async function pollFast(){
@@ -752,13 +861,17 @@ async function pollFast(){
   const f=await ask('f',true); if(gen!==connGen) return;
   if(isNum(f)){ L.pos=+f; setText('s_focus',f); focusSliderSet(+f); }
   else if(f==='nc'){ L.present=false; addLine('err','[app] '+tr('log.lensGone')); await refreshAll(); return; }
+  /* An error (the only form left, expectFor): the board says it does not know the position. The slider stays where it
+   * is, it is also a control; a drag keeps its own value. A silence (null) says nothing of the position: it takes the
+   * deadline and the resynchronisation of the transport. */
+  else if(f!==null){ L.pos=null; setText('s_focus','—'); if(!focusDragging) setText('focusRangeVal','—'); }
   const e=await ask('e',true); if(gen!==connGen) return; L.moving=(e==='y')?true:(e==='n'?false:null); { const mv=L.moving; setTr('s_moving',()=>mv===true?tr('move.moving'):(mv===null?tr('move.unknown',e===null?tr('move.noReply'):e):'')); }
   if(e==='n'&&L.moveWatch){ L.moveWatch=false; await moveEnd(gen); }
 }
-/* La fin d'un deplacement lance par la page : `g` (PROTOCOL.md § 2), pas DEBUG (decision de l'humain : DEBUG n'est pas
- * une interface de production). Toute autre reponse qu'`ok` est signalee, au journal et dans le panneau Focus :
- * `aborted` comme un arret demande (un evenement : une annulation n'est pas un echec, PROTOCOL.md § 2, ligne q), le reste
- * (stall, unconfirmed, -, pas de reponse) comme une erreur. */
+/* The end of a move started by the page: `g` (PROTOCOL.md § 2), not DEBUG, which is not a production interface. Any
+ * reply other than `ok` is reported, in the journal and in the Focus panel: `aborted` as a requested stop (an event:
+ * a cancellation is not a failure, PROTOCOL.md § 2, line q), the rest (stall, unconfirmed, -, no reply) as an
+ * error. */
 async function moveEnd(gen){
   const g=await ask('g',true); if(gen!==connGen) return;
   L.stopWatchUntil=(g==='aborted'||g==='stall')?Date.now()+6000:0;
@@ -766,10 +879,10 @@ async function moveEnd(gen){
   moveReport(g);
 }
 function moveReport(g){ const stop=g==='aborted', w=()=>g===null?tr('move.noG'):stop?tr('move.stopped'):g; addLine(stop?'ev':'err','[app] '+tr('log.moveEnd',w())); setTr('s_move',()=>tr('move.last',w())); $('s_move').style.color=stop?'':'var(--bad)'; }
-/* `z` (PROTOCOL.md § 2) : la temperature, l'humidite et le seuil de condensation que la carte calcule, affiches tels
- * quels (le seuil n'est pas recalcule ici : le meme chiffre que le driver INDI) ; le seuil est un point de rosee s'il est
- * positif ou nul, de givre s'il est negatif. Ce que la carte ne connait pas (`-`), ou une autre reponse, s'affiche « — ».
- * Lu a 1 Hz, objectif ou non. */
+/* `z` (PROTOCOL.md § 2): the temperature, the humidity and the condensation threshold the board computes, shown as
+ * they are (the threshold is not recomputed here: the same figure as the INDI driver); the threshold is a dew point
+ * if it is positive or zero, a frost point if negative. What the board does not know (`-`), or another reply, shows
+ * "—". Read at 1 Hz, lens or not. */
 function showClimate(z){
   const m=/^(-?\d+\.\d\d) (\d+\.\d\d) (-?\d+\.\d\d|-)$/.exec(z||''), c=m&&m[3]!=='-'?m[3]:null;
   const n=v=>(+v).toLocaleString(loc(),{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -783,18 +896,18 @@ async function pollSlow(){
   const t=parseKV(await ask('t',true)); if(gen!==connGen) return;
   const hadLimits=L.min!==null;
   if(t.last_op&&t.last_op!==L.lastOp){ L.lastOp=t.last_op; if(t.last_op!=='-:ok'&&!t.last_op.endsWith(':ok')) addLine('err','[app] '+tr('log.lastOp',t.last_op)); else if(t.last_op!=='-:ok') addLine('ev','[app] '+tr('log.lastOp',t.last_op)); }
-  /* objectif mis ou retire, fault, arrivee en `ready` ou sortie (un demarrage, une reprise) : tout est relu */
+  /* lens mounted or removed, fault, arrival in `ready` or departure (a start-up, a recovery): everything is read again */
   if((t.present==='1')!==L.present||(t.boot_state==='fault')!==L.fault||(t.boot_state==='ready')!==L.ready){ await refreshAll(); return; }
   setTr('s_power',powerLine(t)); setTr('s_state',stateText(t));
   if(t.ext) setTr('s_board',boardLine(t));
   if(!lensReady()) return;
-  { /* bornes, marque : par leur lettre (`r`, `j`), pas dans `t` */
+  { /* limits, mark: by their letter (`r`, `j`), not in `t` */
     const r=await ask('r',true); if(gen!==connGen) return; const rm=/^(\d+)-(\d+)$/.exec(r||''), tmin=rm?+rm[1]:null, tmax=rm?+rm[2]:null;
     const mk=await ask('j',true); if(gen!==connGen) return; const tmark=isNum(mk)?+mk:null; if(tmark!==L.mark){ L.mark=tmark; applyLimits(); }
     if(tmin!==L.min||tmax!==L.max){ L.min=tmin; L.max=tmax; applyPanels(); applyLimits();
       if(tmin===null&&hadLimits) addLine('ev','[app] '+tr('limits.unknown',r||tr('move.noReply'))); } }
   const o=await ask('o',true); if(gen!==connGen) return; L.fnum=o&&/^[\d.]+$/.test(o)?+o:null; irisRefresh();
-  if(L.stopWatchUntil&&Date.now()<L.stopWatchUntil){ /* un arret pas encore confirme : g peut passer a unconfirmed */
+  if(L.stopWatchUntil&&Date.now()<L.stopWatchUntil){ /* a stop not yet confirmed: g can turn to unconfirmed */
     const g=await ask('g',true); if(gen!==connGen) return;
     if(g==='unconfirmed'){ L.stopWatchUntil=0; moveReport(g); }
   } else L.stopWatchUntil=0;
@@ -803,16 +916,17 @@ async function pollSlow(){
 
 /* ───────────── Focus ───────────── */
 const fr=$('focusRange'), fsl=$('focusSlider');
-/* Un glissement va de pointerdown au relachement. Valeur changee : `change` lance le deplacement et le termine. Relache
- * sans changer de valeur (pas de `change`), ou annule (pointercancel) : il se termine la, et le curseur reprend la
- * position (focus) ou l'ouverture rapportee. Ecoute sur le document : le relachement peut tomber hors du curseur. */
+/* A drag goes from pointerdown to the release. Value changed: `change` starts the move and ends the drag. Released
+ * without changing the value (no `change`), or cancelled (pointercancel): the drag ends there, and the slider takes
+ * back the position (focus) or the reported aperture. Listened to on the document: the release can fall outside the
+ * slider. */
 let focusDragging=false, focusDown=null;
-function focusSliderSet(v){ if(focusDragging||isNaN(v)||fr.disabled) return; fr.value=Math.max(+fr.min,Math.min(+fr.max,v)); setTr('focusRangeVal',()=>v+' '+tr('unit.steps')); fsl.classList.remove('pending'); }
+function focusSliderSet(v){ if(focusDragging||fr.disabled) return; fr.value=Math.max(+fr.min,Math.min(+fr.max,v)); setTr('focusRangeVal',()=>v+' '+tr('unit.steps')); fsl.classList.remove('pending'); }
 fr.addEventListener('pointerdown',()=>{ focusDragging=true; focusDown=fr.value; });
 fr.addEventListener('input',()=>{ focusDragging=true; setText('focusRangeVal','→ '+fr.value); fsl.classList.add('pending'); $('focusTarget').value=fr.value; });
 fr.addEventListener('change',async()=>{ focusDragging=false; await focusGoto(parseInt(fr.value,10)); });
-/* Un deplacement de la page : accepte (`ok`), sa fin est suivie (moveWatch) ; un nouveau deplacement efface le
- * resultat du precedent et arrete la surveillance de son arret (la carte l'arrete aussi, PROTOCOL.md § 3). */
+/* A move of the page: accepted (`ok`), its end is followed (moveWatch); a new move clears the result of the previous
+ * one and stops watching its stop (the board stops it too, PROTOCOL.md § 3). */
 async function move(cmd){ const r=await ask(cmd); if(r==='ok'){ L.moveWatch=true; L.stopWatchUntil=0; setText('s_move',''); } return r; }
 async function focusGoto(t){ if(isNaN(t)) return; const r=await move('f'+t); if(r!=='ok'){ addLine('err','[app] '+tr('log.moveRefused',r)); fsl.classList.remove('pending'); } }
 $('btnFgoto').onclick=()=>focusGoto(parseInt($('focusTarget').value,10));
@@ -821,23 +935,24 @@ $('btnStop').onclick=()=>ask('q');
 $('btnMarkSet').onclick=()=>ask('js'); $('btnMarkGo').onclick=()=>move('jg');
 $('btnReboot').onclick=()=>ask('b'); $('btnPowerOff').onclick=()=>ask('p0'); $('btnPowerOn').onclick=()=>ask('p1');
 
-/* ───────────── Ouverture : tiers de diaphragme ───────────── */
-/* les crans usuels : ceux de la table `thirds` de host.c (f/ x10), f/45 compris */
+/* ───────────── Aperture: thirds of a stop ───────────── */
+/* the usual stops: those of the `thirds` table of host.c (f/ x10), f/45 included */
 const FSTOPS=[1,1.1,1.2,1.4,1.6,1.8,2,2.2,2.5,2.8,3.2,3.5,4,4.5,5,5.6,6.3,7.1,8,9,10,11,13,14,16,18,20,22,25,29,32,36,40,45];
-let STOPS=FSTOPS.slice(5);
-/* les crans entre les bornes lues (a), les bornes comprises meme hors cran : le curseur atteint l'une et l'autre */
+/* the scale of the slider: the stops of the range read, none without a range; written by applyLimits alone */
+let STOPS=[];
+/* the stops between the limits read (a), the limits included even off a stop: the slider reaches both */
 function stopsFor(fmin,fmax){ const r=FSTOPS.filter(f=>f>=fmin-0.05&&f<=fmax+0.05); if(!r.length||Math.abs(r[0]-fmin)>0.05) r.unshift(fmin); if(Math.abs(r[r.length-1]-fmax)>0.05) r.push(fmax); return r; }
 function stopIdx(f){ let b=0,d=1e9; STOPS.forEach((x,i)=>{ const e=Math.abs(x-f); if(e<d){d=e;b=i;} }); return b; }
 const ir=$('irisRange'), irv=$('irisRangeVal'), isl=$('irisSlider');
 let irisDragging=false, irisDown=null, irisTarget=null;
 function irisScale(){ const s=isl.querySelector('.stops'), n=STOPS.length-1; s.innerHTML=''; STOPS.forEach((f,i)=>{ if(i%3===0||i===n){ const e=document.createElement('span'); e.style.left=(n>0?i/n*100:0)+'%'; e.textContent=f; s.appendChild(e); } }); }
-irisScale(); ir.max=STOPS.length-1;
 function irisRefresh(){
   const reached=irisTarget!==null&&L.fnum!==null&&Math.abs(L.fnum-irisTarget)<=0.05;
   setText('s_fnum',(L.fnum!==null?'f/'+L.fnum:'f/—')+(irisTarget!==null&&!reached?' → f/'+irisTarget:''));
   if(reached){ isl.classList.remove('pending'); irisTarget=null; }
   if(!irisDragging&&L.fnum!==null&&irisTarget===null) ir.value=stopIdx(L.fnum);
-  if(!irisDragging) irv.textContent=L.fnum===null&&irisTarget===null?'f/—':'f/'+STOPS[+ir.value];
+  /* no scale, no stop to name: `o` can answer while the reply to `a` is lost */
+  if(!irisDragging) irv.textContent=STOPS.length&&(L.fnum!==null||irisTarget!==null)?'f/'+STOPS[+ir.value]:'f/—';
 }
 ir.addEventListener('pointerdown',()=>{ irisDragging=true; irisDown=ir.value; });
 function dragEnd(cancel){
@@ -849,15 +964,122 @@ ir.addEventListener('input',()=>{ irisDragging=true; irv.textContent='→ f/'+ST
 ir.addEventListener('change',async()=>{ irisDragging=false; await irisGoto(STOPS[+ir.value]); });
 async function irisGoto(f){ if(L.fmin===null){ addLine('err','[app] '+tr('log.irisRangeUnknown')); return; } irisTarget=f; isl.classList.add('pending'); const r=await ask('a'+f); if(r!=='ok'){ addLine('err','[app] '+tr('log.irisRefused',r)); irisTarget=null; isl.classList.remove('pending'); } }
 $('btnIopen').onclick=()=>irisGoto(STOPS[0]);
-/* ±⅓ depuis l'ouverture rapportee (o) : inconnue, rien a calculer */
+/* ±⅓ from the reported aperture (o): unknown, nothing to compute */
 function irisStep(d){ if(L.fnum===null){ addLine('err','[app] '+tr('log.irisUnknown')); return; } return irisGoto(STOPS[Math.max(0,Math.min(STOPS.length-1,stopIdx(L.fnum)+d))]); }
 $('btnIm').onclick=()=>irisStep(-1);
 $('btnIp').onclick=()=>irisStep(1);
 
-/* ───────────── Journal de la carte ───────────── */
+/* ───────────── The board's journal ───────────── */
 $('btnLogOn').onclick=()=>ask('LOG ON'); $('btnLogAll').onclick=()=>ask('LOG ALL'); $('btnLogOff').onclick=()=>ask('LOG OFF');
+/* DEBUG read again on demand, shown as is: no field of this reading is used. DEBUG is not a production interface
+ * (moveEnd); the one field the page reads is `reset`, once, at connection (connect). */
+$('btnDebug').onclick=async()=>{ const d=await ask('DEBUG'); if(d!==null) setText('s_debug',d); };
 
-/* ───────────── Langue : les textes de depart, la bascule ───────────── */
+/* ───────────── Recording a lens: CAPTURE (PROTOCOL.md § 3.2) ─────────────
+ * The wizard chains named steps. Each is one recording of the board (CAPTURE START, then CAPTURE STOP), unloaded at once
+ * (CAPTURE DUMP) and kept here with its lines as received: nothing is filtered, masked or analysed (by design:
+ * the trace is the user's), and the lens identity is not checked. The board holds one recording at a time,
+ * 112 KB, about 20 s: hence the steps. The first proposed step is started with no lens, which is then mounted: a
+ * recording started without a lens holds the whole start-up (§ 3.2). A step can be skipped, renamed, redone in place.
+ * The package is one .txt file whose format is 7_Docs/RECORDING.md (capPacket writes it, the file names it).
+ * CAP.state: 'idle', or 'rec' from an accepted CAPTURE START until a dump is kept (a failed dump stays 'rec': stopping
+ * again retries it, CAPTURE STOP then answering `er range stopped`). CAP.busy: a wizard command is in flight. */
+const RECORDING_DOC='7_Docs/RECORDING.md';
+const ISSUE_URL='https://github.com/zUrp-Astronomics/basilisk/issues/new?template=new-lens.yml';
+const CAP={state:'idle',busy:false,name:'',stop:null,steps:[],next:0,redo:null,auto:''};
+const CAP_NAMES=[()=>tr('cap.n.init'),()=>tr('cap.n.idle'),()=>tr('cap.n.switch'),()=>tr('cap.n.ring'),()=>tr('cap.n.button')];
+/* The proposed name of the next step; a name the user has not changed follows the language. */
+function capPropose(){ const k=CAP.next; CAP.auto=k<CAP_NAMES.length?CAP_NAMES[k]():tr('cap.n.more',k+1); $('capName').value=CAP.auto; }
+function capLang(){ if($('capName').value===CAP.auto) capPropose(); renderCap(); }
+/* A dump received whole: as many lines and bytes as its head announces, and an end that says the same count. */
+const capWhole=d=>d.lines.length===d.n&&d.bytes===d.b&&d.end==='capture end lines='+d.n;
+function capSay(f,bad){ setTr('capMsg',f); $('capMsg').style.color=bad?'var(--bad)':''; }
+/* The disabled state set here is what keeps a wizard command from running out of turn: capStart, capStop, capNext, capRedo
+ * and capSave are reached only by their button and do not test CAP again. Each change of CAP is followed by renderCap in
+ * the same turn of the event loop. A click that got through would send a second CAPTURE command, which the board answers
+ * without sending anything to the lens (PROTOCOL.md § 3.2). */
+function renderCap(){
+  const rec=CAP.state==='rec', off=CAP.busy||rec, init=CAP.next===0&&CAP.redo===null;
+  $('btnCapStart').disabled=off; $('btnCapStop').disabled=CAP.busy||!rec; $('btnCapNext').disabled=off; $('capName').disabled=off;
+  $('btnCapSave').disabled=off||!CAP.steps.length;
+  setTr('capHint',()=>init?tr('cap.hintInit'):tr('cap.hintStep'));
+  const list=$('capList'); list.innerHTML='';
+  CAP.steps.forEach((s,k)=>{
+    const row=document.createElement('div'), nm=document.createElement('span'), info=document.createElement('span'), redo=document.createElement('button');
+    row.className='st'; nm.className='capname'; nm.textContent=(k+1)+'. '+s.name; info.className='hint';
+    info.textContent=tr('cap.rowLines',s.dump.lines.length)+(s.dump.full?' · '+tr('cap.rowFull'):'')+(capWhole(s.dump)?'':' · '+tr('cap.rowBad'));
+    redo.textContent=tr('btn.capRedo'); redo.disabled=off; redo.onclick=()=>capRedo(k);
+    row.appendChild(nm); row.appendChild(info); row.appendChild(redo); list.appendChild(row);
+  });
+}
+/* A recording left running on the board (the page reloaded during a step) makes CAPTURE START answer `er busy capture`:
+ * it is stopped and a new one started. Any other refusal is a firmware without CAPTURE (`er nocap`, or older). */
+async function capStart(){
+  const name=$('capName').value.trim()||CAP.auto; CAP.busy=true; renderCap();
+  try{
+    let r=await ask('CAPTURE START');
+    if(r==='er busy capture'){ await ask('CAPTURE STOP'); r=await ask('CAPTURE START'); }
+    if(r===null) capSay(()=>tr('cap.noReply','CAPTURE START'),true);
+    else if(/^er busy capture/.test(r)) capSay(()=>tr('cap.refused',r),true);
+    else if(!/^ok size=\d+$/.test(r)) capSay(()=>tr('cap.tooOld',r),true);
+    else { CAP.state='rec'; CAP.name=name; CAP.stop=null; capSay(()=>tr('cap.recording',name)); }
+  }finally{ CAP.busy=false; renderCap(); }
+}
+/* CAPTURE STOP: `ok lines=…` stopped now, `er range full` stopped by itself when full, `er range stopped` stopped by an
+ * earlier STOP (its dump failed, or its reply was lost); the first answer is the one kept. Any other answer (`er range
+ * empty`: the board restarted) means the recording is gone. Then CAPTURE DUMP; the dump is kept whole or not (capWhole),
+ * and a gap is reported, never hidden. */
+async function capStop(){
+  const name=CAP.name; CAP.busy=true; renderCap();
+  try{
+    const st=await ask('CAPTURE STOP');
+    if(st===null){ capSay(()=>tr('cap.noReply','CAPTURE STOP'),true); return; }
+    if(!/^ok lines=\d+ bytes=\d+$/.test(st)&&st!=='er range full'&&st!=='er range stopped'){ CAP.state='idle'; capSay(()=>tr('cap.lost',name,st),true); return; }
+    if(CAP.stop===null) CAP.stop=st;
+    const d=await ask('CAPTURE DUMP');
+    if(d===null||typeof d==='string'){ capSay(()=>tr('cap.dumpFailed',name,d===null?tr('move.noReply'):d),true); return; }
+    const step={name,stop:CAP.stop,dump:d}, n=d.lines.length;
+    if(CAP.redo!==null){ CAP.steps[CAP.redo]=step; CAP.redo=null; } else { CAP.steps.push(step); CAP.next++; }
+    CAP.state='idle'; capPropose();
+    if(!capWhole(d)) capSay(()=>tr('cap.mismatch',name,n,d.n,d.bytes,d.b),true);
+    else if(d.full) capSay(()=>tr('cap.stepFull',name,n),true);
+    else capSay(()=>tr('cap.stepDone',name,n));
+  }finally{ CAP.busy=false; renderCap(); }
+}
+function capNext(){ CAP.redo=null; CAP.next++; capPropose(); setText('capMsg',''); renderCap(); }
+function capRedo(k){ const nm=CAP.steps[k].name; CAP.redo=k; $('capName').value=nm; capSay(()=>tr('cap.redo',k+1,nm)); renderCap(); }
+/* The package: a header (the date, `v` read at connection, `i` and DEBUG read now, DEBUG read at connection), then each
+ * step, its CAPTURE STOP answer, its dump head, what was received, its lines as unloaded, its end. The layout is
+ * 7_Docs/RECORDING.md, which says how to read it; a change here changes it in the same commit. */
+function capPacket(date,v,i,dbg,dbg0,steps){
+  const raw=x=>x===null||x===undefined?'(no reply)':x;
+  const out=['# emount-bench lens recording','# format: '+RECORDING_DOC+' (https://github.com/zUrp-Astronomics/basilisk)','# date: '+date,
+             '# v: '+raw(v),'# i: '+raw(i),'# DEBUG: '+raw(dbg),'# DEBUG at connection: '+raw(dbg0),'# steps: '+steps.length];
+  steps.forEach((s,k)=>{
+    const d=s.dump;
+    out.push('','=== step '+(k+1)+': '+s.name,'# CAPTURE STOP: '+raw(s.stop),'# CAPTURE DUMP: '+d.head,'# received: lines='+d.lines.length+' bytes='+d.bytes);
+    for(const l of d.lines) out.push(l);
+    out.push('# end: '+d.end);
+  });
+  return out.join('\n')+'\n';
+}
+/* The "new lens" form (.github/ISSUE_TEMPLATE/new-lens.yml): `firmware` and `identity` filled in by the URL, ids fixed by
+ * the form's header; `page` is left to the user (the page does not know its release), the file cannot be attached by a
+ * URL: the user drops it. */
+function issueUrl(fw,id){ return ISSUE_URL+(fw?'&firmware='+encodeURIComponent(fw):'')+(id?'&identity='+encodeURIComponent(id):''); }
+async function capSave(){
+  CAP.busy=true; renderCap();
+  try{
+    const i=await ask('i',true), dbg=await ask('DEBUG',true); if(dbg!==null) setText('s_debug',dbg);
+    const now=new Date(), name='emount-bench-recording-'+fileStamp(now)+'.txt';
+    download(name,capPacket(now.toISOString(),L.ver,i,dbg,L.debug,CAP.steps));
+    const a=$('capIssue'); a.href=issueUrl(L.ver,i!==null&&!/^er\b/.test(i)?i:null); a.hidden=false;
+    capSay(()=>tr('cap.saved',name));
+  }finally{ CAP.busy=false; renderCap(); }
+}
+$('btnCapStart').onclick=capStart; $('btnCapStop').onclick=capStop; $('btnCapNext').onclick=capNext; $('btnCapSave').onclick=capSave;
+
+/* ───────────── Language: the starting texts, the switch ───────────── */
 setTr('connTxt',()=>tr('conn.off')); setTr('scMin',()=>tr('scale.unknown')); setTr('focusHint',()=>tr('focus.hint'));
 $('btnLang').onclick=()=>setLang(LANG==='fr'?'en':'fr');
 showClimate(null);

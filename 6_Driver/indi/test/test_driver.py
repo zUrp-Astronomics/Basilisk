@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# SOURCE: 6_Driver/indi/README.md (§ Ce que la CI démontre) — le driver joué contre un faux contrôleur sur un pty
-# AUTHOR: engineer
-# DATE: 2026-10-19
-# STATUS: actif — joué par 6_Driver/indi/test.sh, job `indi` de la CI
 """Plays an INDI driver binary against a fake controller on a pty, through the driver's own stdin and stdout.
 
     test_driver.py <driver binary> <kind> <suite>
@@ -16,6 +12,8 @@ Each check of the pinefeat suite that names a fix shows the defect that fix corr
 and fail on upstream with the symptom it declares, a fragment of its failure (PINEFEAT). A check whose defect gives no
 deterministic symptom on upstream declares none, and is not played there. Every other check is upstream's own behaviour, played on all three:
 on final it shows that a Pinefeat controller sees the extended set only as one `t` per connection.
+
+Run by 6_Driver/indi/test.sh (README.md § What the CI demonstrates), in the `indi` job of the CI.
 
 The fake controllers are the protocol of 7_Docs/PROTOCOL.md (Basilisk) and of upstream's own reading of its replies
 (Pinefeat); their timings are made up (a move takes 1 s), nothing is measured on hardware.
@@ -78,6 +76,7 @@ class Fake(threading.Thread):
         self.reset = "poweron"      # `x`: the cause of the board's last restart, and when it restarted
         self.boot = time.monotonic()
         self.restarts = []          # (cause, ms): at each next `x`, the board has restarted for that cause ms ago
+        self.restarts_read = []     # when each of them was answered: an `x` received before they were set can read one
         self.delay = 0.0            # each reply delayed at random up to this (s): a part before the board answers
         self.rng = random.Random(704)   # (and reads its clock, `x`), the rest after; a board or a link slow at times
         self.lose_v = 0             # the next `v` sent while the board restarts: its ROM, no reply
@@ -173,6 +172,10 @@ class Fake(threading.Thread):
     def times(self, cmd, since=0.0):
         with self.lock:
             return [t for t, c in self.received if c == cmd and t >= since]
+
+    def restart_reads(self):
+        with self.lock:
+            return list(self.restarts_read)
 
     def moving(self):
         if self.target is not None and time.monotonic() >= self.move_end:
@@ -330,6 +333,7 @@ class Fake(threading.Thread):
             if self.restarts:
                 self.reset, ms = self.restarts.pop(0)
                 self.boot = time.monotonic() - ms / 1000
+                self.restarts_read.append(time.monotonic())
             return "%s %d" % (self.reset, int((time.monotonic() - self.boot) * 1000))
         return "er nocap"
 
@@ -556,7 +560,7 @@ def pf_connect_versions(s):
 
 def pf_driver_version(s):
     """The version the driver declares (DRIVER_INFO, from setVersion): upstream's 1.1, 1.2 after the fixes series
-    (patch 0009), still 1.2 after the extended set, which doesn't change it (the human's decision, ticket #648)."""
+    (patch 0009), still 1.2 after the extended set, which doesn't change it (README.md)."""
     want = {"upstream": "1.1", "fixes": "1.2", "final": "1.2"}[s.kind]
     s.drv.wait("DRIVER_INFO", lambda: s.drv.value("DRIVER_INFO", "DRIVER_VERSION") is not None)
     got = s.drv.value("DRIVER_INFO", "DRIVER_VERSION")
@@ -749,8 +753,8 @@ def pf_slow_line(s):
 
 
 def pf_calibrate(s):
-    """Upstream's CALIBRATE, kept against a Pinefeat controller (UPSTREAM.md, L09-03): `c`, Busy, then FOCUS_MAX
-    takes the high bound of `r` once the focuser is still; the low bound is not used."""
+    """Upstream's CALIBRATE, kept against a Pinefeat controller (UPSTREAM.md, the entry on the bounds of `r`): `c`,
+    Busy, then FOCUS_MAX takes the high bound of `r` once the focuser is still; the low bound is not used."""
     fake = s.connect()
     t0 = time.monotonic()
     s.drv.new("Switch", "CALIBRATE", {"CALIBRATE": "On"})
@@ -1052,7 +1056,7 @@ def bs_climate_moving(s):
           == 20000, "the move's end: %s" % s.drv.prop("ABS_FOCUS_POSITION"))
 
 
-# The warning of each cause that is not normal, written by hand (PROTOCOL.md, line `x`; the brief of ticket #694)
+# The warning of each cause that is not normal, written by hand from 7_Docs/PROTOCOL.md (line `x`)
 RESTART_WARNINGS = {"panic": "The board restarted: its firmware crashed (panic).",
                     "int_wdt": "The board restarted: its interrupt watchdog fired (int_wdt).",
                     "task_wdt": "The board restarted: its task watchdog fired (task_wdt).",
@@ -1149,9 +1153,8 @@ def bs_restart_close(s):
     s.drv.wait("an `x` while connected", lambda: fake.times("x", t0), 5)
     with fake.lock:
         fake.restarts = [("panic", 300), ("panic", 900)]
-        t1 = time.monotonic()
-    s.drv.wait("the two restarts read", lambda: len(fake.times("x", t1)) >= 2, 5)
-    xa, xb = fake.times("x", t1)[:2]
+    s.drv.wait("the two restarts read", lambda: len(fake.restart_reads()) >= 2, 5)
+    xa, xb = fake.restart_reads()
     check(xb - xa < 1.5, "the two `x` %.2f s apart" % (xb - xa))
     s.drv.wait("the warning of the second restart", lambda: len(restart_warnings(s, m)) >= 2, 3)
     with s.drv.lock:

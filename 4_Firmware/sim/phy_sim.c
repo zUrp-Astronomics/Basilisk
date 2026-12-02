@@ -1,19 +1,16 @@
-/* SOURCE: spec de l'atelier § 2 et § 11 — la frontière PHY simulée (voir phy_sim.h)
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — compilé par 4_Firmware/run.sh dans les bancs qui jouent le fil ; ticket #590 : les FAULT des rails
- * Le fil entre la carte et le faux objectif (lens_sim.h), la réception, la présence et les FAULT de la carte (rx_t,
- * pres_t, fault_t de components/phy/phy_common.c), les lignes et les rails notés (phy_sim_wires), les fautes injectées. */
+/* The simulated PHY (contract in phy_sim.h): the wire between the board and the fake lens (lens_sim.h); the board's
+ * reception, presence and FAULTs (rx_t, pres_t, fault_t of components/phy/phy_common.c); the recorded lines and rails
+ * (phy_sim_wires); injected faults. Compiled by 4_Firmware/run.sh into the benches that play the wire. */
 #include "phy_sim.h"
 
 #include <string.h>
 
 #include "phy_common.h"
 
-#define GUARD_US 40u            /* la garde de BODY_CS de la carte, de chaque côté */
+#define GUARD_US 40u            /* the board's BODY_CS guard, on each side */
 #define BODY_CAP 8192u
 #define EV_CAP 1024u
-#define INJ_CAP 8192u           /* émissions injectées de l'objectif, octets et fronts de LENS_CS */
+#define INJ_CAP 8192u           /* injected lens transmissions: bytes and LENS_CS edges */
 
 typedef struct { uint64_t t; bool is_cs; uint8_t v; } body_out_t;
 
@@ -22,26 +19,28 @@ static struct {
     uint64_t   now;
     body_out_t body[BODY_CAP];
     uint32_t   body_head, body_n;
-    uint64_t   body_free;       /* fin de la dernière émission programmée */
+    uint64_t   body_free;       /* end of the last scheduled transmission */
     uint64_t   vd_period, vd_next;
     bsk_phy_event_t ev[EV_CAP];
     uint32_t   ev_head, ev_n;
-    lens_sim_out_t inj[INJ_CAP]; /* ce que phy_sim_lens_raw fait émettre à l'objectif */
+    lens_sim_out_t inj[INJ_CAP]; /* what phy_sim_lens_raw makes the lens transmit */
     uint32_t   inj_head, inj_n;
-    uint64_t   inj_free;        /* fin de la dernière émission injectée */
-    rx_t       rx;              /* la réception, celle de la carte (components/phy/phy.c) */
-    bool       send_bus_error;  /* le prochain bsk_phy_send rend E_BUS */
-    phy_sim_fault_fn fault;     /* la trame perdue ou fausse, NULL : aucune */
+    uint64_t   inj_free;        /* end of the last injected transmission */
+    rx_t       rx;              /* the reception, the board's (components/phy/phy.c) */
+    bool       send_bus_error;  /* the next bsk_phy_send returns E_BUS */
+    bool       send_written;    /* the next frame of type written_type goes out, then E_BUS_WRITTEN is returned */
+    uint8_t    written_type;
+    phy_sim_fault_fn fault;     /* the lost or corrupt frame; NULL: none */
     bool       lens_cs;
-    bool       d2_pin;          /* niveau de D2 : true = présent */
-    pres_t     pres;            /* la présence et le verrou, comme la carte */
-    fault_t    rail_fault[2];   /* les FAULT des rails, comme la carte, indexés par bsk_rail_t */
-    phy_sim_wires_t w;          /* noté, sans effet sur le fil (phy_sim.h) */
+    bool       d2_pin;          /* D2 level: true = present */
+    pres_t     pres;            /* the presence and the lock, as on the board */
+    fault_t    rail_fault[2];   /* the rail FAULTs, as on the board, indexed by bsk_rail_t */
+    phy_sim_wires_t w;          /* recorded, no effect on the wire (phy_sim.h) */
 } g;
 
 static void push_event(const bsk_phy_event_t *e)
 {
-    if (g.ev_n == EV_CAP) {     /* l'appelant ne lit pas ses événements : on perd le plus ancien */
+    if (g.ev_n == EV_CAP) {     /* the caller does not read its events: drop the oldest */
         g.ev_head = (g.ev_head + 1) % EV_CAP;
         g.ev_n--;
     }
@@ -49,16 +48,16 @@ static void push_event(const bsk_phy_event_t *e)
     g.ev_n++;
 }
 
-/* Ce que la réception a à rendre, jugé à l'instant `t`, comme drain de components/phy/phy.c. */
+/* What the reception has to return, judged at time `t`, as drain of components/phy/phy.c. */
 static void drain(uint64_t t)
 {
     bsk_phy_event_t e = {.kind = BSK_PHY_FRAME};
     while (rx_next(&g.rx, t, &e)) {
         phy_sim_fate_t k = e.kind == BSK_PHY_FRAME && g.fault ? g.fault(false, &e.u.frame) : PHY_SIM_PASS;
         if (k == PHY_SIM_LOSE) continue;
-        if (k == PHY_SIM_GARBLE) {              /* ses octets, écartés */
+        if (k == PHY_SIM_GARBLE) {              /* its bytes, discarded */
             uint8_t b[BSK_FRAME_MAX];
-            size_t n = fr_encode(e.u.frame.cls, e.u.frame.seq, e.u.frame.msg, e.u.frame.len, b, sizeof b);
+            size_t n = fr_encode(e.u.frame.cls, e.u.frame.seq, e.u.frame.msg, e.u.frame.len, b);
             e.kind = BSK_PHY_ERROR;
             e.u.err = E_FRAMING;
             phy_raw(&e.u.raw, b, n);
@@ -67,13 +66,13 @@ static void drain(uint64_t t)
     }
 }
 
-/* La fenêtre d'écoute (bsk_phy.h, bsk_phy_lines) : ouverte tant que les lignes sont pilotées, fermée par
- * bsk_phy_lines(false) et par la coupure du verrou (cut), qui vident la réception (rx_clear). */
+/* The listening window (bsk_phy.h, bsk_phy_lines): open while the lines are driven, closed by
+ * bsk_phy_lines(false) and by the lock's cut (cut), which empty the reception (rx_clear). */
 static bool heard(void) { return g.w.txd != PHY_SIM_REST; }
 
-/* Une sortie de l'objectif, faux objectif ou émission injectée. Un octet va au flux, jugé à son instant, fenêtre
- * d'écoute ouverte ; fermée, il est perdu, comme sur la carte, où RXD n'est pas routée à l'UART. LENS_CS n'est que
- * publiée, toujours. Le tampon a toujours une place après drain (rx_next, phy_common.h). */
+/* One lens output, from the fake lens or injected. A byte goes to the stream, judged at its time, while the listening
+ * window is open; closed, it is lost, as on the board, where RXD is not routed to the UART. LENS_CS is only
+ * published, always. The buffer always has room after drain (rx_next, phy_common.h). */
 static void from_lens(const lens_sim_out_t *o)
 {
     if (o->kind == LENS_SIM_BYTE) {
@@ -97,16 +96,16 @@ static void drain_lens(void)
     while (lens_sim_out(g.lens, &o)) from_lens(&o);
 }
 
-/* L'insertion confirmée est tenue dans g.pres (pres_next la rend), jamais dans la file. */
+/* The confirmed insertion is held in g.pres (pres_next returns it), never in the queue. */
 static void d2_report(void) { (void)pres_sample(&g.pres, g.d2_pin, g.now); }
 
-/* L'échéance d'une retombée, UINT64_MAX s'il n'y en a aucune : celle de l'esp_timer de la carte. */
+/* The deadline of a drop, UINT64_MAX if none: that of the board's esp_timer. */
 static uint64_t d2_due(void) { return g.pres.pend ? g.pres.pend_t + D2_DROP_US : UINT64_MAX; }
 
 static void cut(void);
 
-/* L'échéance, comme le rappel de la carte (drop_expire de components/phy/phy.c) : D2 relu, la coupure s'il est absent ;
- * sinon, le rebond dans la file, pour le journal. */
+/* The deadline, as the board's callback (drop_expire of components/phy/phy.c): D2 read again, the cut if absent;
+ * otherwise, the bounce in the queue, for the log. */
 static void d2_expire(void)
 {
     bsk_phy_event_t e = {.kind = BSK_PHY_BOUNCE, .t_us = g.now};
@@ -152,8 +151,8 @@ uint64_t phy_sim_next(void)
     if (g.inj_n && g.inj[g.inj_head].t < t) t = g.inj[g.inj_head].t;
     if (g.vd_period && g.vd_next < t) t = g.vd_next;
     if (rx_deadline(&g.rx) < t) t = rx_deadline(&g.rx);
-    if (d2_due() < t) t = d2_due();                 /* l'échéance d'une retombée */
-    if (g.pres.drop || g.pres.ins) t = g.now;       /* une présence tenue est à rendre maintenant */
+    if (d2_due() < t) t = d2_due();                 /* the deadline of a drop */
+    if (g.pres.drop || g.pres.ins) t = g.now;       /* a held presence is due now */
     return t < g.now ? g.now : t;
 }
 
@@ -194,7 +193,7 @@ void phy_sim_run(uint64_t t)
             g.inj_n--;
             from_lens(&o);
         } else if (tr == tn) {
-            drain(g.now);                           /* un début de trame périmé, des octets écartés à rapporter */
+            drain(g.now);                           /* a stale frame start, discarded bytes to report */
         } else {
             lens_sim_advance(g.lens, g.now);
         }
@@ -225,8 +224,8 @@ void phy_sim_vd_edge(void)
     drain_lens();
 }
 
-/* Comme la carte (bus_error de components/phy/phy.c) : la réception vidée, l'erreur porte ce qu'elle n'avait pas encore
- * rapporté (rx_flush). Fenêtre d'écoute fermée, rien : la carte n'en rapporte aucune (on_uart). */
+/* As the board (bus_error of components/phy/phy.c): the reception emptied, the error carries what it had not yet
+ * reported (rx_flush). Listening window closed, nothing: the board reports none (on_uart). */
 void phy_sim_bus_error(void)
 {
     bsk_phy_event_t e = {.kind = BSK_PHY_ERROR, .t_us = g.now};
@@ -243,8 +242,8 @@ static void inject(uint64_t t, lens_sim_out_kind_t kind, uint8_t v)
     g.inj_n++;
 }
 
-/* LENS_CS levée, les `n - late` premiers octets, LENS_CS retombée (après lens_cs_tail_us si late = 0, avec le dernier
- * de ces octets sinon), puis les `late` derniers. */
+/* LENS_CS raised, the first `n - late` bytes, LENS_CS dropped (lens_cs_tail_us after them if late = 0, with the last
+ * of them otherwise), then the last `late`. */
 static void lens_raw(const uint8_t *b, size_t n, size_t late)
 {
     uint64_t t = g.inj_free > g.now ? g.inj_free : g.now;
@@ -267,12 +266,18 @@ void phy_sim_lens_raw_late(const uint8_t *b, size_t n, size_t late) { lens_raw(b
 
 void phy_sim_send_bus_error(void) { g.send_bus_error = true; }
 
+void phy_sim_send_bus_written(uint8_t type)
+{
+    g.send_written = true;
+    g.written_type = type;
+}
+
 void phy_sim_fault(phy_sim_fault_fn fn) { g.fault = fn; }
 
 static void body_cs_to_lens(bool high);
 
-/* La coupure du verrou, celle de l'interruption de la carte (cut de components/phy/phy.c) : les rails, puis TXD, BODY_CS et
- * la VD au repos, la fenêtre d'écoute fermée. BODY_CS relâchée retombe pour le faux objectif (le tirage bas), comme
+/* The lock's cut, that of the board's interrupt (cut of components/phy/phy.c): the rails, then TXD, BODY_CS and the VD
+ * at rest, the listening window closed. Released, BODY_CS falls for the fake lens (the pull-down), as
  * bsk_phy_lines(false). */
 static void cut(void)
 {
@@ -283,8 +288,8 @@ static void cut(void)
     rx_clear(&g.rx);
 }
 
-/* La retombée (un front vers « absent ») est l'interruption de la carte (detect_isr) : objectif présent, l'échéance
- * armée au premier front (d2_due) ; absent, coupure et verrou dans cet appel même. */
+/* The drop (an edge to "absent") is the board's interrupt (detect_isr): lens present, the deadline armed on the first
+ * edge (d2_due); absent, cut and lock within this very call. */
 void phy_sim_d2(bool present)
 {
     if (g.d2_pin && !present && pres_edge(&g.pres, g.now) == PRES_CUT) cut();
@@ -292,8 +297,8 @@ void phy_sim_d2(bool present)
     d2_report();
 }
 
-/* L'interruption de FAULT# de la carte (fault_isr de components/phy/phy.c), sur le niveau que le test donne : le ou les
- * changements, au même instant (fault_events). */
+/* The board's FAULT# interrupt (fault_isr of components/phy/phy.c), on the level the test gives: the change or changes,
+ * at the same time (fault_events). */
 void phy_sim_rail_fault(bsk_rail_t rail, bool active)
 {
     bsk_phy_event_t e[2];
@@ -313,14 +318,19 @@ void phy_sim_mounted(void)
 bsk_err_t bsk_phy_send(const bsk_frame_t *f)
 {
     uint8_t b[BSK_FRAME_MAX];
-    if (g.send_bus_error) {     /* injecté : le fil simulé n'a pas d'autre défaut électrique */
+    bsk_err_t e = E_OK;
+    if (g.send_bus_error) {     /* injected: the simulated wire has no other electrical fault */
         g.send_bus_error = false;
         return E_BUS;
     }
-    if (g.fault && g.fault(true, f) != PHY_SIM_PASS) return E_OK;   /* perdue sur le fil */
-    if (g.w.body_cs == PHY_SIM_REST) return E_OK;   /* lignes relâchées, TXD non routée : rien ne part */
-    schedule_bytes(b, fr_encode(f->cls, f->seq, f->msg, f->len, b, sizeof b));
-    return E_OK;
+    if (g.send_written && f->msg[0] == g.written_type) {   /* injected: written, the end of its sending not seen */
+        g.send_written = false;
+        e = E_BUS_WRITTEN;
+    }
+    if (g.fault && g.fault(true, f) != PHY_SIM_PASS) return e;   /* lost on the wire */
+    if (g.w.body_cs == PHY_SIM_REST) return e;   /* lines released, TXD not routed: nothing goes out */
+    schedule_bytes(b, fr_encode(f->cls, f->seq, f->msg, f->len, b));
+    return e;
 }
 
 static void body_cs_to_lens(bool high)
@@ -330,7 +340,7 @@ static void body_cs_to_lens(bool high)
     g.body_free = t;
 }
 
-/* Relâchée, la commande ne pilote rien, et le faux objectif la voit toujours basse (le tirage bas). */
+/* Released, the command drives nothing, and the fake lens always sees it low (the pull-down). */
 void bsk_phy_body_cs(bool high)
 {
     if (g.w.body_cs == PHY_SIM_REST) return;
@@ -338,32 +348,32 @@ void bsk_phy_body_cs(bool high)
     g.w.body_cs = high ? PHY_SIM_HIGH : PHY_SIM_LOW;
 }
 
-/* Le niveau que le faux objectif a posé jusqu'à l'instant courant de la simulation. */
+/* The level the fake lens has set up to the simulation's current time. */
 bool bsk_phy_lens_cs(void) { return g.lens_cs; }
 
 bool bsk_phy_vd(uint16_t hz)
 {
-    if (hz && !g.pres.present) return false;       /* le verrou */
+    if (hz && !g.pres.present) return false;       /* the presence lock: no VD without a lens */
     g.vd_period = hz ? 1000000u / hz : 0;
     g.vd_next = g.now + g.vd_period;
     g.w.vd = hz ? PHY_SIM_HIGH : PHY_SIM_REST;
     return true;
 }
 
-/* Le proto de l'humain n'a pas d'interrupteur sur D0/D1 : sans effet sur le faux objectif, comme sur lui ; noté. */
+/* The rails are recorded and have no effect on the fake lens, whose power the caller controls (lens_sim_power). */
 bool bsk_phy_rail(bsk_rail_t rail, bool on)
 {
-    if (on && !g.pres.present) return false;       /* le verrou */
+    if (on && !g.pres.present) return false;       /* the lock */
     if (on && !g.w.rail[rail]) g.w.rail_t[rail] = g.now;
     g.w.rail[rail] = on;
     return true;
 }
 
-/* Relâchées, BODY_CS retombe par le tirage bas : le faux objectif la voit basse, comme après bsk_phy_body_cs(false) ; la
- * fenêtre d'écoute se ferme. Pilotées, elle s'ouvre, vide ; pilotées de nouveau (la reprise), elle reste ouverte. */
+/* Released, BODY_CS falls through the pull-down: the fake lens sees it low, as after bsk_phy_body_cs(false); the
+ * listening window closes. Driven, it opens, empty; driven again (the resume), it stays open. */
 bool bsk_phy_lines(bool drive)
 {
-    if (drive && !g.pres.present) return false;    /* le verrou */
+    if (drive && !g.pres.present) return false;    /* the presence lock: lines not driven without a lens */
     if (!drive) {
         body_cs_to_lens(false);
         rx_clear(&g.rx);
@@ -375,7 +385,7 @@ bool bsk_phy_lines(bool drive)
 
 const phy_sim_wires_t *phy_sim_wires(void) { return &g.w; }
 
-/* La présence d'abord, à son rang dans l'ordre des instants (pres_next) ; puis la file. */
+/* The presence first, at its rank in time order (pres_next); then the queue. */
 bool bsk_phy_poll(bsk_phy_event_t *ev)
 {
     if (pres_next(&g.pres, g.ev_n ? g.ev[g.ev_head].t_us : UINT64_MAX, ev)) return true;
@@ -386,8 +396,8 @@ bool bsk_phy_poll(bsk_phy_event_t *ev)
     return true;
 }
 
-/* Les compteurs de la carte (bsk_phy.h) : zéro ici, ni file bornée de la carte ni UART ; les FAULT, comptés comme sur la
- * carte. */
+/* The board's counters (bsk_phy.h): zero here, neither the board's bounded queue nor a UART; the FAULTs, counted as on
+ * the board. */
 void bsk_phy_stats(bsk_phy_stats_t *st)
 {
     memset(st, 0, sizeof *st);

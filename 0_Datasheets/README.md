@@ -1,1 +1,3 @@
-Les datasheets des composants utilisés (PDF du fabricant, nom d'origine).
+The datasheets of the components used (manufacturer's PDF, original name).
+
+[Français](README.fr.md)

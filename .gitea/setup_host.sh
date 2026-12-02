@@ -1,47 +1,42 @@
 #!/usr/bin/env bash
-# SOURCE: outillage des tests hôte en CI
-# AUTHOR: engineer
-# DATE: 2026-09-23
-# STATUS: actif — joué par le job `test` de .gitea/workflows/ci.yml ET par la sonde
-#         .gitea/workflows/probe-test-relevance.yml (une seule définition : les deux ne dérivent pas)
+# The host tooling of the CI: gcc, the playwright module and Chromium. Run by the `test` job of
+# .gitea/workflows/ci.yml and by the probe .gitea/workflows/probe-test-relevance.yml: one definition, so the two do not
+# drift.
 #
-# Script de CI : il tourne en root dans l'image catthehacker/ubuntu:act-latest (apt, écriture sous
-# /opt). Pas destiné à un poste de dev — là, `npm install` à la racine suffit, avec CHROMIUM_PATH ou
-# un Chromium sous /opt/pw-browsers (voir ## Test du CLAUDE.md).
+# A CI script: it runs as root in the catthehacker/ubuntu:act-latest image (apt, writes under /opt). It is not meant
+# for a development machine, where `npm install` at the root is enough, with CHROMIUM_PATH or a Chromium under
+# /opt/pw-browsers (§ Gotchas of CLAUDE.md).
 #
-# ⚠ TOUT S'INSTALLE HORS DE $HOME, ET C'EST LE POINT. La sonde rejoue la suite sous `env -i` avec un
-# HOME VIERGE : un Chromium laissé dans le cache par défaut de Playwright (~/.cache/ms-playwright)
-# y serait introuvable. D'où :
-#   - le module `playwright` dans node_modules/ à la racine du dépôt (résolu par require() depuis
-#     le test de la page dans Chromium, sans NODE_PATH, où qu'il soit sous la racine) ;
-#   - Chromium sous /opt/pw-browsers, le chemin que ce test lit quand CHROMIUM_PATH est
-#     absent (et env -i l'enlève).
+# Everything installs outside $HOME, and that is the point. The probe replays the suite under `env -i` with a blank
+# HOME: a Chromium left in Playwright's default cache (~/.cache/ms-playwright) would not be found there. Hence:
+#   - the `playwright` module in node_modules/ at the root of the repository (resolved by require() from the test of
+#     the page in Chromium, without NODE_PATH, wherever that test is under the root);
+#   - Chromium under /opt/pw-browsers, the path that test reads when CHROMIUM_PATH is absent (and env -i removes it).
 set -euo pipefail
 RACINE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 
-# apt-get update, et son repli quand le miroir de l'image rend une erreur. Le 2026-10-24, le miroir
-# (archive.ubuntu.com, en http, que le runner fait passer par son cache, 198.18.0.1:3142) a servi plus
-# de 6 h un index corrompu de noble-updates/main (Hash Sum mismatch) : chaque job sur noble mourait à
-# apt-get update, avant son premier test (run 2823). Le repli met les sources Ubuntu sur l'instantané
-# de la veille de l'archive (snapshot.ubuntu.com) : un état publié, figé, signé de la même clé, servi
-# en https, hors de ce cache. Il est écrit dans les sources : les apt-get update qui suivent (celui de
-# Playwright, celui d'après le PPA d'INDI) le lisent aussi.
-# Rien n'est masqué : l'update de l'instantané doit réussir à son tour, et l'installation qui suit échoue
-# si un paquet requis manque. Un hôte injoignable, apt n'en fait qu'un avertissement (pas de repli) :
-# le job rougit alors à l'installation.
-# La vérification TLS est coupée pour ce seul hôte : ubuntu:24.04 et 26.04 n'ont pas ca-certificates
-# avant leur premier apt. La confiance d'apt n'en dépend pas, c'est la signature de l'InRelease et le
-# hash de chaque fichier, les mêmes que sur les sources http de l'image.
-# ⚠ MÊME FONCTION, AU CARACTÈRE PRÈS, DANS LES JOBS `indi` ET `firmware` DE ci.yml (en ligne : apt y
-# vient avant git, donc avant le dépôt) : on change l'une, on change les autres. Le job `test` le vérifie
-# (.gitea/garde_apt_update.sh). Le repli et ses cas négatifs se rejouent sur le runner, dans les trois images,
-# face à un faux miroir au Release incohérent : .gitea/workflows/trial-apt-repli.yml.
+# apt-get update, and its fallback when the image's mirror returns an error. The mirror (archive.ubuntu.com, over http,
+# which the runner routes through its cache, 198.18.0.1:3142) can serve a corrupted index for hours (Hash Sum
+# mismatch): every job on that release then dies at apt-get update, before its first test. The fallback points the
+# Ubuntu sources at the archive's snapshot of the day before (snapshot.ubuntu.com): a published, frozen state, signed
+# with the same key, served over https, outside that cache. It is written to the sources, so the apt-get updates that
+# follow (Playwright's, the one after INDI's PPA) read it too.
+# Nothing is masked: the update of the snapshot must succeed in turn, and the installation that follows fails if a
+# required package is missing. An unreachable host is only a warning for apt (no fallback): the job then fails at the
+# installation.
+# TLS verification is off for this one host: ubuntu:24.04 and 26.04 have no ca-certificates before their first apt.
+# apt's trust does not depend on it, it rests on the signature of the InRelease and the hash of each file, the same as
+# on the image's http sources.
+# The same function, character for character, is in the `indi` and `firmware` jobs of ci.yml (inline: apt comes there
+# before git, hence before the repository): a change to one is a change to the others. The `test` job checks it
+# (.gitea/garde_apt_update.sh). The fallback and its negative cases are replayed on the runner, in the three images,
+# against a fake mirror whose Release is inconsistent: .gitea/workflows/trial-apt-repli.yml.
 apt_update() {
     apt-get update -qq && return
     local veille
     veille=$(date -u -d '1 day ago' +%Y%m%dT%H%M%SZ)
-    echo "apt-get update : miroir de l'image en échec, sources Ubuntu sur l'instantané $veille" >&2
+    echo "apt-get update: image mirror failing, Ubuntu sources switched to the snapshot $veille" >&2
     printf '%s\n' 'Types: deb' "URIs: https://snapshot.ubuntu.com/ubuntu/$veille/" \
         "Suites: $(. /etc/os-release && echo "$VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security")" \
         'Components: main restricted universe multiverse' \
@@ -50,14 +45,13 @@ apt_update() {
     apt-get update -qq
 }
 
-# Avant Playwright, qui refait son propre apt-get update (--with-deps) : sur un miroir en échec, c'est
-# l'instantané qu'il lira.
+# Before Playwright, which runs its own apt-get update (--with-deps): on a failing mirror, it reads the snapshot.
 apt_update
 if ! command -v gcc >/dev/null; then
     apt-get install -y -qq gcc libc6-dev >/dev/null
 fi
 for outil in gcc python3 node npm; do
-    command -v "$outil" >/dev/null || { echo "outil absent de l'image : $outil" >&2; exit 1; }
+    command -v "$outil" >/dev/null || { echo "tool missing from the image: $outil" >&2; exit 1; }
 done
 echo "node $(node --version), npm $(npm --version), $(gcc --version | head -n 1), $(python3 --version)"
 
@@ -65,7 +59,7 @@ cd "$RACINE"
 npm install --no-audit --no-fund --no-package-lock
 PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers npx --no-install playwright install --with-deps chromium
 
-# Le test de la page prend le premier /opt/pw-browsers/chromium-*/chrome-linux/chrome. La disposition
-# `chrome-linux` est celle de Playwright 1.49.1 (épinglé dans package.json) : si une montée de
-# version la change, c'est ici que ça doit casser, pas dans le test.
+# The test of the page takes the first /opt/pw-browsers/chromium-*/chrome-linux/chrome. The `chrome-linux` layout is
+# that of Playwright 1.49.1 (pinned in package.json): if an upgrade changes it, this is where it must break, not in
+# the test.
 ls /opt/pw-browsers/chromium-*/chrome-linux/chrome

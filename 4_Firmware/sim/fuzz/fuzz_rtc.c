@@ -1,35 +1,35 @@
-/* Cible 6 de plans/fuzzing.md (l'atelier) : la mémoire RTC relue par restore_init (components/session/restore.c), la
- * position de reprise (bsk_session_keep_t, en RTC_NOINIT_ATTR sur la carte, main/main.c), donnée arbitraire au
- * bsk_session_init d'un démarrage tiède ou froid. Propriétés P1 (les sanitizers), P2, P3, P4 et P8.
+/* The RTC memory read back by restore_init (components/session/restore.c), the recovery position (bsk_session_keep_t,
+ * RTC_NOINIT_ATTR on the board, main/main.c), arbitrary data given to the bsk_session_init of a warm or cold boot.
+ * Properties P1 (sanitizers), P2, P3, P4 and P8.
  *
- * Le banc est celui de test_session_script (la mémoire de reprise, p->keep) : la vraie SESSION, TRANSACTION,
- * bench_core, le journal et le magasin en mémoire (sim/store_sim.c), derrière la PHY scriptée (sim/test/phy_script.c).
- * L'objectif scripté est le 135 des traces (sim/sources135.c, comme lens_135 de test_session_script) : poignée de main,
- * réponses d'init, flux après le 0x0A ; un moteur scripté derrière le flux avance de 250 pas par trame vers la cible du
- * 0x1D et accuse 1D 00 à l'arrivée, comme motor() de test_session_script. L'objectif est nominal : seule la mémoire est
- * folle. Aucun geste de l'utilisateur, aucune ligne de l'hôte.
+ * The bench is test_session_script's (the recovery memory, p->keep): the real SESSION, TRANSACTION, bench_core, the
+ * journal and the in-memory store (sim/store_sim.c), behind the scripted PHY (sim/test/phy_script.c). The scripted
+ * lens is the 135 of the traces (sim/sources135.c, like test_session_script's lens_135): handshake, init replies,
+ * stream after 0x0A; a scripted motor behind the stream moves 250 steps per frame toward the 0x1D target and acks
+ * 1D 00 on arrival, like test_session_script's motor(). The lens is nominal: only the memory is rogue. No user
+ * gesture, no host line.
  *
- * Un cas : l'image de la mémoire, sizeof(bsk_session_keep_t) octets (la clé, la position, le sens, l'octet de
- * remplissage, la somme), puis un octet : bit 0 le démarrage tiède (p->warm), bit 1 une marque rangée pour le 135
- * (20000, croissante), bit 2 le journal sous LOG ALL (sinon LOG ON). La mémoire n'est jamais résumée par une graine.
+ * A case: the memory image, sizeof(bsk_session_keep_t) bytes (key, position, direction, padding byte, sum), then one
+ * byte: bit 0 warm boot (p->warm), bit 1 a mark stored for the 135 (20000, increasing), bit 2 the journal under
+ * LOG ALL (else LOG ON). The memory is never summarised by a seed.
  *
- * Les oracles, écrits à la main :
- *   - la mémoire au bsk_session_init : relue telle quelle si le démarrage est tiède, sa somme FNV-1a juste (calculée ici
- *     d'après la définition de FNV-1a, comme test_session_script) et son sens dans bsk_approach_t (0 à 2) ; effacée (à
- *     zéro) sinon (restore.h, restore_init ; bsk_session.h, p->warm) ;
- *   - la fin du démarrage (bsk_session.h, la position de reprise : « une reprise y revient au lieu de la marque, pour la
- *     même clé » ; restore.c, restore_plan) : la mémoire relue de la clé du 135 (01030800bf087, sa clé calculée à la main
- *     dans test_session_script, KEY135 : les 13 premiers octets, puis un zéro, strcmp) et sa position dans les bornes du
- *     0x06 resserrées de 5 (13878..30733, celles de traces/ : 13873, 30738) : READY sur elle ; hors des bornes : READY sans
- *     mouvement, sans repli sur la marque ; sans mémoire de cette clé : la marque si elle est rangée, sinon READY sans
- *     mouvement (14623, la position du 0x06 des traces) ;
- *   - P3 : chaque transition observée est dans la table de la spec § 3.1 (les lignes sans HOTE, recopiées ci-dessous) ;
- *     FAULT n'a que E_LOST ou E_HOME_FAILED ; aucun état de séquence n'est tenu au-delà de son T_max (ci-dessous) ;
- *   - P4 : après chaque pas, l'instantané (bsk_contract.h, bsk_status_t ; spec § 4.4 règle 3) ;
- *   - P8 : aucune écriture déposée dans le magasin (store.c, en tête : « une écriture n'a lieu que sur un geste de
- *     l'utilisateur »), ici sans geste ;
- *   - P2 : au plus 64 bsk_phy_poll par bsk_session_step (STEP_EVENTS, session.c ; enveloppe --wrap=bsk_phy_poll), le
- *     temps virtuel qui avance. */
+ * The oracles, written by hand:
+ *   - the memory at bsk_session_init: read back as is if the boot is warm, its FNV-1a sum correct (computed here from
+ *     the definition of FNV-1a, like test_session_script) and its direction in bsk_approach_t (0 to 2); cleared (to
+ *     zero) otherwise (restore.h, restore_init; bsk_session.h, p->warm);
+ *   - the end of boot (bsk_session.h, the recovery position: "Recovery prefers it over the mark for the same key";
+ *     restore.c, restore_plan): memory read back with the 135's key (01030800bf087, its key computed by hand in
+ *     test_session_script, KEY135: the first 13 bytes, then a zero, strcmp) and its position within the 0x06 limits
+ *     narrowed by 5 (13878..30733, those of traces/: 13873, 30738): READY on it; out of the limits: READY without
+ *     motion, no fallback to the mark; without memory for this key: the mark if stored, else READY without motion
+ *     (14623, the position of the traces' 0x06);
+ *   - P3: each observed transition is in the session's table (the rows without HOST, copied below); FAULT carries
+ *     only E_LOST or E_HOME_FAILED; no sequence state is held beyond its T_max (below);
+ *   - P4: after each step, the snapshot (bsk_contract.h, bsk_status_t);
+ *   - P8: no write submitted to the store (store.c, header: "Writes occur only for user mark actions"), here with no
+ *     gesture;
+ *   - P2: at most 64 bsk_phy_poll per bsk_session_step (STEP_EVENTS, session.c; wrapper --wrap=bsk_phy_poll), virtual
+ *     time advancing. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <string.h>
@@ -41,32 +41,35 @@
 #include "sources135.h"
 #include "store_sim.h"
 
-const char   FZ_CIBLE[] = "rtc";
+const char   FZ_TARGET[] = "rtc";
 const size_t FZ_CAP = 64;
 
-enum { C_MEMOIRE, C_ETAT, C_TRANSITION, C_FAULT, C_DUREE, C_FIN, C_CIBLE, C_INSTANTANE, C_NVS, C_POLL, C_TEMPS, C_LIGNE,
+enum { C_MEMORY, C_STATE, C_TRANSITION, C_FAULT, C_DURATION, C_END, C_TARGET, C_SNAPSHOT, C_NVS, C_POLL, C_TIME, C_LINE,
        C_N };
 
 const fz_check_t FZ_CHECKS[] = {
-    [C_MEMOIRE] = {"P4", "memoire", "restore.h, restore_init ; bsk_session.h, p->warm : relue si tiède, sa somme FNV-1a et "
-                                    "son sens (0 à 2) justes ; effacée sinon"},
-    [C_ETAT] = {"P3", "etat", "PROTOCOL.md § 7 (boot_state, huit états) ; bsk_contract.h, bsk_session_state_t"},
-    [C_TRANSITION] = {"P3", "transition", "spec § 3.1, tableau des transitions (lignes sans HOTE) ; [D59], [D129]"},
-    [C_FAULT] = {"P3", "fault", "plans/survie.md § 3 : seules E_LOST et E_HOME_FAILED mènent à FAULT"},
-    [C_DUREE] = {"P3", "duree", "plans/fuzzing.md § 3, P3 : aucun état de séquence tenu plus de T_max (T_max en tête de "
-                                "fuzz_rtc.c, depuis bsk_session_params_default et les échéances de motion.c)"},
-    [C_FIN] = {"P3", "fin", "plans/fuzzing.md § 3, P3 : l'objectif nominal, la session atteint READY en temps borné"},
-    [C_CIBLE] = {"P3", "cible", "bsk_session.h (la position de reprise) et restore.c (restore_plan) : la position de reprise "
-                                "de la même clé dans les bornes, sinon rien ; sans elle, la marque"},
-    [C_INSTANTANE] = {"P4", "instantane", "bsk_contract.h, bsk_status_t ; spec § 4.4 règle 3 : ouverture dans 0x0E00..0x2000 "
-                                          "ou 0, plage avec CAP_APERTURE, limits_valid => min <= max et "
+    [C_MEMORY] = {"P4", "memory", "restore.h, restore_init; bsk_session.h, p->warm: reread if warm, its FNV-1a sum and "
+                                    "its direction (0 to 2) correct; cleared otherwise"},
+    [C_STATE] = {"P3", "state", "PROTOCOL.md § 7 (boot_state, eight states); bsk_contract.h, bsk_session_state_t"},
+    [C_TRANSITION] = {"P3", "transition", "the session's transition table, the rows without HOST (allowed, fuzz_rtc.c; "
+                                          "session.c): a resume, RECOVERING, starts again at POWERING without cutting "
+                                          "the rails (PROTOCOL.md § 7)"},
+    [C_FAULT] = {"P3", "fault", "session.c, to_fault: only E_LOST (the fourth consecutive failure, PROTOCOL.md § 7) and "
+                                "E_HOME_FAILED lead to FAULT"},
+    [C_DURATION] = {"P3", "duration", "no sequence state held longer than its T_max (TMAX, fuzz_rtc.c, from "
+                                "bsk_session_params_default and the deadlines of motion.c)"},
+    [C_END] = {"P3", "end", "PROTOCOL.md § 7: with the nominal lens, the start-up reaches READY in bounded time"},
+    [C_TARGET] = {"P3", "target", "bsk_session.h (the resume position) and restore.c (restore_plan): the resume position "
+                                "of the same key within the bounds, otherwise nothing; without it, the mark"},
+    [C_SNAPSHOT] = {"P4", "snapshot", "bsk_contract.h, bsk_status_t: aperture within 0x0E00..0x2000 "
+                                          "or 0, range with CAP_APERTURE, limits_valid => min <= max and "
                                           "CAP_LIMITS_REPORTED, position_valid => READY"},
-    [C_NVS] = {"P8", "nvs", "components/store/store.c, en tête : « une écriture n'a lieu que sur un geste de l'utilisateur »"},
-    [C_POLL] = {"P2", "poll", "session.c, STEP_EVENTS : au plus 64 événements de PHY par pas"},
-    [C_TEMPS] = {"P2", "temps", "spec § 4.4 règle 1 (« ne bloque jamais ») : le temps virtuel avance, une échéance est "
-                                "traitée"},
-    [C_LIGNE] = {"P6", "ligne", "plans/fuzzing.md § 3, P6 : chaque ligne du journal tient dans 600 octets (JOURNAL_LINE de "
-                                "host_usb.c)"},
+    [C_NVS] = {"P8", "nvs", "components/store/store.c, at the top: 'Writes occur only for user mark actions'"},
+    [C_POLL] = {"P2", "poll", "session.c, STEP_EVENTS: at most 64 PHY events per step"},
+    [C_TIME] = {"P2", "time", "bsk_session.h, bsk_session_step and bsk_session_next: each step returns, virtual "
+                                "time advances, a deadline is handled"},
+    [C_LINE] = {"P6", "line", "bsk_journal.h, BSK_JOURNAL_LINE: each log line fits in 320 bytes, the capacity it "
+                                "publishes and the buffer of journal_task (host_usb.c)"},
 };
 const size_t FZ_N_CHECKS = C_N;
 
@@ -79,47 +82,45 @@ int fz_cmd(int argc, char **argv)
 
 #define MS      1000u
 #define T0      (1000u * MS)
-#define T_FIN   (12000u * MS)     /* le démarrage regardé : 12 s, au-delà de chaque T_max qui s'y enchaîne sans échec */
-#define KEY135  "01030800bf087"   /* test_session_script, KEY135 : la clé du 135 des traces, calculée à la main */
-#define FMIN    13878             /* les bornes du 0x06 des traces (13873, 30738), resserrées de 5 (lens_rx.h, [D82]) */
+#define T_END   (12000u * MS)     /* boot watched for 12 s, beyond each T_max chained there without failure */
+#define KEY135  "01030800bf087"   /* test_session_script, KEY135: the traces' 135 key, computed by hand */
+#define FMIN    13878             /* the traces' 0x06 limits (13873, 30738), narrowed by 5 (lens_rx.c, LIMIT_MARGIN) */
 #define FMAX    30733
-#define POS0    14623             /* la position du 0x06 des traces */
-#define MARQUE  20000
+#define POS0    14623             /* the position in the traces' 0x06 */
+#define MARK_AT  20000
 
-/* T_max de chaque état de séquence, en µs, écrit à la main :
- *   - POWERING : les rails, 50 ms chacun (bsk_phy.h, bsk_phy_lines), les deux attentes de LENS_CS de la poignée de main
- *     (handshake_ms, 500 ms chacune, bsk_session_params_default), plus 100 ms : 1,2 s ;
- *   - IDENTIFYING : l'échéance du 0x10 de l'init (init_home_ms, 8 s), neuf autres requêtes à la plus longue des leurs
- *     (info_ms, 400 ms), le premier 0x05 (first05_ms, 500 ms), la lecture de la marque (500 ms, session.c, MARK_WAIT_MS) :
- *     12,6 s ;
- *   - HOMING : home_ms (20 s) et still_ms (3 s) : 23 s ;
- *   - RESTORING : deux gotos, chacun trois démarrages manqués d'1 s puis 10 s d'immobilité attendue (motion.c, START_MS,
- *     MOVE_STILL_MS), puis un arrêt renvoyé trois fois à 1,5 s (STOP_MS) : 30,5 s ;
- *   - RECOVERING : retry_wait_ms, 3 s, plus 1 ms. */
+/* T_max of each sequence state, in µs, written by hand:
+ *   - POWERING: the rails, 50 ms each (bsk_phy.h, bsk_phy_lines), the two handshake LENS_CS waits (handshake_ms,
+ *     500 ms each, bsk_session_params_default), plus 100 ms: 1.2 s;
+ *   - IDENTIFYING: the init 0x10 deadline (init_home_ms, 8 s), nine other requests at the longest of theirs (info_ms,
+ *     400 ms), the first 0x05 (first05_ms, 500 ms), the mark read (500 ms, session.c, MARK_WAIT_MS): 12.6 s;
+ *   - HOMING: home_ms (20 s) and still_ms (3 s): 23 s;
+ *   - RESTORING: two gotos, each three missed 1 s starts then 10 s of awaited stillness (motion.c, START_MS,
+ *     MOVE_STILL_MS), then a stop resent three times at 1.5 s (STOP_MS): 30.5 s;
+ *   - RECOVERING: retry_wait_ms, 3 s, plus 1 ms. */
 static const uint64_t TMAX[8] = {0, 1200u * MS, 12600u * MS, 23000u * MS, 30500u * MS, 0, 3001u * MS, 0};
 
-/* La table des transitions de la spec § 3.1, lignes sans HOTE : de -> vers. « tout état hors OFF -> OFF » (la retombée
- * de D2) en plus. */
-static bool permise(uint8_t de, uint8_t vers)
+/* The session's transition table, rows without HOST: from -> to. Plus "any state but OFF -> OFF" (D2 falling). */
+static bool allowed(uint8_t from, uint8_t to)
 {
-    if (de != SESSION_OFF && vers == SESSION_OFF) return true;
-    switch (de) {
-    case SESSION_OFF: return vers == SESSION_POWERING;
-    case SESSION_POWERING: return vers == SESSION_IDENTIFYING;
+    if (from != SESSION_OFF && to == SESSION_OFF) return true;
+    switch (from) {
+    case SESSION_OFF: return to == SESSION_POWERING;
+    case SESSION_POWERING: return to == SESSION_IDENTIFYING;
     case SESSION_IDENTIFYING:
-        return vers == SESSION_HOMING || vers == SESSION_READY || vers == SESSION_RESTORING || vers == SESSION_RECOVERING ||
-               vers == SESSION_FAULT;
+        return to == SESSION_HOMING || to == SESSION_READY || to == SESSION_RESTORING || to == SESSION_RECOVERING ||
+               to == SESSION_FAULT;
     case SESSION_HOMING:
-        return vers == SESSION_READY || vers == SESSION_RESTORING || vers == SESSION_FAULT || vers == SESSION_RECOVERING;
-    case SESSION_RESTORING: return vers == SESSION_READY || vers == SESSION_RECOVERING || vers == SESSION_FAULT;
-    case SESSION_READY: return vers == SESSION_RECOVERING || vers == SESSION_FAULT;
-    case SESSION_RECOVERING: return vers == SESSION_POWERING;
+        return to == SESSION_READY || to == SESSION_RESTORING || to == SESSION_FAULT || to == SESSION_RECOVERING;
+    case SESSION_RESTORING: return to == SESSION_READY || to == SESSION_RECOVERING || to == SESSION_FAULT;
+    case SESSION_READY: return to == SESSION_RECOVERING || to == SESSION_FAULT;
+    case SESSION_RECOVERING: return to == SESSION_POWERING;
     default: return false;
     }
 }
 
-/* FNV-1a 32 bits d'après sa définition (h = 2166136261, puis h = (h ^ octet) × 16777619), sur la clé (ses 16 octets),
- * la position (poids faible d'abord) et le sens. */
+/* 32-bit FNV-1a from its definition (h = 2166136261, then h = (h ^ byte) * 16777619), over the key (its 16 bytes), the
+ * position (low byte first) and the direction. */
 static uint32_t fnv(const bsk_session_keep_t *k)
 {
     uint32_t h = 2166136261u;
@@ -132,7 +133,7 @@ static uint32_t fnv(const bsk_session_keep_t *k)
     return h;
 }
 
-/* ─────────────────────────── le moteur scripté ─────────────────────────── */
+/* ─────────────────────────── the scripted motor ─────────────────────────── */
 
 static struct {
     int32_t pos, target;
@@ -145,9 +146,9 @@ static void set_pos(uint16_t pos)
     g_ps.m06[4] = (uint8_t)(pos >> 8);
 }
 
-/* Le 0x1D du 0x04 (offsets 14-16 du message) ; 250 pas par trame ; 1D 00 derrière le 0x06 de l'arrivée (samyang.md
- * § 4.4), comme motor() de test_session_script avec `ack`. */
-static void moteur(const bsk_frame_t *f, uint64_t t)
+/* The 0x1D of the 0x04 (message offsets 14-16); 250 steps per frame; 1D 00 after the 0x06 of arrival (samyang.md
+ * § 4.4), like test_session_script's motor() with `ack`. */
+static void motor(const bsk_frame_t *f, uint64_t t)
 {
     bool ack = false;
     (void)t;
@@ -181,7 +182,7 @@ static void answer_src(uint8_t type, src_id_t id, uint64_t delay_us)
     ps_answer(type, m, n, delay_us);
 }
 
-/* ─────────────────────────── le pas, observé ─────────────────────────── */
+/* ─────────────────────────── the step, observed ─────────────────────────── */
 
 static unsigned polls;
 bool __real_bsk_phy_poll(bsk_phy_event_t *ev);
@@ -193,9 +194,9 @@ bool __wrap_bsk_phy_poll(bsk_phy_event_t *ev)
 }
 
 static fz_ctx_t *C;
-static uint8_t   etat;
-static uint64_t  depuis;
-static bool      vu_restoring;
+static uint8_t   state;
+static uint64_t  since;
+static bool      saw_restoring;
 
 static void observer(uint64_t t)
 {
@@ -205,97 +206,97 @@ static void observer(uint64_t t)
     size_t n;
     bsk_session_status(&s);
     while ((n = bsk_journal_take(b, sizeof b, &gen)) > 0)
-        if (n >= 600) fz_fail(C, C_LIGNE, "t=%llu : une ligne du journal de %zu octets", (unsigned long long)t, n);
+        if (n >= 320) fz_fail(C, C_LINE, "t=%llu: a log line of %zu bytes", (unsigned long long)t, n);
     if (s.session_state > SESSION_FAULT) {
-        fz_fail(C, C_ETAT, "t=%llu : état %u", (unsigned long long)t, s.session_state);
+        fz_fail(C, C_STATE, "t=%llu: state %u", (unsigned long long)t, s.session_state);
         return;
     }
-    if (s.session_state != etat) {
-        fz_tr(C, "t=%llu %s -> %s", (unsigned long long)t, bsk_state_name(etat), bsk_state_name(s.session_state));
-        if (!permise(etat, s.session_state))
-            fz_fail(C, C_TRANSITION, "t=%llu : %s -> %s", (unsigned long long)t, bsk_state_name(etat),
+    if (s.session_state != state) {
+        fz_tr(C, "t=%llu %s -> %s", (unsigned long long)t, bsk_state_name(state), bsk_state_name(s.session_state));
+        if (!allowed(state, s.session_state))
+            fz_fail(C, C_TRANSITION, "t=%llu: %s -> %s", (unsigned long long)t, bsk_state_name(state),
                     bsk_state_name(s.session_state));
-        etat = s.session_state;
-        depuis = t;
-        if (etat == SESSION_RESTORING) vu_restoring = true;
+        state = s.session_state;
+        since = t;
+        if (state == SESSION_RESTORING) saw_restoring = true;
     }
-    if (etat == SESSION_FAULT && s.last_error != E_LOST && s.last_error != E_HOME_FAILED)
-        fz_fail(C, C_FAULT, "t=%llu : FAULT sur %s", (unsigned long long)t, bsk_err_token(s.last_error));
-    if (TMAX[etat] && t - depuis > TMAX[etat])
-        fz_fail(C, C_DUREE, "t=%llu : %s tenu %llu µs", (unsigned long long)t, bsk_state_name(etat),
-                (unsigned long long)(t - depuis));
+    if (state == SESSION_FAULT && s.last_error != E_LOST && s.last_error != E_HOME_FAILED)
+        fz_fail(C, C_FAULT, "t=%llu: FAULT on %s", (unsigned long long)t, bsk_err_token(s.last_error));
+    if (TMAX[state] && t - since > TMAX[state])
+        fz_fail(C, C_DURATION, "t=%llu: %s held %llu µs", (unsigned long long)t, bsk_state_name(state),
+                (unsigned long long)(t - since));
     if ((s.aperture_current && (s.aperture_current < 0x0E00 || s.aperture_current > 0x2000)) ||
         ((s.capabilities & CAP_APERTURE) ? s.aperture_min < 0x0E00 || s.aperture_max > 0x2000 || s.aperture_min > s.aperture_max
                                          : s.aperture_min || s.aperture_max) ||
         (s.limits_valid ? s.focus_min > s.focus_max || !(s.capabilities & CAP_LIMITS_REPORTED) : s.focus_min || s.focus_max) ||
         (s.position_valid && s.session_state != SESSION_READY))
-        fz_fail(C, C_INSTANTANE, "t=%llu : état %s ouverture %04X plage %04X..%04X cap %lX bornes %d %ld..%ld position %d",
+        fz_fail(C, C_SNAPSHOT, "t=%llu: state %s aperture %04X range %04X..%04X cap %lX bounds %d %ld..%ld position %d",
                 (unsigned long long)t, bsk_state_name(s.session_state), s.aperture_current, s.aperture_min, s.aperture_max,
                 (unsigned long)s.capabilities, s.limits_valid, (long)s.focus_min, (long)s.focus_max, s.position_valid);
 }
 
-static void courir(uint64_t t_fin)
+static void run_until(uint64_t t_end)
 {
     uint64_t prev = UINT64_MAX;
-    unsigned meme = 0;
+    unsigned same = 0;
     while (C->check < 0) {
         uint64_t t = ps_next(), ts = bsk_session_next();
         if (ts < t) t = ts;
-        if (t > t_fin) t = t_fin;
+        if (t > t_end) t = t_end;
         ps_run(t);
         polls = 0;
         bsk_session_step(t);
-        if (polls > 64) fz_fail(C, C_POLL, "t=%llu : %u bsk_phy_poll dans un pas", (unsigned long long)t, polls);
+        if (polls > 64) fz_fail(C, C_POLL, "t=%llu: %u bsk_phy_poll in one step", (unsigned long long)t, polls);
         observer(t);
-        if (t >= t_fin) break;
-        meme = t == prev ? meme + 1 : 0;
+        if (t >= t_end) break;
+        same = t == prev ? same + 1 : 0;
         prev = t;
-        if (meme > 100000) fz_fail(C, C_TEMPS, "le temps n'avance plus à %llu µs", (unsigned long long)t);
+        if (same > 100000) fz_fail(C, C_TIME, "time no longer advances at %llu µs", (unsigned long long)t);
     }
 }
 
-/* ─────────────────────────── le cas ─────────────────────────── */
+/* ─────────────────────────── the case ─────────────────────────── */
 
 void fz_run(fz_ctx_t *c, const uint8_t *d, size_t n)
 {
     static bsk_session_keep_t K;
     static bsk_session_params_t P;
-    bsk_session_keep_t lu;
+    bsk_session_keep_t got;
     uint8_t flags = n > sizeof K ? d[sizeof K] : 0;
-    bool tiede = flags & 1u, relue, cle;
+    bool warm = flags & 1u, reread, key_ok;
     bsk_status_t s;
-    int32_t attendu;
+    int32_t expected;
     C = c;
     memset(&K, 0, sizeof K);
     memcpy(&K, d, n < sizeof K ? n : sizeof K);
-    lu = K;
-    relue = tiede && K.sum == fnv(&K) && K.dir <= 2;
-    cle = relue && !memcmp(K.key, KEY135, 13) && K.key[13] == '\0';
-    attendu = cle ? (K.pos >= FMIN && K.pos <= FMAX ? K.pos : POS0) : (flags & 2u) ? MARQUE : POS0;
+    got = K;
+    reread = warm && K.sum == fnv(&K) && K.dir <= 2;
+    key_ok = reread && !memcmp(K.key, KEY135, 13) && K.key[13] == '\0';
+    expected = key_ok ? (K.pos >= FMIN && K.pos <= FMAX ? K.pos : POS0) : (flags & 2u) ? MARK_AT : POS0;
 
     ps_init(T0);
     store_sim_reset();
-    if (flags & 2u) store_sim_poke(KEY135, MARQUE | 1u << 16);
+    if (flags & 2u) store_sim_poke(KEY135, MARK_AT | 1u << 16);
     bsk_session_params_default(&P);
     P.keep = &K;
-    P.warm = tiede;
+    P.warm = warm;
     bsk_journal_init(ps_now);
     bsk_journal_set(true, (flags & 4u) != 0);
     bsk_session_init(&P);
     if (c->trace) {
-        char h[2 * sizeof lu.key + 1];
-        for (size_t i = 0; i < sizeof lu.key; i++) snprintf(h + 2 * i, 3, "%02X", (unsigned)(uint8_t)lu.key[i]);
-        fz_tr(c, "mémoire : clé %s", h);
+        char h[2 * sizeof got.key + 1];
+        for (size_t i = 0; i < sizeof got.key; i++) snprintf(h + 2 * i, 3, "%02X", (unsigned)(uint8_t)got.key[i]);
+        fz_tr(c, "memory: key %s", h);
     }
-    fz_tr(c, "mémoire : pos=%u dir=%u somme=%08lX (FNV %08lX), %s, marque %s : %s ; attendu READY en %ld",
-          lu.pos, lu.dir, (unsigned long)lu.sum, (unsigned long)fnv(&lu), tiede ? "tiède" : "froid",
-          (flags & 2u) ? "rangée" : "absente", relue ? (cle ? "relue, clé du 135" : "relue, autre clé") : "effacée",
-          (long)attendu);
+    fz_tr(c, "memory: pos=%u dir=%u sum=%08lX (FNV %08lX), %s, mark %s: %s; expected READY at %ld",
+          got.pos, got.dir, (unsigned long)got.sum, (unsigned long)fnv(&got), warm ? "warm" : "cold",
+          (flags & 2u) ? "stored" : "absent", reread ? (key_ok ? "reread, key of the 135" : "reread, other key") : "cleared",
+          (long)expected);
     {
         static const bsk_session_keep_t ZERO;
-        if (relue ? memcmp(&K, &lu, sizeof K) : memcmp(&K, &ZERO, sizeof K)) {
-            fz_fail(c, C_MEMOIRE, "au bsk_session_init : %s attendue, %s", relue ? "relue telle quelle" : "effacée",
-                    memcmp(&K, &ZERO, sizeof K) ? "pas à zéro" : "effacée");
+        if (reread ? memcmp(&K, &got, sizeof K) : memcmp(&K, &ZERO, sizeof K)) {
+            fz_fail(c, C_MEMORY, "at bsk_session_init: %s expected, %s", reread ? "reread as is" : "cleared",
+                    memcmp(&K, &ZERO, sizeof K) ? "not zero" : "cleared");
             return;
         }
     }
@@ -311,56 +312,56 @@ void fz_run(fz_ctx_t *c, const uint8_t *d, size_t n)
     g_ps.n06 = (uint16_t)sources135_msg(SRC_T06, g_ps.m06, sizeof g_ps.m06);
     g_ps.flow_on_0a = true;
     g_ps.handshake = true;
-    g_ps.on_send = moteur;
+    g_ps.on_send = motor;
     memset(&M, 0, sizeof M);
     M.pos = g_ps.m06[3] | g_ps.m06[4] << 8;
-    etat = SESSION_OFF;
-    depuis = T0;
-    vu_restoring = false;
+    state = SESSION_OFF;
+    since = T0;
+    saw_restoring = false;
     ps_presence(true);
-    courir(T0 + T_FIN);
+    run_until(T0 + T_END);
     if (c->check >= 0) return;
     bsk_session_status(&s);
-    fz_tr(c, "fin : %s, position %ld (valide %d), moteur en %ld, %lu écriture(s) au magasin", bsk_state_name(s.session_state),
+    fz_tr(c, "end: %s, position %ld (valid %d), motor at %ld, %lu write(s) to the store", bsk_state_name(s.session_state),
           (long)s.focus_position, s.position_valid, (long)M.pos, (unsigned long)g_store_sim.writes);
-    if (s.session_state != SESSION_READY) fz_fail(c, C_FIN, "à %u s : %s, pas READY", T_FIN / 1000000u, bsk_state_name(s.session_state));
-    else if (s.focus_position != attendu || M.pos != attendu)
-        fz_fail(c, C_CIBLE, "READY en %ld (le moteur en %ld), attendu %ld (%s)", (long)s.focus_position, (long)M.pos,
-                (long)attendu, cle ? "la position de reprise" : (flags & 2u) ? "la marque" : "sans mouvement");
-    else if (g_store_sim.writes) fz_fail(c, C_NVS, "%lu écriture(s) déposée(s) sans geste", (unsigned long)g_store_sim.writes);
+    if (s.session_state != SESSION_READY) fz_fail(c, C_END, "at %u s: %s, not READY", T_END / 1000000u, bsk_state_name(s.session_state));
+    else if (s.focus_position != expected || M.pos != expected)
+        fz_fail(c, C_TARGET, "READY at %ld (the motor at %ld), expected %ld (%s)", (long)s.focus_position, (long)M.pos,
+                (long)expected, key_ok ? "the resume position" : (flags & 2u) ? "the mark" : "without motion");
+    else if (g_store_sim.writes) fz_fail(c, C_NVS, "%lu write(s) deposited without gesture", (unsigned long)g_store_sim.writes);
 }
 
-/* ─────────────────────────── le générateur ─────────────────────────── */
+/* ─────────────────────────── the generator ─────────────────────────── */
 
 size_t fz_gen(fz_rng_t *r, uint8_t *out, size_t cap)
 {
-    static const uint16_t POS[] = {0, 1, FMIN - 1, FMIN, FMIN + 1, POS0, POS0 + 1, MARQUE, FMAX - 1, FMAX, FMAX + 1, 30738,
+    static const uint16_t POS[] = {0, 1, FMIN - 1, FMIN, FMIN + 1, POS0, POS0 + 1, MARK_AT, FMAX - 1, FMAX, FMAX + 1, 30738,
                                    65535};
     bsk_session_keep_t k;
     uint32_t q = fz_below(r, 100);
     uint8_t *b = (uint8_t *)&k;
     (void)cap;
-    for (size_t i = 0; i < sizeof k; i++) b[i] = (uint8_t)fz_next(r);   /* le remplissage aussi : la RAM non initialisée */
-    if (q < 60) {                                       /* la clé du 135, terminée */
+    for (size_t i = 0; i < sizeof k; i++) b[i] = (uint8_t)fz_next(r);   /* padding too: uninitialised RAM */
+    if (q < 60) {                                       /* the 135 key, terminated */
         memset(k.key, 0, sizeof k.key);
         memcpy(k.key, KEY135, 13);
-        if (fz_chance(r, 1, 4))                         /* des octets après le zéro */
+        if (fz_chance(r, 1, 4))                         /* bytes after the zero */
             for (size_t i = 14; i < sizeof k.key; i++) k.key[i] = (char)(1 + fz_below(r, 255));
-    } else if (q < 70) {                                /* la clé du 135, non terminée */
+    } else if (q < 70) {                                /* the 135 key, unterminated */
         memcpy(k.key, KEY135, 13);
         for (size_t i = 13; i < sizeof k.key; i++) k.key[i] = (char)(1 + fz_below(r, 255));
-    } else if (q < 80) {                                /* une autre clé de 13 caractères */
+    } else if (q < 80) {                                /* another 13-character key */
         memset(k.key, 0, sizeof k.key);
         memcpy(k.key, KEY135, 13);
         k.key[fz_below(r, 13)] ^= (char)(1 + fz_below(r, 7));
     }
     k.pos = fz_chance(r, 1, 2) ? POS[fz_below(r, sizeof POS / sizeof POS[0])] : (uint16_t)fz_next(r);
     {
-        static const uint8_t HORS[] = {3, 4, 0x7F, 0x80, 0xFF};    /* hors de bsk_approach_t */
+        static const uint8_t OUTSIDE[] = {3, 4, 0x7F, 0x80, 0xFF}; /* outside bsk_approach_t */
         uint32_t qd = fz_below(r, 10);
-        k.dir = (uint8_t)(qd < 7 ? fz_below(r, 3) : qd < 9 ? HORS[fz_below(r, sizeof HORS)] : fz_next(r));
+        k.dir = (uint8_t)(qd < 7 ? fz_below(r, 3) : qd < 9 ? OUTSIDE[fz_below(r, sizeof OUTSIDE)] : fz_next(r));
     }
-    if (fz_chance(r, 3, 4)) k.sum = fnv(&k);            /* la somme juste */
+    if (fz_chance(r, 3, 4)) k.sum = fnv(&k);            /* correct sum */
     else if (fz_chance(r, 1, 2)) k.sum = fnv(&k) ^ (1u << fz_below(r, 32));
     memcpy(out, &k, sizeof k);
     out[sizeof k] = (uint8_t)((fz_chance(r, 6, 7) ? 1u : 0u) | (fz_chance(r, 1, 2) ? 2u : 0u) | (fz_chance(r, 1, 4) ? 4u : 0u));

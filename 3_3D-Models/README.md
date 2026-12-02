@@ -1,53 +1,17 @@
-Les fichiers prêts à imprimer, tirés de `2_Hardware/`.
-
-**[English below](#english)**
-
-## Fichiers
-
-| Fichier | Pièces |
-|---|---|
-| `Basilisk_v1.0_enclosure.3mf` | le cœur du boîtier : le dessus et le dessous |
-| `Basilisk_v1.0_USB.3mf` | le contour USB |
-
-**État de validation** : l'auteur valide ces deux fichiers la semaine du 2026-10-20, à l'assemblage final.
-
-## Matières
-
-**Cœur (dessus et dessous)**
-
-- **PC-CF : validé.** Stable en température, résistant et rigide ; c'est la matière des pièces finies de l'auteur.
-- **PETG : doit faire le travail**, en un peu moins durable.
-- **ABS, ASA : devraient tenir**, sans pratique de l'auteur.
-- **PLA : à proscrire.**
-
-**Contour USB**
-
-- **PETG transparent : la matière retenue**, pour laisser passer la lumière des LED.
-- **PLA transparent : devrait convenir**, sans expérience, donc sans avis.
-
-Le contour USB n'est pas la pièce la plus critique.
-
-## Tolérances
-
-Elles fonctionnent chez l'auteur. Selon la matière et la machine, elles sont à retoucher à la marge : au dixième de
-millimètre pour le loquet, par exemple.
-
----
-
-## English
-
 The ready-to-print files, taken from `2_Hardware/`.
 
-### Files
+[Français](README.fr.md)
+
+## Files
 
 | File | Parts |
 |---|---|
 | `Basilisk_v1.0_enclosure.3mf` | the enclosure core: the top and the bottom |
 | `Basilisk_v1.0_USB.3mf` | the USB surround |
 
-**Validation status**: the author validates these two files in the week of 2026-10-20, at the final assembly.
+**Validation status**: to be validated. The author has not yet validated these two files at the final assembly.
 
-### Materials
+## Materials
 
 **Core (top and bottom)**
 
@@ -63,7 +27,15 @@ The ready-to-print files, taken from `2_Hardware/`.
 
 The USB surround is not the most critical part.
 
-### Tolerances
+## Print settings
+
+Each 3MF carries its own. The values are in the [manual](../7_Docs/MANUAL.md#print-and-fit).
+
+## Tolerances
 
 They work for the author. Depending on the material and the printer, they may need a marginal touch-up: to the tenth of
 a millimetre for the latch, for example.
+
+One point is already known: on the author's board, the pogo pins only made contact after a tolerance adjustment
+([confidence report § 1](../7_Docs/TRUST.md#1-what-the-firmware-promises)). Whether these two files include that adjustment is not
+known yet. The [manual](../7_Docs/MANUAL.md#check-before-you-close-the-enclosure) says how to check before closing.

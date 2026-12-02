@@ -1,13 +1,10 @@
-/* SOURCE: l'interface commune « faux objectif » (sim/lens_sim.h)
- * AUTHOR: engineer
- * DATE: 2026-09-29
- * STATUS: actif — lié avec sim/lens_std.c par test_std (sim/test/programmes.sh)
- * L'adaptateur du faux objectif standard (Tamron F051) à l'interface commune : il appelle sim/lens_std.c et ne fait
- * que convertir le type de sortie et l'état « resté alimenté ».
+/* The adapter of the standard fake lens (Tamron F051) to the common "fake lens" interface (sim/lens_sim.h): it calls
+ * sim/lens_std.c and only converts the output type and the "left powered" state. Linked with sim/lens_std.c by
+ * test_std (sim/test/programs.sh).
  *
- * Resté alimenté : le standard porte la mise en page de son premier 0x0A (lstd_start_powered, `grant`), en flux
- * seulement (sans flux, lens_std.c l'ignore). Sont refusés, rien n'est démarré : le mode service (le F051 n'a pas
- * de canal 0x40, 7_Docs/E-Mount/tamron.md § 5.2 : ≥ 0x40 refusé), un flux sans mise en page, une mise en page sans flux. */
+ * Left powered: the standard carries the layout of its first 0x0A (lstd_start_powered, `grant`), in flow only
+ * (without flow, lens_std.c ignores it). Refused, nothing started: service mode (the F051 has no 0x40 channel,
+ * 7_Docs/E-Mount/tamron.md § 5.2: ≥ 0x40 refused), a flow without a layout, a layout without a flow. */
 #include "lens_sim_std.h"
 
 static void power(void *l, uint64_t t, bool on) { lstd_power(l, t, on); }
@@ -41,7 +38,7 @@ static uint32_t unmodelled(const void *l, uint8_t type) { return lstd_unmodelled
 static int32_t position(const void *l) { return lstd_position(l); }
 
 static const lens_sim_ops_t OPS = {
-    "faux Tamron F051", power, start_powered, body_cs, byte, vd, advance, next_event, out,
+    "fake Tamron F051", power, start_powered, body_cs, byte, vd, advance, next_event, out,
     byte_us, lens_cs_tail_us, blocked, out_of_model, unmodelled, position,
 };
 

@@ -1,12 +1,7 @@
-/* SOURCE: spec de l'atelier § 3.1 — IDENTIFYING, la séquence d'init
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — en-tête privé de la SESSION, inclus par session.c, init.c, cmd.c et restore.c
- *
- * Quelle requête d'init envoyer, quand la renvoyer, la reconnaissance Samyang (aux réponses au 0x07 et au 0x3F, et à
- * l'oubli de la session seulement) et le lancement de la boucle. Le superviseur
- * garde l'état, ses transitions et ses échéances : il appelle init_start à l'entrée en IDENTIFYING, passe chaque réponse
- * (ou échec) d'une requête de l'init à init_reply, et fait ce qu'elle lui rend. */
+/* Private interface of the initialization sequence (init.c), called by session.c on the session
+ * task: it chooses requests and retries, recognizes the lens and starts cyclic traffic. The
+ * supervisor owns state transitions and deadlines, calling init_start and acting on each
+ * init_reply result. */
 #ifndef BSK_SESSION_INIT_H
 #define BSK_SESSION_INIT_H
 
@@ -18,37 +13,40 @@
 #include "bsk_phy.h"
 #include "bsk_session.h"
 
-/* Ce que le superviseur fait après une réponse de l'init. */
+/* What init_reply asks of the supervisor. */
 typedef enum {
-    INIT_ASKING,       /* une requête de l'init en vol (la suivante, ou la même renvoyée) : sa réponse est attendue */
-    INIT_END,          /* l'init faite, ou arrêtée au premier exigé qui manque ; la boucle lancée, premier 0x05 attendu */
-    INIT_FAIL,         /* muet après le reset soft : un échec compté */
-    INIT_HOME_FAILED,  /* le 0x10 de l'init a répondu 10 01 : FAULT (E_HOME_FAILED) */
+    INIT_ASKING,       /* Wait for the next or retried request. */
+    /* Sequence finished or stopped at a missing required reply; loop started, first 0x05 still
+     * required. */
+    INIT_END,
+    /* No successful 0x01 after soft reset; supervisor counts a failed attempt. */
+    INIT_FAIL,
+    INIT_HOME_FAILED,  /* Initialization 0x10 reported homing failure; supervisor enters FAULT. */
 } init_next_t;
 
-/* À bsk_session_init : les échéances des requêtes (init_ms, name_ms, info_ms, init_home_ms), rien d'autre ; tout oublié. */
+/* Copy startup parameters and reset all state before the first initialization sequence. */
 void init_params(const bsk_session_params_t *p);
 
-/* L'entrée en IDENTIFYING : le 0x01, premier essai, envoyé à `now` (µs). */
+/* Start IDENTIFYING by submitting the first 0x01 at now, in microseconds. */
 void init_start(uint64_t now);
 
-/* La requête en vol finie à `now` : répondue (`ok`, la réponse `r`), ou en échec (`why` : l'échéance ou l'erreur de
- * réception). Envoie la suivante ou renvoie la même (INIT_ASKING), sinon dit au superviseur quoi faire. */
+/* Consume a completed request at now: a correlated reply when ok, or the transaction failure in
+ * why. Short replies are rejected here. Return the next supervisor action, possibly after
+ * sending a retry or next request. */
 init_next_t init_reply(bool ok, const bsk_frame_t *r, bsk_err_t why, uint64_t now);
 
-/* Avec la session, après lens_rx_forget : le reset soft et l'init faite oubliés, l'objectif reconnu de nouveau sur ce qui
- * reste publié. */
+/* Call after lens_rx_forget; clear per-session reset/completion flags and recompute recognition
+ * from the remaining published data. */
 void init_forget(void);
 
-/* La dernière déclaration faite à bench_core (BSK_BENCH_SAMYANG135 : le Samyang AF 135 reconnu). */
+/* Current lens declaration passed to bench_core. */
 bsk_bench_lens_t init_lens(void);
 
-/* L'init de cette session finie par un 0x0A répondu : pas de second homing. */
+/* True only after initialization reached a successful 0x0A reply; avoids a second homing. */
 bool init_done(void);
 
-/* Le 0x10 de l'init en vol : un homing, dont la réponse n'arrive qu'à la fin du mouvement ; q ne l'interrompt pas (cmd.c),
- * comme en HOMING. Faux dès que sa réponse ou son échéance est lue. À ne lire qu'en IDENTIFYING : l'oubli de la session
- * ne le remet pas à faux. */
+/* Read only in IDENTIFYING. True while initialization 0x10 is pending; stop must not interrupt
+ * it. Session forget does not reset these request-stage fields. */
 bool init_homing(void);
 
 #endif

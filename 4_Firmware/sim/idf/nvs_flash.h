@@ -1,5 +1,5 @@
-/* L'ESP-IDF simulé de test_store (sim/test/test_store.c) : ce que components/store/store.c lit de nvs_flash.h ; les
- * fonctions sont celles du faux de test_store. */
+/* The simulated ESP-IDF of test_store (sim/test/test_store.c): what components/store/store.c reads from nvs_flash.h;
+ * the functions are those of test_store's fake. */
 #ifndef SIM_IDF_NVS_FLASH_H
 #define SIM_IDF_NVS_FLASH_H
 

@@ -1,0 +1,23 @@
+# The findings of test_std: the scenarios against the fake F051 whose expected outcome, written from the reference
+# (7_Docs/E-Mount/tamron.md), is not met. Each is a known discrepancy, entered with its reason and its citation;
+# neither the firmware nor the model is corrected here. Read by sim/test/test_std.c, whose path 4_Firmware/run.sh gives
+# (and sim/test/mutants.sh, for the mutated copy).
+#
+# One block per scenario, separated by an empty line:
+#   @ <scenario name, as test_std.c declares it>
+#   = <reason: what the firmware (or the model) does, against the expected outcome>   (one or more lines)
+#   § <citation>                                                                      (one or more lines)
+# test_std fails if a failing scenario is not here, if a scenario listed here passes (the finding is resolved: it
+# leaves the list), if a block names no scenario, or if it has no reason or no citation.
+
+@ stays_powered
+= The first 0x01 is not received as a 0x01: instead of 02 02 FF 04, the F051 returns 02 FF FF 01 then 02 FF FF 03. The
+= firmware's handshake ends with BODY_CS low and the 0x01 raises it at once; link open, the F051 closes at
+= the drop an empty slot (length 0 read from the ring buffer), whose processing, 500 µs later, reads the bytes
+= of the 0x01 still incomplete (code 1) and overwrites its bytes 3 and 5; the complete 0x01, in the same slot, then fails
+= its checksum (code 3). What the real F051 does with a slot of length 0 is not established: model or
+= firmware, to be decided. It is the only cause left: the second and third 0x01 receive 02 02 FF 04, the
+= soft reset brings back the init phase, the init is served there and the firmware reaches READY, at the stream position,
+= without FAULT (stays_powered_reset).
+§ 7_Docs/E-Mount/tamron.md § 2.3, § 2.8, § 8, § 10; lens_std.c « Couche physique », lstd_body_cs, dispatch
+§ (class and type FF, § 2.3); test_std.c:stays_powered_reset

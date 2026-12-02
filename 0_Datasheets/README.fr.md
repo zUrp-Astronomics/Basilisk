@@ -1,0 +1,3 @@
+Les datasheets des composants utilisés (PDF du fabricant, nom d'origine).
+
+[English](README.md)

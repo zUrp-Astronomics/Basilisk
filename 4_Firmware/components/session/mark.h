@@ -1,11 +1,6 @@
-/* SOURCE: spec de l'atelier § 9 — la marque, et le bouton du fût
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — en-tête privé de la SESSION, inclus par session.c, mark.c, cmd.c et restore.c
- *
- * La marque de l'objectif et de la focale courants : sa clé, sa valeur relue du magasin (bsk_store.h), posée ou effacée
- * sur un geste de l'utilisateur seulement ; le sens du dernier changement de position vu au 0x06 ; le bouton du fût,
- * décidé au relâchement. Ce que le bouton déclenche est décidé par cmd.c, qui garde l'admission. */
+/* The mark, private to SESSION: its persistence for the current lens/focal key, and the barrel
+ * button's measurement. cmd.c owns what each gesture does and whether it is admitted; this module
+ * owns the stored value, the observed approach direction and the press duration. SESSION task. */
 #ifndef BSK_SESSION_MARK_H
 #define BSK_SESSION_MARK_H
 
@@ -16,56 +11,63 @@
 #include "bsk_journal.h"
 #include "bsk_mark.h"
 
-/* Au bsk_session_init : les résultats du magasin encore en attente sont jetés, puis tout part de zéro. */
+/* Session initialization: drain available STORE results and reset all local queue accounting and
+ * state. */
 void mark_init(void);
 
-/* Une nouvelle session : ni clé, ni marque, ni sens, ni appui en cours. Ce qui est rangé ne change pas. */
+/* Forget key, cached mark, direction and press state without touching stored values, pending
+ * write completion or queue ordinals. */
 void mark_forget(void);
 
-/* Une trame reçue, décodée par lens_rx : son type. Le sens au 0x06 ; la clé aux 0x05, 0x07, 0x08, relue si elle change. */
+/* Consume lens_rx's accepted message type: 0x06 updates observed direction; 0x05 may change the
+ * key and trigger a reload. The identity bytes of 0x07 and 0x08 are read in initialization, before
+ * the loop admits any 0x05, so the first 0x05 is what makes them part of the key. */
 void mark_frame(uint8_t type);
 
-/* Les résultats du magasin, relevés à chaque pas ; une lecture que la file a refusée est redéposée. */
+/* Drain STORE results each step and retry reads whose submission was refused by a full queue. */
 void mark_poll(void);
 
-/* CMD_SET_MARK (arg : BSK_MARK_HERE ou la position) et CMD_CLEAR_MARK : E_OK, l'écriture déposée, rien de publié avant
- * son résultat (mark_written). E_NOCAP sans clé (pas d'identité), E_LIMIT sans 0x06 ou hors des bornes, E_BUSY si
- * l'écriture d'un geste attend encore son résultat ou si la file du magasin est pleine : rien n'est changé. */
+/* Set or clear the current key's mark. E_OK means submitted, not committed; mark_written
+ * supplies completion. Both require a key (E_NOCAP) and reject a pending write or full queue with
+ * E_BUSY, changing nothing; mark_set is also E_BUSY until mark_written has consumed the previous
+ * result (a long press handled in the step that collected it). Only mark_set requires measured
+ * limits and a position within them (E_LIMIT); mark_clear does not. */
 bsk_err_t mark_set(int32_t arg);
 bsk_err_t mark_clear(void);
 
-/* Le résultat de l'écriture du dernier mark_set ou mark_clear servi, relevé du magasin : vrai une seule fois, *ok vrai si
- * elle est rangée (la marque publiée, le geste compté) ; faux tant qu'elle attend, et ensuite. */
+/* Consume the write outcome once: true with *ok for success/failure, false while pending or
+ * already consumed. */
 bool mark_written(bool *ok);
 
-/* La marque de la clé courante, relue ou rangée par un geste : vrai et elle (le sens compris, que l'instantané ne publie
- * pas, pour RESTORING), faux sans elle. */
+/* Read the current committed/cached mark, including approach direction for RESTORING. False
+ * leaves the output unchanged. */
 bool mark_get(bsk_mark_t *m);
 
-/* La clé courante, "" sans elle (pas d'identité, ou le 0x05 arrêté) : RESTORING la compare à celle de son départ. */
+/* Current key, empty when unavailable; RESTORING compares it with its captured starting key. */
 const char *mark_key(void);
 
-/* Le sens du dernier changement de position vu au 0x06 dans la session (bsk_approach_t), inconnu sans lui : RESTORING le
- * compare au sens de l'arrivée quand la position est déjà sur la marque. */
+/* Direction of the last measured position change, or UNKNOWN; RESTORING uses it when already at
+ * the destination. */
 uint8_t mark_dir(void);
 
-/* Les marques posées et effacées par l'utilisateur depuis bsk_session_init, modulo 2^16 : chaque écriture de mark_set et
- * de mark_clear rangée, à son résultat, et rien d'autre (ni zoom, ni relecture, ni oubli de session). */
+/* Committed user set/clear counts since initialization, modulo 2^16. Key changes, reads and
+ * session forget do not increment them. */
 uint16_t mark_sets(void);
 uint16_t mark_clears(void);
 
-/* La lecture de la clé courante est déposée (ou à redéposer) et pas encore rendue. Faux sans clé : « pas encore relue »
- * n'est pas « absente », que mark_get dit une fois la lecture rendue. */
+/* Distinguish a pending or not-yet-submitted read from a completed absent-key result. False also
+ * covers having no key. */
 bool mark_loading(void);
 
-/* La dernière lecture rendue de la clé courante a échoué sur une erreur du magasin (bsk_store_res_t.err) : pas de marque,
- * comme une clé absente, mais ce n'en est pas une ; lu par le superviseur à la fin d'un démarrage (`skip=storeer`). Faux
- * dès que la clé change. */
+/* Latest completed read of the current key failed, rather than found no value. Cleared on key
+ * change; startup uses it for skip=storeer. */
 bool mark_failed(void);
 
-/* Un 0x05 reçu à t : vrai au relâchement du bouton (offset 64, bit 3), avec sa durée (*press) et l'état de SESSION à
- * l'appui (*at) ; `state` : l'état de SESSION maintenant. Un appui commencé hors de READY est oublié par le superviseur,
- * qui le lit dans *at. */
-bool mark_button(uint64_t t, uint8_t state, bsk_btn_t *press, uint8_t *at);
+/* Called for each decoded 0x05 at t. Return true on release with gesture class, the session state
+ * captured at press start (*at) and whether observation was interrupted (*lost): a 0x05 without
+ * offset 64, or more than BTN_GAP_US between two 0x05 carrying it, during the press or before it
+ * was seen down. An interrupted press's duration is not the press's. cmd_button, not this
+ * function, decides whether *lost or the starting state permits an action. */
+bool mark_button(uint64_t t, uint8_t state, bsk_btn_t *press, uint8_t *at, bool *lost);
 
 #endif

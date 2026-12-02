@@ -1,19 +1,19 @@
-/* SOURCE: 7_Docs/E-Mount/samyang.md ; traces du 135 de l'humain (4_Firmware/traces, firmware 1.05) ; analyse statique privée du firmware 1.06
- * AUTHOR: engineer
- * DATE: 2026-09-26
- * STATUS: actif — lu par lens_sim_135.c, test_lens135, replay et les bancs du firmware sur le faux 135
+/* The fake Samyang AF 135, the interface and the parameters; read by lens_sim_135.c, test_lens135, replay and the
+ * firmware benches on the fake 135. Sources: 7_Docs/E-Mount/samyang.md; the traces of a real AF 135 with firmware
+ * 1.05 (4_Firmware/traces); the static analysis of firmware 1.06 that samyang.md labels as such (samyang.md § 0;
+ * 7_Docs/E-Mount/provenance.md, "Evidence is scoped").
  *
- * Le faux Samyang AF 135, vu du fil : il reçoit ce qu'un boîtier enverrait (octets, fronts VD, BODY_CS, alimentation)
- * et rend ce que le 135 rendrait (octets, LENS_CS), sur une horloge virtuelle en µs. Ce que ni samyang.md ni une trace ne fixent
- * est un PARAMÈTRE ci-dessous, avec la source de sa valeur par défaut, ou une simplification déclarée dans lens135.c.
+ * The fake 135, seen from the wire: it receives what a body would send (bytes, VD edges, BODY_CS, power) and returns
+ * what the 135 would return (bytes, LENS_CS), on a virtual clock in µs. Whatever neither samyang.md nor a trace settles
+ * is a parameter below, with the source of its default value, or a simplification declared in lens135.c.
  *
- * Ce qui est servi : la liste blanche de spec § 7.1.3 (0x01, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0A,
- * 0x0B, 0x0D, 0x10, 0x1C, 0x1D, 0x3F ; 0x40 'V' 00, 'F' FA/FB/32, 'M' 00/31), plus 0x40 'P' 38 et
- * 'P' FA hors 0x53 (S13 de lens135.c). Tout autre type connu
- * du 135 est consommé selon son descripteur et compté « non modélisé » (l135_unmodelled), sans
- * réponse ni effet. Un type sans descripteur bloque l'objectif jusqu'à la coupure (l135_blocked). Une
- * entrée que le modèle ne sait pas suivre sans inventer (type hors table, pavage qui déborde de la
- * trame) le met « hors modèle » (l135_out_of_model) : il se tait, et un test doit le voir. */
+ * Served: the board's send allowlist (components/bench_core/bench_core.c: 0x01, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0A,
+ * 0x0B, 0x0D, 0x10, 0x1C, 0x1D, 0x3F; 0x40 'V' 00, 'F' FA/FB/32, 'M' 00/31, samyang.md § 6.6), plus 0x40 'P' 38 and
+ * 'P' FA except 0x53 (S13 of lens135.c). Every other type known
+ * to the 135 is consumed according to its descriptor and counted "unmodelled" (l135_unmodelled), with no
+ * reply and no effect. A type with no descriptor blocks the lens until power-off (l135_blocked). An
+ * input the model cannot follow without inventing (type outside the table, tiling that overruns the
+ * frame) puts it "out of model" (l135_out_of_model): it goes silent, and a test must see it. */
 #ifndef LENS135_H
 #define LENS135_H
 
@@ -21,218 +21,218 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ── Paramètres : chaque délai ou échéance est ici, avec la source de sa valeur par défaut ── */
+/* ── Parameters: every delay or deadline is here, with the source of its default value ── */
 typedef struct {
-    uint64_t loop_us;            /* latence de la boucle de fond entre une trame reçue et son traitement */
-    uint64_t boot_us;            /* mise sous tension -> première passe de la boucle de fond */
-    uint64_t byte_us;            /* durée d'un octet sur la ligne */
-    uint64_t lens_cs_tail_us;    /* LENS_CS tenue haute après le dernier octet */
-    uint64_t hs_us;              /* durées de la poignée de main */
-    uint64_t busy_0x10_us;       /* attente active du handler du 0x10 */
-    uint64_t abort_pause_us;     /* pause de la boucle de fond sur un abandon de homing */
-    uint64_t reply40_us;         /* délai minimal d'une réponse 0x40 */
-    uint64_t wait_0a_us;         /* attente maximale de l'arrêt des moteurs par le 0x0A */
-    uint64_t stop_1c_us;         /* échéance de l'arrêt 0x1C */
-    uint64_t step_us;            /* échéance d'une étape de homing */
-    uint64_t iris_search_max_us; /* échéance de la recherche de la fourche d'iris */
-    uint64_t homing_pause_us;    /* attente en tête des étapes 2, 6 et 0x15 du homing */
-    uint32_t steps_per_s;        /* vitesse lente du moteur de mise au point, celle de 'F' FB ; la rapide est le double */
-    uint64_t iris_move_us;       /* durée d'un déplacement d'iris (moteur d'iris abstrait) */
-    uint64_t iris_search_us;     /* durée de la recherche de la fourche d'iris */
-    int32_t  fork_low;           /* front de la fourche de mise au point, en descendant (pas, après homing) */
-    int32_t  fork_high;          /* le même front, en montant */
-    int32_t  home_edge;          /* la position que le homing donne au front descendant de la fourche */
-    int32_t  initial_position;   /* position mécanique au démarrage du modèle (pas, après homing) */
-    bool     hs_in_high;         /* niveau de la ligne d'entrée lue à l'étape 3 de la poignée de main (protocol.md § 2) */
+    uint64_t loop_us;            /* background loop latency between a received frame and its processing */
+    uint64_t boot_us;            /* power-on -> first pass of the background loop */
+    uint64_t byte_us;            /* duration of one byte on the line */
+    uint64_t lens_cs_tail_us;    /* LENS_CS held high after the last byte */
+    uint64_t hs_us;              /* handshake durations */
+    uint64_t busy_0x10_us;       /* busy wait of the 0x10 handler */
+    uint64_t abort_pause_us;     /* background loop pause on a homing abort */
+    uint64_t reply40_us;         /* minimum delay of a 0x40 reply */
+    uint64_t wait_0a_us;         /* longest wait for the motors to stop on a 0x0A */
+    uint64_t stop_1c_us;         /* deadline of the 0x1C stop */
+    uint64_t step_us;            /* deadline of one homing step */
+    uint64_t iris_search_max_us; /* deadline of the iris fork search */
+    uint64_t homing_pause_us;    /* wait at the head of homing steps 2, 6 and 0x15 */
+    uint32_t steps_per_s;        /* slow speed of the focus motor, that of 'F' FB; the fast one is double */
+    uint64_t iris_move_us;       /* duration of one iris move (abstract iris motor) */
+    uint64_t iris_search_us;     /* duration of the iris fork search */
+    int32_t  fork_low;           /* focus fork edge, going down (steps, after homing) */
+    int32_t  fork_high;          /* the same edge, going up */
+    int32_t  home_edge;          /* the position homing assigns to the falling edge of the fork */
+    int32_t  initial_position;   /* mechanical position at model start (steps, after homing) */
+    bool     hs_in_high;         /* level of the input line read at handshake step 3 (protocol.md § 2) */
 } l135_params_t;
 
 void l135_params_default(l135_params_t *p);
 
-/* ── Pannes émises, réglables (spec § 11) ── */
+/* ── Emitted faults, set by the test ── */
 typedef struct {
-    bool     silent;          /* l'objectif n'émet plus rien */
-    uint64_t delay_us;        /* chaque réponse de classe 2/3 part d'autant plus tard */
-    uint16_t truncate_after;  /* chaque réponse de classe 2/3 est coupée après k octets (0 : non) */
-    bool     frozen_position; /* le moteur de mise au point est commandé mais la position ne change plus */
+    bool     silent;          /* the lens emits nothing */
+    uint64_t delay_us;        /* every class 2/3 reply leaves that much later */
+    uint16_t truncate_after;  /* every class 2/3 reply is cut after k bytes (0: no) */
+    bool     frozen_position; /* the focus motor is driven but the position stays where it is */
 } l135_faults_t;
 
-/* ── Entrées physiques posées par le test ── */
+/* ── Physical inputs set by the test ── */
 typedef struct {
-    bool button;              /* le bouton du fût enfoncé : l'offset 64 du 0x05, bit 3 */
-    bool m2;                  /* le commutateur Custom en position basse, M2 ; sinon M1, la haute (S14) */
+    bool button;              /* barrel button pressed: offset 64 of the 0x05, bit 3 */
+    bool m2;                  /* Custom switch in the low position, M2; otherwise M1, the high one (S14) */
 } l135_inputs_t;
 
-/* ── Sorties sur le fil, horodatées ── */
+/* ── Outputs on the wire, timestamped ── */
 typedef enum { L135_OUT_BYTE, L135_OUT_LENS_CS } l135_out_kind_t;
 typedef struct {
     uint64_t        t;
     l135_out_kind_t kind;
-    uint8_t         v;        /* octet, ou niveau de LENS_CS (1 = haut) */
+    uint8_t         v;        /* byte, or LENS_CS level (1 = high) */
 } l135_out_t;
 
 #define L135_OUT_CAP 8192u
-#define L135_RX_RING 2048u    /* anneau de réception : taille neutre, aucun banc ne le remplit */
+#define L135_RX_RING 2048u    /* receive ring: neutral size, no bench fills it */
 #define L135_TX_CAP 2048u
-#define L135_PAYLOAD_CAP 256u /* tampon des sous-messages reçus : une trame de 255 octets au plus (protocol.md § 3.2) */
+#define L135_PAYLOAD_CAP 256u /* buffer of received sub-messages: a frame of 255 bytes at most (protocol.md § 3.2) */
 
 typedef struct {
     l135_params_t p;
     l135_faults_t f;
     l135_inputs_t in;
     uint64_t now;
-    uint8_t  custom;              /* la configuration du commutateur Custom (haut << 4 | bas),
-                                     en flash : hors de la RAM remise à zéro, elle survit à la coupure (S13) */
+    uint8_t  custom;              /* the Custom switch configuration (high << 4 | low),
+                                     in flash: outside the RAM cleared at power-on, it survives power-off (S13) */
 
-    /* ── alimentation, blocage, hors modèle ── */
+    /* ── power, blocking, out of model ── */
     bool powered;
-    bool blocked;                 /* répartiteur bloqué (samyang.md § 2.6) */
-    bool oom;                     /* hors modèle */
+    bool blocked;                 /* dispatcher blocked (samyang.md § 2.6) */
+    bool oom;                     /* out of model */
     const char *oom_why;
-    uint32_t unmodelled[256];     /* par type : types connus hors liste, variantes non modélisées */
-    const char *unmodelled_why;   /* la dernière raison */
-    uint32_t dropped;             /* réponses jetées par le verrou d'émission (samyang.md § 2.5) */
-    uint32_t silenced;            /* trames tues par la panne « silence » */
-    uint64_t busy_until;          /* la boucle de fond ne tourne pas avant cet instant */
+    uint32_t unmodelled[256];     /* per type: known types off the list, unmodelled variants */
+    const char *unmodelled_why;   /* the last reason */
+    uint32_t dropped;             /* replies dropped by the transmit lock (samyang.md § 2.5) */
+    uint32_t silenced;            /* frames suppressed by the "silent" fault */
+    uint64_t busy_until;          /* the background loop does not run before this instant */
 
-    /* ── broches et liaison ── */
+    /* ── pins and link ── */
     bool body_cs, lens_cs, uart_open;
-    int  link;                    /* état de liaison : 0 poignée de main, 10 normal */
-    int  hs;                      /* étape de la poignée de main */
+    int  link;                    /* link state: 0 handshake, 10 normal */
+    int  hs;                      /* handshake step */
     uint64_t t_hs;
 
-    /* ── réception ── */
+    /* ── reception ── */
     uint8_t  ring[L135_RX_RING];
     uint16_t head, tail;
-    int      rx_state;            /* état de l'analyseur : 9 = trame valide en attente du répartiteur */
+    int      rx_state;            /* parser state: 9 = valid frame waiting for the dispatcher */
     uint8_t  rx_len_lo, rx_cls, rx_seq, ck_lo, ck_hi;
     uint16_t rx_len, rx_i;
     uint8_t  rx_payload[L135_PAYLOAD_CAP];
     uint64_t t_dispatch;
 
-    /* ── émission ── */
+    /* ── transmission ── */
     uint8_t  txq[L135_TX_CAP];
     uint16_t txq_head, txq_n;
-    int      tx_state;            /* étape de la tâche d'émission */
+    int      tx_state;            /* transmit task step */
     uint64_t t_tx, tx_hold_until;
-    bool     tx_isr;              /* interruption d'émission active */
+    bool     tx_isr;              /* transmit interrupt active */
     uint64_t t_next_byte;
-    bool     lock;                /* le verrou d'émission (samyang.md § 2.5) */
-    uint8_t  seq;                 /* la séquence du flux (protocol.md § 3.4) */
+    bool     lock;                /* the transmit lock (samyang.md § 2.5) */
+    uint8_t  seq;                 /* the stream sequence (protocol.md § 3.4) */
 
-    /* ── flux et créneaux ── */
-    bool     flow;                /* le flux (samyang.md § 2.1) */
-    uint8_t  mask[16];            /* octets 1 à 16 du dernier 0x0A traité */
-    uint16_t len05, len06;        /* mise en page recalculée, octet de type compris */
-    bool     layout_traced;       /* le masque est celui des traces : les gabarits valent */
-    int      slot;                /* le créneau courant (samyang.md § 2.4) */
+    /* ── stream and slots ── */
+    bool     flow;                /* the stream (samyang.md § 2.1) */
+    uint8_t  mask[16];            /* bytes 1 to 16 of the last 0x0A processed */
+    uint16_t len05, len06;        /* recomputed layout, type byte included */
+    bool     layout_traced;       /* the mask is the traced one: the templates apply */
+    int      slot;                /* the current slot (samyang.md § 2.4) */
     bool     slots_on;
     uint64_t t_slot, slot_us;
     bool     got03, got04, send05, send06;
     bool     do_iris, do_frame;
 
-    uint8_t  buf0b;               /* offset 0 du dernier 0x0B, que sa réponse reprend */
+    uint8_t  buf0b;               /* offset 0 of the last 0x0B, echoed by its reply */
 
-    /* ── le commutateur Custom (S14) ── */
-    bool     got08;               /* un 0x08 reçu */
-    bool     old_body;            /* posé par le 0x01 en FF 01 00, levé par le bit 0x04 du 0x08 */
-    bool     body08;              /* le dernier 0x08 portait le bit 0x02 ou 0x04 */
-    uint8_t  pos_up, pos_dn;      /* la configuration de M1 et de M2, en RAM */
-    bool     sw_mf;               /* l'offset 62 du 0x05, bit 1 (position MF) */
-    bool     body_af;             /* le bit AF du boîtier, offset 3 du dernier 0x04, bit 1 */
+    /* ── the Custom switch (S14) ── */
+    bool     got08;               /* a 0x08 received */
+    bool     old_body;            /* set by the 0x01 at FF 01 00, cleared by bit 0x04 of the 0x08 */
+    bool     body08;              /* the last 0x08 carried bit 0x02 or 0x04 */
+    uint8_t  pos_up, pos_dn;      /* the configuration of M1 and M2, in RAM */
+    bool     sw_mf;               /* offset 62 of the 0x05, bit 1 (MF position) */
+    bool     body_af;             /* the body's AF bit, offset 3 of the last 0x04, bit 1 */
 
-    /* ── la bague (S12, S15) ── */
-    uint8_t  o60;                 /* l'offset 60 du 0x05 */
-    int32_t  ring_cnt;            /* le compteur de la bague */
-    int32_t  ring_ref;            /* le compteur au dernier pas rendu */
+    /* ── the ring (S12, S15) ── */
+    uint8_t  o60;                 /* offset 60 of the 0x05 */
+    int32_t  ring_cnt;            /* the ring counter */
+    int32_t  ring_ref;            /* the counter at the last step returned */
 
-    /* ── l'ouverture native (S15) ── */
-    bool     ap_on;               /* le mode, au dernier 0x03 */
-    bool     ap_sync;             /* la resynchronisation attendue */
-    uint8_t  ap_seq;              /* le numéro du dernier 0x03 au bit 0x10 */
-    uint8_t  ap_hist_i;           /* la prochaine case de l'historique */
-    uint16_t ap_hist[4];          /* les dernières consignes */
-    bool     ap_zeroed;           /* le compteur remis à 0 depuis l'entrée */
-    bool     ap_was;              /* le mode, au 0x03 d'avant */
-    int32_t  ap_idx;              /* l'index dans la table */
-    uint16_t ap_pub;              /* offsets 17-18 du 0x05 */
-    bool     ap_valid;            /* offset 19 du 0x05, bit 0 */
+    /* ── native aperture (S15) ── */
+    bool     ap_on;               /* the mode, at the last 0x03 */
+    bool     ap_sync;             /* resynchronisation pending */
+    uint8_t  ap_seq;              /* the number of the last 0x03 with bit 0x10 */
+    uint8_t  ap_hist_i;           /* the next slot of the history */
+    uint16_t ap_hist[4];          /* the latest setpoints */
+    bool     ap_zeroed;           /* counter reset to 0 since entry */
+    bool     ap_was;              /* the mode, at the previous 0x03 */
+    int32_t  ap_idx;              /* the index into the table */
+    uint16_t ap_pub;              /* offsets 17-18 of the 0x05 */
+    bool     ap_valid;            /* offset 19 of the 0x05, bit 0 */
 
     /* ── 0x0A ── */
     int      step0a;
     uint64_t t0a;
     uint8_t  req0a[17];
 
-    /* ── canal 0x40 ── */
-    uint8_t  buf40[19];           /* tampon de réponse, partagé avec les notifications */
-    int      reply40;             /* étape de la réponse différée */
+    /* ── 0x40 channel ── */
+    uint8_t  buf40[19];           /* reply buffer, shared with the notifications */
+    int      reply40;             /* step of the deferred reply */
     uint64_t t40;
-    bool     wait40_focus;        /* la réponse attend l'arrêt du moteur */
-    bool     service, notify, notify_off; /* mode service, notifications armées, 'H'/'L' coupées par 'M' 31 */
+    bool     wait40_focus;        /* the reply waits for the motor to stop */
+    bool     service, notify, notify_off; /* service mode, notifications armed, 'H'/'L' cut by 'M' 31 */
 
     /* ── homing ── */
-    int      homing;              /* étape du homing, 0 hors homing */
+    int      homing;              /* homing step, 0 outside homing */
     uint64_t t_home;
-    uint8_t  msg10;               /* offset 0 du dernier 0x10 */
-    int      iris_tries;          /* essais de la fourche d'iris */
-    bool     retry_iris, retry_focus; /* un premier échec noté (samyang.md § 3.1) */
-    int      mode;                /* 0 avant le homing, 1 le mode normal (S7) */
-    int32_t  edge;                /* la position au dernier front de la fourche */
-    int32_t  edge_home;           /* le front pris par le homing */
+    uint8_t  msg10;               /* offset 0 of the last 0x10 */
+    int      iris_tries;          /* iris fork attempts */
+    bool     retry_iris, retry_focus; /* a first failure recorded (samyang.md § 3.1) */
+    int      mode;                /* 0 before homing, 1 normal mode (S7) */
+    int32_t  edge;                /* the position at the last fork edge */
+    int32_t  edge_home;           /* the edge taken by homing */
     uint64_t t_iris_search;
 
-    /* ── moteur de mise au point ── */
-    int64_t  m0;                  /* position mécanique au début du segment courant */
+    /* ── focus motor ── */
+    int64_t  m0;                  /* mechanical position at the start of the current segment */
     uint64_t t_m0;
-    int32_t  k;                   /* position publiée = mécanique + k */
+    int32_t  k;                   /* published position = mechanical + k */
     bool     moving;
     int      dir;                 /* +1 / -1 */
-    int32_t  target;              /* pendant un mouvement : la cible, en position mécanique */
-    uint32_t speed;               /* vitesse : SPEED_SLOW ou SPEED_FAST de lens135.c */
-    bool     armed;               /* un déplacement armé pour le front VD suivant */
+    int32_t  target;              /* during a move: the target, as a mechanical position */
+    uint32_t speed;               /* speed: SPEED_SLOW or SPEED_FAST of lens135.c */
+    bool     armed;               /* a move armed for the next VD edge */
     int32_t  armed_target;
     uint32_t armed_speed;
-    int      pending;             /* 0, 1 = déplacement demandé, 2 = arrêt demandé */
+    int      pending;             /* 0, 1 = move requested, 2 = stop requested */
     int32_t  pend_target;
     uint32_t pend_speed;
-    bool     pi;                  /* fourche : true = côté bas */
-    int32_t  published_prev;      /* la position du 0x06 précédent */
+    bool     pi;                  /* fork: true = low side */
+    int32_t  published_prev;      /* the position of the previous 0x06 */
 
-    /* ── iris (moteur abstrait) ── */
+    /* ── iris (abstract motor) ── */
     bool     iris_armed, iris_moving;
     uint64_t t_iris_end;
-    uint16_t iris_setpoint;       /* offsets 3-4 du dernier 0x03 */
+    uint16_t iris_setpoint;       /* offsets 3-4 of the last 0x03 */
 
-    /* ── travaux de mise au point ── */
+    /* ── focus jobs ── */
     int      job1d, job1c;
     uint8_t  msg1d[5];
     uint64_t t1c;
     bool     ack1d, ack1c;
 
-    /* ── sorties ── */
+    /* ── outputs ── */
     l135_out_t out[L135_OUT_CAP];
     uint32_t   out_head, out_n;
 } l135_t;
 
 /* ── API ── */
-void l135_init(l135_t *l, const l135_params_t *p);   /* hors tension, horloge à 0 */
-void l135_power(l135_t *l, uint64_t t, bool on);      /* mise sous tension (RAM initiale) ou coupure */
-/* Panne « objectif resté alimenté » (samyang.md § 2.7) : la liaison est établie depuis longtemps, il
- * ne lèvera plus LENS_CS ; le flux est `flow` (masque de la carte), le mode service `service`. */
+void l135_init(l135_t *l, const l135_params_t *p);   /* unpowered, clock at 0 */
+void l135_power(l135_t *l, uint64_t t, bool on);      /* power-on (initial RAM) or power-off */
+/* "Lens left powered" fault (samyang.md § 2.7): the link was established long ago, it
+ * will not raise LENS_CS again; the stream is `flow` (the board's mask), service mode is `service`. */
 void l135_start_powered(l135_t *l, uint64_t t, bool flow, bool service);
 void l135_body_cs(l135_t *l, uint64_t t, bool high);
-void l135_byte(l135_t *l, uint64_t t, uint8_t b);     /* un octet reçu (fin de son dernier bit) */
-void l135_vd(l135_t *l, uint64_t t);                  /* un front VD */
-/* Un front de la bague à t ; `up` : le compteur de la bague avance (offset 60 à 01), sinon recule (FF). L'offset 60
- * n'est posé que si la position du commutateur est configurée AF ; remis à 0 par le 0x04 suivant (S12). Le compteur
- * avance dans toutes les positions ; l'ouverture native le lit (S15). */
+void l135_byte(l135_t *l, uint64_t t, uint8_t b);     /* one byte received (end of its last bit) */
+void l135_vd(l135_t *l, uint64_t t);                  /* one VD edge */
+/* A ring edge at t; `up`: the ring counter advances (offset 60 at 01), otherwise goes back (FF). Offset 60
+ * is set only if the switch position is configured AF; cleared by the next 0x04 (S12). The counter
+ * advances in every position; native aperture reads it (S15). */
 void l135_ring_edge(l135_t *l, uint64_t t, bool up);
-void l135_advance(l135_t *l, uint64_t t);             /* fait tourner le modèle jusqu'à t */
-uint64_t l135_next_event(const l135_t *l);            /* prochain instant où le modèle agit seul */
-bool l135_out(l135_t *l, l135_out_t *o);              /* sortie suivante, dans l'ordre */
+void l135_advance(l135_t *l, uint64_t t);             /* runs the model up to t */
+uint64_t l135_next_event(const l135_t *l);            /* next instant at which the model acts on its own */
+bool l135_out(l135_t *l, l135_out_t *o);              /* next output, in order */
 
 bool l135_blocked(const l135_t *l);
 bool l135_out_of_model(const l135_t *l);
 uint32_t l135_unmodelled(const l135_t *l, uint8_t type);
-int32_t l135_position(const l135_t *l);               /* position publiée, pour les tests de pannes */
+int32_t l135_position(const l135_t *l);               /* published position, for the fault tests */
 
 #endif

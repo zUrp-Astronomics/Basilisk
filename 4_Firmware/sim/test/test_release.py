@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-# Le test de l'outillage de release du firmware : la garde de la NVS (4_Firmware/garde_nvs.py) et le manifeste
-# (4_Firmware/manifest.py), joués comme build.sh et le job `release` les appellent, en sous-processus.
-#
-# Usage : python3 test_release.py <manifest.py> <garde_nvs.py>
-#
-# La garde est jouée sur une table de partitions binaire écrite ici, au format d'ESP-IDF, avec les adresses de
-# partitions_singleapp_large.csv d'ESP-IDF 5.3.2 (sdkconfig.defaults) recopiées à la main : nvs en 0x9000 (0x6000),
-# phy_init en 0xf000 (0x1000), factory en 0x10000 (1500 Ko). Les entrées de flash_args sont celles du build (0x0
-# bootloader, 0x8000 table, 0x10000 application), puis des copies fautives, chacune une entrée qui recouvre la NVS, et
-# ses bords, qui ne la recouvrent pas ; puis une table dont la NVS est agrandie à 0x8000, pour prouver que sa taille
-# est lue dans la table, et un mauvais nombre d'arguments (0, 1, 3). Le manifeste est comparé, octet pour octet, à un
-# attendu écrit à la main d'après la norme de l'org (le contrat avec le site, ticket #670).
-# Sort en 0 si tout passe, en 1 sinon. Rien n'est écrit dans le dépôt (un répertoire temporaire).
+"""The test of the firmware's release tooling: the NVS guard (4_Firmware/nvs_guard.py) and the manifest
+(4_Firmware/manifest.py), run as build.sh and the `release` job call them, in subprocesses. Run by 4_Firmware/run.sh.
+
+Usage: python3 test_release.py <manifest.py> <nvs_guard.py>
+
+The guard is run on a binary partition table written here, in the ESP-IDF format, with the addresses of
+partitions_singleapp_large.csv of ESP-IDF 5.3.2 (sdkconfig.defaults) copied by hand: nvs at 0x9000 (0x6000),
+phy_init at 0xf000 (0x1000), factory at 0x10000 (1500 KB). The flash_args entries are those of the build (0x0
+bootloader, 0x8000 table, 0x10000 application), then faulty copies, each an entry that overlaps the NVS, and its
+edges, which do not overlap it; then a table whose NVS is grown to 0x8000, to prove that its size is read from the
+table, and a wrong number of arguments (0, 1, 3). The manifest is compared, byte for byte, with an expected value
+written by hand from the org's standard for releases, the contract with the product page that installs the firmware
+(file names `<product>_<version>_<target>`, ESP Web Tools manifest).
+Exits with 0 if everything passes, 1 otherwise. Nothing is written into the repository (a temporary directory).
+"""
 import hashlib
 import os
 import struct
@@ -19,117 +21,117 @@ import subprocess
 import sys
 import tempfile
 
-ECHECS = 0
+FAILURES = 0
 
 
-def verifie(ok, quoi, obtenu):
-    """obtenu : ce que le script a rendu, affiché en cas d'échec seulement."""
-    global ECHECS
-    print("   %s : %s" % ("ok" if ok else "ÉCHEC", quoi))
+def check(ok, what, got):
+    """got: what the script returned, printed on failure only."""
+    global FAILURES
+    print("   %s: %s" % ("ok" if ok else "FAILURE", what))
     if not ok:
-        print("      obtenu : %r" % (obtenu,))
-        ECHECS += 1
+        print("      got: %r" % (got,))
+        FAILURES += 1
 
 
-def joue(script, *args):
+def play(script, *args):
     p = subprocess.run([sys.executable, script, *args], capture_output=True, text=True)
     return p.returncode, p.stdout, p.stderr
 
 
-def entree(type_, sous_type, adresse, taille, nom):
-    return b"\xaa\x50" + struct.pack("<BBII", type_, sous_type, adresse, taille) + nom.ljust(16, b"\0") + b"\0" * 4
+def entry(type_, subtype, address, size, name):
+    return b"\xaa\x50" + struct.pack("<BBII", type_, subtype, address, size) + name.ljust(16, b"\0") + b"\0" * 4
 
 
-def table(*entrees):
-    corps = b"".join(entrees)
-    return (corps + b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(corps).digest()).ljust(0xC00, b"\xff")
+def table(*entries):
+    body = b"".join(entries)
+    return (body + b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(body).digest()).ljust(0xC00, b"\xff")
 
 
-TABLE = table(entree(1, 2, 0x9000, 0x6000, b"nvs"),
-              entree(1, 1, 0xF000, 0x1000, b"phy_init"),
-              entree(0, 0, 0x10000, 0x177000, b"factory"))
-TETE = "--flash_mode dio --flash_freq 80m --flash_size 4MB"
+TABLE = table(entry(1, 2, 0x9000, 0x6000, b"nvs"),
+              entry(1, 1, 0xF000, 0x1000, b"phy_init"),
+              entry(0, 0, 0x10000, 0x177000, b"factory"))
+HEAD = "--flash_mode dio --flash_freq 80m --flash_size 4MB"
 
 
-def garde(script, dossier, cas, tables=TABLE):
-    """cas : [(adresse, taille du fichier)] ; rend (code, stdout, stderr) de la garde sur ce flash_args."""
-    d = tempfile.mkdtemp(dir=dossier)
-    lignes = [TETE]
-    for i, (adresse, taille) in enumerate(cas):
+def guard(script, base_dir, cases, tables=TABLE):
+    """cases: [(address, file size)]; returns (code, stdout, stderr) of the guard on this flash_args."""
+    d = tempfile.mkdtemp(dir=base_dir)
+    lines = [HEAD]
+    for i, (address, size) in enumerate(cases):
         with open(os.path.join(d, "f%d.bin" % i), "wb") as f:
-            f.write(b"\x5a" * taille)
-        lignes.append("0x%x f%d.bin" % (adresse, i))
+            f.write(b"\x5a" * size)
+        lines.append("0x%x f%d.bin" % (address, i))
     with open(os.path.join(d, "flash_args"), "w") as f:
-        f.write("\n".join(lignes) + "\n")
+        f.write("\n".join(lines) + "\n")
     with open(os.path.join(d, "partition-table.bin"), "wb") as f:
         f.write(tables)
-    return joue(script, os.path.join(d, "flash_args"), os.path.join(d, "partition-table.bin"))
+    return play(script, os.path.join(d, "flash_args"), os.path.join(d, "partition-table.bin"))
 
 
-def test_garde(script):
-    print("== la garde de la NVS (garde_nvs.py)")
-    with tempfile.TemporaryDirectory() as dossier:
-        reel = [(0x0, 0x5000), (0x8000, 0xC00), (0x10000, 0xC0000)]
-        c, out, err = garde(script, dossier, reel)
-        verifie(c == 0 and out == "garde de la NVS : 3 entrées de flash_args, "
-                                  "aucune sur la partition nvs 0x9000-0xf000\n",
-                "les entrées du build passent, et la plage lue est 0x9000-0xf000", (c, out, err))
+def test_guard(script):
+    print("== the NVS guard (nvs_guard.py)")
+    with tempfile.TemporaryDirectory() as base_dir:
+        real = [(0x0, 0x5000), (0x8000, 0xC00), (0x10000, 0xC0000)]
+        c, out, err = guard(script, base_dir, real)
+        check(c == 0 and out == "NVS guard: 3 flash_args entries, "
+                                  "none over the nvs partition 0x9000-0xf000\n",
+                "the build's entries pass, and the range read is 0x9000-0xf000", (c, out, err))
 
-        bords = [(0x8000, 0x1000), (0xF000, 0x1000)]
-        c, out, err = garde(script, dossier, bords)
-        verifie(c == 0, "une entrée qui finit en 0x9000 et une qui commence en 0xf000 passent", (c, err))
+        edges = [(0x8000, 0x1000), (0xF000, 0x1000)]
+        c, out, err = guard(script, base_dir, edges)
+        check(c == 0, "an entry that ends at 0x9000 and one that starts at 0xf000 pass", (c, err))
 
-        fautifs = [
-            ("la table de partitions qui déborde d'un octet sur la NVS",
+        faulty = [
+            ("the partition table overflowing the NVS by one byte",
              [(0x0, 0x5000), (0x8000, 0x1001), (0x10000, 0xC0000)],
-             "f1.bin écrit 0x8000-0x9001, sur la partition nvs 0x9000-0xf000"),
-            ("une entrée dont le dernier octet est le dernier de la NVS", [(0xE000, 0x1000)],
-             "f0.bin écrit 0xe000-0xf000, sur la partition nvs 0x9000-0xf000"),
-            ("une entrée qui commence au dernier octet de la NVS", [(0xEFFF, 0x10)],
-             "f0.bin écrit 0xefff-0xf00f, sur la partition nvs 0x9000-0xf000"),
-            ("une entrée dans la NVS", [(0xA000, 0x100)],
-             "f0.bin écrit 0xa000-0xa100, sur la partition nvs 0x9000-0xf000"),
-            ("un bootloader qui couvre toute la NVS", [(0x0, 0x10000)],
-             "f0.bin écrit 0x0-0x10000, sur la partition nvs 0x9000-0xf000"),
+             "f1.bin writes 0x8000-0x9001, over the nvs partition 0x9000-0xf000"),
+            ("an entry whose last byte is the last of the NVS", [(0xE000, 0x1000)],
+             "f0.bin writes 0xe000-0xf000, over the nvs partition 0x9000-0xf000"),
+            ("an entry that starts at the last byte of the NVS", [(0xEFFF, 0x10)],
+             "f0.bin writes 0xefff-0xf00f, over the nvs partition 0x9000-0xf000"),
+            ("an entry inside the NVS", [(0xA000, 0x100)],
+             "f0.bin writes 0xa000-0xa100, over the nvs partition 0x9000-0xf000"),
+            ("a bootloader that covers the whole NVS", [(0x0, 0x10000)],
+             "f0.bin writes 0x0-0x10000, over the nvs partition 0x9000-0xf000"),
         ]
-        for quoi, cas, attendu in fautifs:
-            c, out, err = garde(script, dossier, cas)
-            verifie(c == 1 and attendu in err and out == "", "refusée : %s" % quoi, (c, err))
+        for what, cases, expected in faulty:
+            c, out, err = guard(script, base_dir, cases)
+            check(c == 1 and expected in err and out == "", "refused: %s" % what, (c, err))
 
-        c, out, err = garde(script, dossier, [(0x0, 0x5000), (0x9000, 0x10), (0xA000, 0x10)])
-        verifie(c == 1 and err.count("sur la partition nvs") == 2, "deux entrées fautives, deux lignes", (c, err))
+        c, out, err = guard(script, base_dir, [(0x0, 0x5000), (0x9000, 0x10), (0xA000, 0x10)])
+        check(c == 1 and err.count("over the nvs partition") == 2, "two faulty entries, two lines", (c, err))
 
-        deplacee = table(entree(1, 2, 0x9000, 0x6000, b"autre"), entree(1, 2, 0x20000, 0x6000, b"nvs"),
-                         entree(0, 0, 0x10000, 0x10000, b"factory"))
-        c, out, err = garde(script, dossier, reel, deplacee)
-        verifie(c == 1 and err == "garde de la NVS : f2.bin écrit 0x10000-0xd0000, "
-                                  "sur la partition nvs 0x20000-0x26000 : la marque serait effacée\n",
-                "la NVS est lue dans la table, par son nom : déplacée en 0x20000 (une autre partition de données NVS, "
-                "`autre`, en 0x9000), l'application la recouvre", (c, err))
+        moved = table(entry(1, 2, 0x9000, 0x6000, b"other"), entry(1, 2, 0x20000, 0x6000, b"nvs"),
+                      entry(0, 0, 0x10000, 0x10000, b"factory"))
+        c, out, err = guard(script, base_dir, real, moved)
+        check(c == 1 and err == "NVS guard: f2.bin writes 0x10000-0xd0000, "
+                                  "over the nvs partition 0x20000-0x26000: the mark would be erased\n",
+                "the NVS is read from the table, by its name: moved to 0x20000 (another NVS data partition, "
+                "`other`, at 0x9000), the application overlaps it", (c, err))
 
-        for quoi, t in [("sans partition nvs", table(entree(0, 0, 0x10000, 0x177000, b"factory"))),
-                        ("avec deux partitions nvs", table(entree(1, 2, 0x9000, 0x6000, b"nvs"),
-                                                          entree(1, 2, 0x200000, 0x6000, b"nvs")))]:
-            c, out, err = garde(script, dossier, reel, t)
-            verifie(c == 1 and "il en faut une" in err, "refusée : une table %s" % quoi, (c, err))
+        for what, t in [("without an nvs partition", table(entry(0, 0, 0x10000, 0x177000, b"factory"))),
+                        ("with two nvs partitions", table(entry(1, 2, 0x9000, 0x6000, b"nvs"),
+                                                          entry(1, 2, 0x200000, 0x6000, b"nvs")))]:
+            c, out, err = guard(script, base_dir, real, t)
+            check(c == 1 and "one is required" in err, "refused: a table %s" % what, (c, err))
 
-        c, out, err = garde(script, dossier, reel, b"\x00" * 0xC00)
-        verifie(c == 1 and "table de partitions illisible" in err, "refusée : une table illisible", (c, err))
+        c, out, err = guard(script, base_dir, real, b"\x00" * 0xC00)
+        check(c == 1 and "unreadable partition table" in err, "refused: an unreadable table", (c, err))
 
-        agrandie = table(entree(1, 2, 0x9000, 0x8000, b"nvs"), entree(0, 0, 0x20000, 0x10000, b"factory"))
-        c, out, err = garde(script, dossier, [(0xF000, 0x1000)], agrandie)
-        verifie(c == 1 and err == "garde de la NVS : f0.bin écrit 0xf000-0x10000, "
-                                  "sur la partition nvs 0x9000-0x11000 : la marque serait effacée\n",
-                "la taille de la NVS est lue dans la table : agrandie à 0x8000, une entrée qui ne recouvre que la "
-                "partie ajoutée (0xf000-0x11000) est refusée", (c, err))
+        enlarged = table(entry(1, 2, 0x9000, 0x8000, b"nvs"), entry(0, 0, 0x20000, 0x10000, b"factory"))
+        c, out, err = guard(script, base_dir, [(0xF000, 0x1000)], enlarged)
+        check(c == 1 and err == "NVS guard: f0.bin writes 0xf000-0x10000, "
+                                  "over the nvs partition 0x9000-0x11000: the mark would be erased\n",
+                "the NVS size is read from the table: grown to 0x8000, an entry that only overlaps the "
+                "added part (0xf000-0x11000) is refused", (c, err))
 
-        for args in [(), ("flash_args",), ("flash_args", "partition-table.bin", "en trop")]:
-            c, out, err = joue(script, *args)
-            verifie(c == 2 and out == "" and err == "usage : python3 garde_nvs.py <flash_args> <partition-table.bin>\n",
-                    "%d arguments : refusé en 2, l'usage sur l'erreur" % len(args), (c, out, err))
+        for args in [(), ("flash_args",), ("flash_args", "partition-table.bin", "extra")]:
+            c, out, err = play(script, *args)
+            check(c == 2 and out == "" and err == "usage: python3 nvs_guard.py <flash_args> <partition-table.bin>\n",
+                    "%d arguments: refused with 2, the usage on stderr" % len(args), (c, out, err))
 
 
-ATTENDU = """{
+EXPECTED = """{
   "name": "Basilisk",
   "version": "1.0.1",
   "new_install_prompt_erase": true,
@@ -148,24 +150,24 @@ ATTENDU = """{
 """
 
 
-def test_manifeste(script):
-    print("== le manifeste (manifest.py)")
-    c, out, err = joue(script, "1.0.1", "basilisk_1.0.1_esp32c3.bin")
-    verifie(c == 0 and out == ATTENDU and err == "", "tag v1.0.1 : le manifeste attendu, octet pour octet", (c, out))
-    for args in [(), ("1.0.1",), ("1.0.1", "basilisk_1.0.1_esp32c3.bin", "en trop")]:
-        c, out, err = joue(script, *args)
-        verifie(c == 2 and out == "" and err.startswith("usage"),
-                "%d arguments : refusé en 2, rien sur la sortie" % len(args), (c, out, err))
+def test_manifest(script):
+    print("== the manifest (manifest.py)")
+    c, out, err = play(script, "1.0.1", "basilisk_1.0.1_esp32c3.bin")
+    check(c == 0 and out == EXPECTED and err == "", "tag v1.0.1: the expected manifest, byte for byte", (c, out))
+    for args in [(), ("1.0.1",), ("1.0.1", "basilisk_1.0.1_esp32c3.bin", "extra")]:
+        c, out, err = play(script, *args)
+        check(c == 2 and out == "" and err.startswith("usage"),
+                "%d arguments: refused with 2, nothing on stdout" % len(args), (c, out, err))
 
 
 def main(argv):
     if len(argv) != 2:
-        print("usage : python3 test_release.py <manifest.py> <garde_nvs.py>", file=sys.stderr)
+        print("usage: python3 test_release.py <manifest.py> <nvs_guard.py>", file=sys.stderr)
         return 2
-    test_garde(argv[1])
-    test_manifeste(argv[0])
-    print("%s" % ("ÉCHEC : %d vérifications" % ECHECS if ECHECS else "   tout passe"))
-    return 1 if ECHECS else 0
+    test_guard(argv[1])
+    test_manifest(argv[0])
+    print("%s" % ("FAILURE: %d checks" % FAILURES if FAILURES else "   all pass"))
+    return 1 if FAILURES else 0
 
 
 if __name__ == "__main__":

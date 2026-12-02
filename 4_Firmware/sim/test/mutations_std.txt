@@ -1,74 +1,73 @@
-# SOURCE: 7_Docs/E-Mount/tamron.md — les comportements du faux objectif standard (sim/lens_std.c)
-# AUTHOR: engineer
-# DATE: 2026-09-29
-# STATUS: actif — lu par 4_Firmware/sim/test/mutants.sh après mutations.txt (joué par 4_Firmware/run.sh)
-# Les mutations qui tiennent chaque comportement du faux F051 (tuées par test_lens_std), puis l'interface commune et
-# ses adaptateurs, la liste des constats et la session contre le faux F051 (tuées par test_std et test_lens135).
+# The mutations that hold each behaviour of the standard fake lens, the fake F051 of sim/lens_std.c, against
+# 7_Docs/E-Mount/tamron.md (killed by test_lens_std), then the common interface and its adapters, the findings list
+# and the session against the fake F051 (killed by test_std and test_lens135). Read by sim/test/mutants.sh after
+# mutations.txt (run by 4_Firmware/run.sh, CI job `firmware`).
 #
-# Même forme de bloc que mutations.txt :
-#   @ <programme de 4_Firmware/sim/test, sans .c> | <fichier muté, relatif à 4_Firmware/> | <fonction>
-#                        (la fonction : le nom de sa définition dans le fichier, `bash sim/test/mutants.sh --fonctions
-#                        <fichier>` ; omise pour un texte hors de toute fonction : table, macro, fichier de données)
-#   = <pourquoi le programme doit échouer : le comportement (« § n » = section de 7_Docs/E-Mount/tamron.md), le test qui tue>
-#   - <texte original>   (une ou plusieurs lignes, sans commentaire ; le tout doit apparaître exactement une fois dans
-#                        le code seul de la fonction, ou du fichier entier sans fonction,
-#                        `bash sim/test/mutants.sh --code <fichier>`)
-#   + <texte muté>       (une ou plusieurs lignes, sans commentaire)
-# Chaque mutant doit compiler (-Werror) et faire sortir le programme en 1 (une vérification échoue).
+# Same block form as mutations.txt:
+#   @ <program of 4_Firmware/sim/test, without .c> | <mutated file, relative to 4_Firmware/> | <function>
+#                        (the function: the name of its definition in the file, `bash sim/test/mutants.sh --functions
+#                        <file>`; omitted for text outside any function: table, macro, data file)
+#   = <why the program must fail: the behaviour ("§ n" = section of 7_Docs/E-Mount/tamron.md, "Sn" = simplification
+#                        n declared at the head of sim/lens_std.c), the killing test>
+#   - <original text>    (one or more lines, without comments; the whole must appear exactly once in
+#                        the code only of the function, or of the whole file without a function,
+#                        `bash sim/test/mutants.sh --code <file>`)
+#   + <mutated text>     (one or more lines, without comments)
+# Each mutant must compile (-Werror) and make the program exit with 1 (a check fails).
 
-# ── § 2.1, § 2.8 mise sous tension, poignée de main ──
+# ── § 2.1, § 2.8 power-on, handshake ──
 
 @ test_lens_std | sim/lens_std.c | reset_ram
-= § 2.1 : à la mise sous tension en flux, le 0x01 est refusé (t_power_on)
+= § 2.1: at power-on in stream mode, the 0x01 is refused (t_power_on)
 -     l->phase = LSTD_INIT;
 +     l->phase = LSTD_FLOW;
 
 @ test_lens_std | sim/lens_std.c | reset_ram
-= § 2.1 : à la mise sous tension en attente, l'init est refusée (t_power_on)
+= § 2.1: at power-on in waiting mode, the init is refused (t_power_on)
 -     l->rstate = LSTD_FREE;
 +     l->rstate = LSTD_WAIT;
 
 @ test_lens_std | sim/lens_std.c | sequencer
-= poignée de main : LENS_CS levée sans attendre boot_us (t_power_on)
+= handshake: LENS_CS raised without waiting for boot_us (t_power_on)
 -         if (l->now >= l->t_power + l->p.boot_us) l->hs = 1;
 +         l->hs = 1;
 
 @ test_lens_std | sim/lens_std.c | sequencer
-= poignée de main : l'état 5 sans attendre hs_us, LENS_CS retombe trop tôt (t_power_on)
+= handshake: state 5 without waiting for hs_us, LENS_CS falls too early (t_power_on)
 -         if (l->now >= l->t_hs + l->p.hs_us) l->hs = 3;
 +         l->hs = 3;
 
-# ── § 1.2 réponses d'init ──
+# ── § 1.2 init replies ──
 
 @ test_lens_std | sim/lens_std.c
-= réponse 0x01 : un octet de la carte des types altéré (t_init_replies)
+= 0x01 reply: a byte of the type map altered (t_init_replies)
 - static const uint8_t R01[33] = {0x01, 0xFF, 0x9F, 0x78, 0x5D, 0x82, 0x60, 0x18, 0x5E};
 + static const uint8_t R01[33] = {0x01, 0xFF, 0x9F, 0x79, 0x5D, 0x82, 0x60, 0x18, 0x5E};
 
 @ test_lens_std | sim/lens_std.c | handle
-= réponse 0x08 : le numéro de série n'est pas écrit (t_init_replies, serial = 12345678)
+= 0x08 reply: the serial number is not written (t_init_replies, serial = 12345678)
 -         r[28] = (uint8_t)l->p.serial;
 +         r[28] = 0xFF;
 
 @ test_lens_std | sim/lens_std.c | handle
-= réponse 0x08 : l'offset 85 ne suit plus le bit 7 de la requête (t_init_replies)
+= 0x08 reply: offset 85 does not follow bit 7 of the request (t_init_replies)
 -         r[86] = (uint8_t)((r[86] & 0x7F) | (m[1] & 0x80));
 +         r[86] &= 0x7F;
 
 @ test_lens_std | sim/lens_std.c | handle
-= réponse 0x0B : l'offset 0 n'est plus l'écho de la requête (t_init_replies)
+= 0x0B reply: offset 0 is not the echo of the request (t_init_replies)
 -     case 0x0B: r[0] = 0x0B; r[1] = m[1]; r[2] = 0; reply(l, 3); break;
 +     case 0x0B: r[0] = 0x0B; r[1] = 0; r[2] = 0; reply(l, 3); break;
 
 @ test_lens_std | sim/lens_std.c | handle
-= réponse 0x3F : l'offset 0 écrit à zéro au lieu de rester dans le tampon (t_init_replies, après 0B 42 00)
+= 0x3F reply: offset 0 written to zero instead of staying in the buffer (t_init_replies, after 0B 42 00)
 -         memset(r + 2, 0, 64);
 +         memset(r + 1, 0, 65);
 
-# ── émission : un seul pointeur en file ──
+# ── transmission: a single queued pointer ──
 
 @ test_lens_std | sim/lens_std.c | queue
-= un seul pointeur : garder la première trame en file au lieu de la dernière (t_one_pointer, t_phy)
+= a single pointer: keep the first queued frame instead of the last (t_one_pointer, t_phy)
 -     l->pend = b;
 -     l->pend_len = len;
 +     if (l->pend < 0) {
@@ -76,64 +75,64 @@
 +         l->pend_len = len;
 +     }
 
-# ── § 2.4, § 2.5 le 0x0A et le flux ──
+# ── § 2.4, § 2.5 the 0x0A and the stream ──
 
 @ test_lens_std | sim/lens_std.c | handle
-= 0x0A : la réponse n'est plus masquée par le masque de capacités (t_0a)
+= 0x0A: the reply is not masked by the capability mask (t_0a)
 -         for (int i = 1; i < 17; i++) r[i] = MASK0A[i] & m[i];
 +         for (int i = 1; i < 17; i++) r[i] = m[i];
 
 @ test_lens_std | sim/lens_std.c | layout
-= 0x0A : la mise en page retracée à chaque 0x0A (t_0a, t_stayed_powered)
+= 0x0A: the layout re-laid out at every 0x0A (t_0a, t_stayed_powered)
 -     if (l->buf[LSTD_B05][5] != 0x05) {
 +     if (1) {
 
 @ test_lens_std | sim/lens_std.c | handle
-= 0x0A : la phase init ne passe plus en flux (t_0a, t_flow)
+= 0x0A: the init phase does not switch to stream (t_0a, t_flow)
 -         if (l->phase == LSTD_INIT) {
 -             l->phase = LSTD_FLOW;
 +         if (l->phase == LSTD_INIT) {
 +             l->phase = LSTD_INIT;
 
 @ test_lens_std | sim/lens_std.c | frame_tick
-= flux : la routine de trame arme les mises en file hors du flux (t_0a : pas de flux en phase init)
+= stream: the frame routine arms the queuing outside the stream (t_0a: no stream in the init phase)
 -     if (l->phase == LSTD_FLOW) {
 +     if (1) {
 
 @ test_lens_std | sim/lens_std.c | frame_tick
-= flux : le 0x05 part à l'échéance du 0x06 (t_flow, instants du 0x05)
+= stream: the 0x05 goes out at the 0x06 deadline (t_flow, instants of the 0x05)
 -         l->t_q05 = l->now + l->p.q05_us;
 +         l->t_q05 = l->now + l->p.q06_us;
 
 @ test_lens_std | sim/lens_std.c | frame_tick
-= flux : la séquence n'avance plus à chaque routine de trame (t_flow)
+= stream: the sequence does not advance at each frame routine (t_flow)
 -         l->seq++;
 
 @ test_lens_std | sim/lens_std.c | dispatch
-= flux : la séquence d'une trame reçue de classe 1 n'est plus reprise (t_flow)
+= stream: the sequence of a received class 1 frame is not taken over (t_flow)
 -     if (f[3] == 1) l->seq = f[4];
 
 @ test_lens_std | sim/lens_std.c | fire_due
-= flux : l'horloge interne à la mauvaise période (t_flow, frame_period_us = 20 ms)
+= stream: the internal clock at the wrong period (t_flow, frame_period_us = 20 ms)
 -         l->t_frame = l->now + l->p.frame_period_us;
 +         l->t_frame = l->now + 2 * l->p.frame_period_us;
 
 @ test_lens_std | sim/lens_std.c | isr06
-= flux : le pointeur d'écriture du 0x06 ne revient pas après l'envoi, l'accusé se répète (t_focus)
+= stream: the write pointer of the 0x06 does not come back after the send, the ack repeats (t_focus)
 -     queue(l, LSTD_B06, 2, (uint16_t)(l->w06 + 3));
 -     l->w06 = l->end06;
 +     queue(l, LSTD_B06, 2, (uint16_t)(l->w06 + 3));
 
-# ── § 2.3 le refus 0x02 ──
+# ── § 2.3 the 0x02 refusal ──
 
 @ test_lens_std | sim/lens_std.c | send_err
-= 0x02 : l'état de réponse n'est plus remis à libre, la réponse différée survit (t_refusal, t_substates)
+= 0x02: the reply state is not reset to free, the deferred reply survives (t_refusal, t_substates)
 -     queue(l, LSTD_BERR, 4, 16);
 -     l->rstate = LSTD_FREE;
 +     queue(l, LSTD_BERR, 4, 16);
 
 @ test_lens_std | sim/lens_std.c | dispatch
-= 0x02 code 4 : le fautif n'est plus écrasé par FF, le champ type le nomme (t_refusal, ERR4)
+= 0x02 code 4: the culprit is not overwritten by FF, the type field names it (t_refusal, ERR4)
 -         n = handle(l, &f[p], (uint32_t)rem);
 -         if (!running(l)) return;
 -         if (n == 0) {
@@ -143,141 +142,141 @@
 +         if (n == 0) {
 
 @ test_lens_std | sim/lens_std.c | dispatch
-= 0x02 codes 1-3 : la classe reçue n'est plus écrasée par FF (t_corrupt)
+= 0x02 codes 1-3: the received class is not overwritten by FF (t_corrupt)
 -         f[3] = 0xFF;
 
 @ test_lens_std | sim/lens_std.c | dispatch
-= 0x02 : fin ≠ 55 rendue en code 2 (t_corrupt)
+= 0x02: end ≠ 55 returned as code 2 (t_corrupt)
 -     if (f[len - 1] != 0x55) code = 1;
 +     if (f[len - 1] != 0x55) code = 2;
 
 @ test_lens_std | sim/lens_std.c | dispatch
-= 0x02 : la somme n'est plus contrôlée (t_corrupt)
+= 0x02: the checksum is not checked (t_corrupt)
 -     else if ((f[len - 3] | f[len - 2] << 8) != sum) code = 3;
 +     else if (0) code = 3;
 
 @ test_lens_std | sim/lens_std.c | handle
-= § 2.2 : les messages de flux acceptés en phase init (t_refusal, t_stayed_powered)
+= § 2.2: the stream messages accepted in the init phase (t_refusal, t_stayed_powered)
 -         (g == G_FREE && l->rstate != LSTD_FREE) || (g == G_FLOW && l->phase != LSTD_FLOW))
 +         (g == G_FREE && l->rstate != LSTD_FREE))
 
-# ── § 2.6, § 5.4 les états de réponse ──
+# ── § 2.6, § 5.4 the reply states ──
 
 @ test_lens_std | sim/lens_std.c | handle
-= § 2.6 : l'init acceptée en attente ou réponse prête (t_substates, t_refusal)
+= § 2.6: the init accepted while waiting or with a reply ready (t_substates, t_refusal)
 -     if (g == G_ZERO || (g == G_INIT && (l->phase != LSTD_INIT || l->rstate != LSTD_FREE)) ||
 +     if (g == G_ZERO || (g == G_INIT && l->phase != LSTD_INIT) ||
 
 @ test_lens_std | sim/lens_std.c | continuation
-= § 2.6 : la réponse différée part sans attendre defer_us (t_substates)
+= § 2.6: the deferred reply goes out without waiting for defer_us (t_substates)
 -     if (l->rstate != LSTD_READY || l->now < l->t_rstate + l->p.defer_us) return;
 +     if (l->rstate != LSTD_READY) return;
 
 @ test_lens_std | sim/lens_std.c | handle
-= § 5.4 : le 0x19 ne rend pas sa réponse prête, 19 00 ne vient jamais (t_substates)
+= § 5.4: the 0x19 does not make its reply ready, 19 00 never comes (t_substates)
 -         l->rstate = LSTD_READY; l->rtype = 0x19; l->t_rstate = l->now;
 +         l->rtype = 0x19; l->t_rstate = l->now;
 
 @ test_lens_std | sim/lens_std.c | handle
-= § 5.4 : le 0x1B rend sa réponse prête au lieu de l'attente, sans attendre la condition (t_substates)
+= § 5.4: the 0x1B makes its reply ready instead of waiting, without waiting for the condition (t_substates)
 -         l->rstate = LSTD_WAIT; l->rtype = 0x1B; l->t_rstate = l->now;
 +         l->rstate = LSTD_READY; l->rtype = 0x1B; l->t_rstate = l->now;
 
 @ test_lens_std | sim/lens_std.c | continuation
-= § 5.4 : un iris_1b_us « jamais » compté comme un délai (t_substates)
+= § 5.4: an iris_1b_us "never" counted as a delay (t_substates)
 -     if (l->rstate == LSTD_WAIT && l->rtype == 0x1B && l->p.iris_1b_us != UINT64_MAX &&
 +     if (l->rstate == LSTD_WAIT && l->rtype == 0x1B &&
 
 @ test_lens_std | sim/lens_std.c | continuation
-= réponse 1B : ses 10 octets ne sont plus ceux de r1b (t_substates, r1b sur deux valeurs)
+= 1B reply: its 10 bytes are not those of r1b (t_substates, r1b over two values)
 -         memcpy(r + 1, l->p.r1b, 10);
 +         memset(r + 1, 0x01, 10);
 
 @ test_lens_std | sim/lens_std.c | continuation
-= § 5.4 réponse 1B : l'offset 9 n'est plus réduit à ses bits 0-2 (t_substates)
+= § 5.4 1B reply: offset 9 is not reduced to its bits 0-2 (t_substates)
 -         r[10] &= 0x07;
 +         r[10] &= 0x0F;
 
-# ── § 3 le homing ──
+# ── § 3 the homing ──
 
 @ test_lens_std | sim/lens_std.c | continuation
-= § 3 : 10 01 jamais émis (t_homing, homing_fails)
+= § 3: 10 01 never sent (t_homing, homing_fails)
 -         r[1] = (uint8_t)(l->p.homing_fails ? 0x01 : 0x00);
 +         r[1] = 0x00;
 
 @ test_lens_std | sim/lens_std.c | homing_task
-= § 3 : la position après homing suit le module d'iris au lieu de la mise au point (t_homing)
+= § 3: the position after homing follows the iris module instead of the focus (t_homing)
 -         if (l->hmask & 0x08) {
 +         if (l->hmask & 0x04) {
 
 @ test_lens_std | sim/lens_std.c | homing_task
-= § 3, § 2.5 : l'étape 2 ne marque plus le module référencé, 0x06 bits 0-2 restent à 1 (t_homing)
+= § 3, § 2.5: step 2 does not mark the module as referenced, 0x06 bits 0-2 stay at 1 (t_homing)
 -         l->referenced = true;
 -         l->hstep = 3;
 +         l->hstep = 3;
 
 @ test_lens_std | sim/lens_std.c | homing_task
-= § 3 : l'étape 0 n'attend plus la mise en service (t_homing, service_us)
+= § 3: step 0 does not wait for the service start (t_homing, service_us)
 -         if (l->in_service) l->hstep = 1;
 +         l->hstep = 1;
 
 @ test_lens_std | sim/lens_std.c | homing_task
-= § 3 : l'étape 3 ne bloque plus la boucle de fond (t_homing, homing_busy_us)
+= § 3: step 3 does not block the background loop (t_homing, homing_busy_us)
 -         l->busy_until = l->now + l->p.homing_busy_us;
 +         l->busy_until = l->now;
 
 @ test_lens_std | sim/lens_std.c | handle
-= § 3 : un 0x10 pendant un homing ne le relance plus (t_homing)
+= § 3: a 0x10 during a homing does not restart it (t_homing)
 -         l->hstep = 0;
 +         if (l->hstep < 0) l->hstep = 0;
 
-# ── § 4 la mise au point ──
+# ── § 4 the focus ──
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.3 : la cible n'est plus bornée en haut (t_focus, bornage)
+= § 4.3: the target is not bounded at the top (t_focus, bounding)
 -     if (t > l->p.lim_high) t = l->p.lim_high;
 +     if (0) t = l->p.lim_high;
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.3 : la cible n'est plus bornée en bas (t_focus, bornage bas, lim_low sur deux valeurs)
+= § 4.3: the target is not bounded at the bottom (t_focus, low bounding, lim_low over two values)
 -     if (t < l->p.lim_low) t = l->p.lim_low;
 +     if (0) t = l->p.lim_low;
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.2 : une unité absolue refusée est acceptée (t_focus, unités)
+= § 4.2: a refused absolute unit is accepted (t_focus, units)
 -     if (!(fl & 4)) {
 -         if (unit != 0) l->jerr = true;
 +     if (!(fl & 4)) {
 +         if (unit == 3) l->jerr = true;
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.2 : un relatif nul est décodé, son unité refusée (t_focus, relatif nul)
+= § 4.2: a zero relative is decoded, its unit refused (t_focus, zero relative)
 -     } else if (value == 0) {
 +     } else if (0) {
 
 @ test_lens_std | sim/lens_std.c | pickup
-= relatif : le signe ignoré (t_focus, +1000 puis -500)
+= relative: the sign ignored (t_focus, +1000 then -500)
 -         t = s < 0 ? (int32_t)pos - steps : (int32_t)pos + steps;
 +         t = (int32_t)pos + steps;
 
 @ test_lens_std | sim/lens_std.c | post_acks
-= § 4.4 : l'accusé d'une unité refusée vaut 1D 00 (t_focus)
+= § 4.4: the ack of a refused unit is 1D 00 (t_focus)
 -         ack(l, 0x1D, l->jerr ? 0x01 : 0x00);
 +         ack(l, 0x1D, 0x00);
 
 @ test_lens_std | sim/lens_std.c | post_acks
-= § 4.4 : l'accusé du 0x1C vaut 1C 00 (t_focus)
+= § 4.4: the ack of the 0x1C is 1C 00 (t_focus)
 -         ack(l, 0x1C, 0x01);
 +         ack(l, 0x1C, 0x00);
 
 @ test_lens_std | sim/lens_std.c | ack
-= § 4.4 : l'accusé n'est plus écrit après le 0x06 (t_focus)
+= § 4.4: the ack is not written after the 0x06 (t_focus)
 -     l->buf[LSTD_B06][l->w06 + 1] = v;
 -     l->w06 = (uint16_t)(l->w06 + 2);
 +     l->buf[LSTD_B06][l->w06 + 1] = v;
 
 @ test_lens_std | sim/lens_std.c | start_job
-= § 4.4 : une consigne n'écrase plus un travail en cours, l'évincé garde son accusé (t_focus, 1D puis 1C, 1C puis 1D, 1D puis 1D)
+= § 4.4: a setpoint does not override a job in progress, the evicted one keeps its ack (t_focus, 1D then 1C, 1C then 1D, 1D then 1D)
 -     l->jtype = type;
 -     l->jdone = l->jengaged = l->jerr = false;
 +     if (l->jtype != J_REST && !l->jdone) return;
@@ -285,62 +284,62 @@
 +     l->jdone = l->jengaged = l->jerr = false;
 
 @ test_lens_std | sim/lens_std.c | job_rest
-= S3 : le travail mis au repos n'arrête plus le moteur, le 0x1C ne l'arrête pas (t_focus)
+= S3: the job put to rest does not stop the motor, the 0x1C does not stop it (t_focus)
 -     freeze(l);
 -     l->moving = false;
 +     freeze(l);
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.3 : en butée dure basse, le travail bouge quand même (t_focus, butées)
+= § 4.3: at the low hard end stop, the job moves anyway (t_focus, end stops)
 -     if (f_hard_low(l, pos) || f_hard_high(l, pos) || (t > pos && f_soft_high(l, pos)) || (t < pos && f_soft_low(l, pos)))
 +     if (f_hard_high(l, pos) || (t > pos && f_soft_high(l, pos)) || (t < pos && f_soft_low(l, pos)))
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.3 : en limite logicielle haute, une cible au-dessus bouge quand même (t_focus, soft_margin côté haut)
+= § 4.3: at the high soft limit, a target above moves anyway (t_focus, soft_margin on the high side)
 -     if (f_hard_low(l, pos) || f_hard_high(l, pos) || (t > pos && f_soft_high(l, pos)) || (t < pos && f_soft_low(l, pos)))
 +     if (f_hard_low(l, pos) || f_hard_high(l, pos) || (t < pos && f_soft_low(l, pos)))
 
 @ test_lens_std | sim/lens_std.c | pickup
-= § 4.3 : en limite logicielle basse, une cible en dessous bouge quand même (t_focus, soft_margin côté bas)
+= § 4.3: at the low soft limit, a target below moves anyway (t_focus, soft_margin on the low side)
 -     if (f_hard_low(l, pos) || f_hard_high(l, pos) || (t > pos && f_soft_high(l, pos)) || (t < pos && f_soft_low(l, pos)))
 +     if (f_hard_low(l, pos) || f_hard_high(l, pos) || (t > pos && f_soft_high(l, pos)))
 
 @ test_lens_std | sim/lens_std.c | finish_check
-= § 4.3 : la butée dure ne finit plus le travail, pas d'accusé (t_focus, butées)
+= § 4.3: the hard end stop does not end the job, no ack (t_focus, end stops)
 -             if (f_hard_high(l, pos) || f_hard_low(l, pos)) l->jdone = true;
 
 @ test_lens_std | sim/lens_std.c | f_soft_high
-= § 4.3 : la marge des limites logicielles ignorée (t_focus, soft_margin)
+= § 4.3: the margin of the soft limits ignored (t_focus, soft_margin)
 - static bool f_soft_high(const lstd_t *l, int64_t pos) { return pos >= (int64_t)l->p.soft_high - l->p.soft_margin; }
 + static bool f_soft_high(const lstd_t *l, int64_t pos) { return pos >= (int64_t)l->p.soft_high; }
 
 @ test_lens_std | sim/lens_std.c | build_content
-= 0x06 offset 0 : butées dures haute et basse inversées (t_focus, bits 5 et 6)
+= 0x06 offset 0: high and low hard end stops swapped (t_focus, bits 5 and 6)
 -                          f_hard_high(l, pos) << 5 | f_hard_low(l, pos) << 6);
 +                          f_hard_high(l, pos) << 6 | f_hard_low(l, pos) << 5);
 
 @ test_lens_std | sim/lens_std.c | build_content
-= 0x06 offset 1 : sens inversé (t_focus, bit 1 en montant)
+= 0x06 offset 1: direction reversed (t_focus, bit 1 going up)
 -         b[1] = (uint8_t)((sp > 0) << 1 | (sp < 0) << 2);
 +         b[1] = (uint8_t)((sp > 0) << 2 | (sp < 0) << 1);
 
 @ test_lens_std | sim/lens_std.c | build_content
-= 0x05 offset 22 : « en mouvement » sur le bit 5 (t_focus)
+= 0x05 offset 22: "in motion" on bit 5 (t_focus)
 -         *b = (uint8_t)((*b & 0x3C) | (sp != 0) << 6 | (l->in_service) << 7);
 +         *b = (uint8_t)((*b & 0x3C) | (sp != 0) << 5 | (l->in_service) << 7);
 
 @ test_lens_std | sim/lens_std.c | build_content
-= 0x06 bloc 2 : la limite logicielle basse publiée est la borne de la cible (t_focus, soft_low = 16000)
+= 0x06 block 2: the published low soft limit is the target's bound (t_focus, soft_low = 16000)
 -         b[5] = (uint8_t)l->p.soft_low;
 +         b[5] = (uint8_t)l->p.lim_low;
 
 @ test_lens_std | sim/lens_std.c | t_arrival
-= moteur : l'arrivée calculée à 20 000 pas/s quel que soit steps_per_s (t_focus, 5000 pas/s : pas d'accusé)
+= motor: the arrival computed at 20 000 steps/s whatever steps_per_s (t_focus, 5000 steps/s: no ack)
 -     return l->t_m0 + (d * 1000000u + l->p.steps_per_s - 1) / l->p.steps_per_s;
 +     return l->t_m0 + (d * 1000000u + l->p.steps_per_s - 1) / 20000u;
 
 @ test_lens_std | sim/lens_std.c | handle
-= § 2.4, § 4.4 : un 0x0A pendant le 1D annule son accusé (t_focus : le travail n'est pas annulé)
+= § 2.4, § 4.4: a 0x0A during the 1D cancels its ack (t_focus: the job is not cancelled)
 -             l->phase = LSTD_INIT;
 -         }
 +             l->phase = LSTD_INIT;
@@ -348,252 +347,252 @@
 +         }
 
 @ test_lens_std | sim/lens_std.c | start_job
-= S8 : un 0x1D pendant un homing accepté sans le signaler (t_focus)
+= S8: a 0x1D during a homing accepted without flagging it (t_focus)
 -     if (l->hstep >= 0) {
 +     if (l->hstep > 99) {
 
 @ test_lens_std | sim/lens_std.c | pickup
-= S6 : un 0x1D en unité 3 absolue traité comme une unité refusée, sans le compter non modélisé (t_focus)
+= S6: a 0x1D in absolute unit 3 treated as a refused unit, without counting it as unmodelled (t_focus)
 -         (!(fl & 4) && unit == 3) || ((fl & 4) && value != 0 && unit == 2)) {
 +         ((fl & 4) && value != 0 && unit == 2)) {
 
-# ── § 8 l'objectif resté alimenté ──
+# ── § 8 the lens that stayed powered ──
 
 @ test_lens_std | sim/lens_std.c | lstd_start_powered
-= § 8 : resté alimenté, il repart en phase init (t_stayed_powered)
+= § 8: having stayed powered, it goes back to the init phase (t_stayed_powered)
 -         layout(l, r);
 -         l->phase = LSTD_FLOW;
 +         layout(l, r);
 
-# ── § 2.3 trame corrompue ──
+# ── § 2.3 corrupted frame ──
 
 @ test_lens_std | sim/lens_std.c | dispatch
-= § 2.2 : une longueur plus courte que l'enveloppe n'est plus hors modèle (t_corrupt)
+= § 2.2: a length shorter than the envelope is not out of model (t_corrupt)
 -     if (len < 8 || off + len > LSTD_RING) {
 +     if (off + len > LSTD_RING) {
 
-# ── couche physique ──
+# ── physical layer ──
 
 @ test_lens_std | sim/lens_std.c | t_byte_end
-= LENS_CS -> premier octet sans lens_cs_lead_us (t_phy)
+= LENS_CS -> first byte without lens_cs_lead_us (t_phy)
 -     return l->t_tx + l->p.lens_cs_lead_us + (uint64_t)(l->tx_i + 1) * l->p.byte_us;
 +     return l->t_tx + (uint64_t)(l->tx_i + 1) * l->p.byte_us;
 
 @ test_lens_std | sim/lens_std.c | t_lens_cs_fall
-= LENS_CS rabaissée sans lens_cs_tail_us (t_phy)
+= LENS_CS lowered again without lens_cs_tail_us (t_phy)
 -     uint64_t t = l->t_tx + l->p.lens_cs_tail_us;
 +     uint64_t t = l->t_tx;
 
 @ test_lens_std | sim/lens_std.c | t_tx_start
-= LENS_CS basse depuis plus de 500 µs n'est plus exigée (t_phy, 0x06 mis en file pendant le 0x05)
+= LENS_CS low for more than 500 µs not required (t_phy, 0x06 queued during the 0x05)
 -     if (l->t_lens_cs + 501 > t) t = l->t_lens_cs + 501;
 +     if (l->t_lens_cs + 1 > t) t = l->t_lens_cs + 1;
 
 @ test_lens_std | sim/lens_std.c | t_tx_start
-= BODY_CS basse depuis plus de 50 µs n'est plus exigée (t_phy, loop_us = 10)
+= BODY_CS low for more than 50 µs not required (t_phy, loop_us = 10)
 -     if (l->t_body_cs + 51 > t) t = l->t_body_cs + 51;
 +     if (l->t_body_cs + 1 > t) t = l->t_body_cs + 1;
 
 @ test_lens_std | sim/lens_std.c | t_tx_start
-= l'émission n'attend plus BODY_CS basse (t_phy, BODY_CS tenue haute)
+= the transmission does not wait for BODY_CS low (t_phy, BODY_CS held high)
 -     if (l->pend < 0 || l->tx_state != 0 || l->lens_cs || l->body_cs) return UINT64_MAX;
 +     if (l->pend < 0 || l->tx_state != 0 || l->lens_cs) return UINT64_MAX;
 
 @ test_lens_std | sim/lens_std.c | pass
-= la trame reçue traitée sans loop_us (t_phy)
+= the received frame processed without loop_us (t_phy)
 -     if (l->q_n && l->now >= l->q_t[0] + l->p.loop_us) {
 +     if (l->q_n && l->now >= l->q_t[0]) {
 
 @ test_lens_std | sim/lens_std.c | t_tx_start
-= l'émission part sans tx_poll_us (t_phy)
+= the transmission goes out without tx_poll_us (t_phy)
 -     t += l->p.tx_poll_us;
 +     t += 0;
 
 @ test_lens_std | sim/lens_std.c | lstd_byte
-= réception : un octet reçu BODY_CS basse n'est plus rangé par le DMA (t_phy)
+= reception: a byte received with BODY_CS low is not stored by the DMA (t_phy)
 -     if (running(l) && l->link) {
 +     if (running(l) && l->link && l->body_cs) {
 
-# ── pannes ──
+# ── faults ──
 
 @ test_lens_std | sim/lens_std.c | tx_task
-= panne « muet » sans effet (t_faults)
+= "silent" fault without effect (t_faults)
 -         if (l->f.silent) {
 +         if (0) {
 
 @ test_lens_std | sim/lens_std.c | t_tx_start
-= panne « retard » appliquée aussi au flux de classe 1 (t_faults)
+= "delay" fault applied to the class 1 stream too (t_faults)
 -     if (l->buf[l->pend][3] != 1 && l->t_pend + l->f.delay_us > t) t = l->t_pend + l->f.delay_us;
 +     if (l->t_pend + l->f.delay_us > t) t = l->t_pend + l->f.delay_us;
 
 @ test_lens_std | sim/lens_std.c | tx_task
-= panne « trame tronquée » appliquée aussi au flux de classe 1 (t_faults)
+= "truncated frame" fault applied to the class 1 stream too (t_faults)
 -         if (l->buf[b][3] != 1 && l->f.truncate_after && l->f.truncate_after < l->tx_len) l->tx_len = l->f.truncate_after;
 +         if (l->f.truncate_after && l->f.truncate_after < l->tx_len) l->tx_len = l->f.truncate_after;
 
 @ test_lens_std | sim/lens_std.c | mech
-= panne « position figée » sans effet (t_faults)
+= "frozen position" fault without effect (t_faults)
 -     if (!l->moving || l->f.frozen_position) return l->m0;
 +     if (!l->moving) return l->m0;
 
-# ── non modélisé, bloqué, hors modèle ──
+# ── unmodelled, blocked, out of model ──
 
 @ test_lens_std | sim/lens_std.c | handle
-= un type accepté non servi n'est plus compté non modélisé (t_unmodelled, 0x26)
--         unmodelled(l, t, "type accepté hors de ce qui est servi, sans état observable");
+= an accepted type that is not served is not counted as unmodelled (t_unmodelled, 0x26)
+-         unmodelled(l, t, "accepted type outside what is served, without observable state");
 +         break;
 
 @ test_lens_std | sim/lens_std.c | handle
-= 0x0C accepté sans le signaler hors modèle (t_unmodelled)
--     case 0x0C: out_of_model(l, "0x0C : changement de débit de la liaison (§ 5.3)"); break;
+= 0x0C accepted without flagging it as out of model (t_unmodelled)
+-     case 0x0C: out_of_model(l, "0x0C: change of link baud rate (§ 5.3)"); break;
 +     case 0x0C: break;
 
 @ test_lens_std | sim/lens_std.c | handle
-= 0x14 : l'objectif ne quitte plus l'application, il répond un 0x02 (t_unmodelled)
+= 0x14: the lens does not leave the application, it answers a 0x02 (t_unmodelled)
 -         l->blocked = true;
 -         return 0;
 +         return 0;
 
 @ test_lens_std | sim/lens_std.c | handle
-= un sous-message plus long que la trame traité quand même (t_unmodelled, 0x07 d'un octet)
+= a sub-message longer than the frame processed anyway (t_unmodelled, one-byte 0x07)
 -     if (n > rem) {
 +     if (n > rem + 1) {
 
-# ── l'interface commune (sim/lens_sim.h) et ses adaptateurs ──
+# ── the common interface (sim/lens_sim.h) and its adapters ──
 
 @ test_std | sim/lens_sim_std.c | start_powered
-= l'adaptateur du F051 accepte le mode service, qu'il ne sait pas représenter (interface_std : mode service refusé)
+= the F051 adapter accepts the service mode, which it cannot represent (interface_std: service mode refused)
 -     if (st->service || st->flow != (st->grant != NULL)) return false;
 +     if (st->flow != (st->grant != NULL)) return false;
 
 @ test_std | sim/lens_sim_std.c | start_powered
-= l'adaptateur du F051 accepte une mise en page sans flux (interface_std : mise en page sans flux refusée)
+= the F051 adapter accepts a layout without a stream (interface_std: layout without a stream refused)
 -     if (st->service || st->flow != (st->grant != NULL)) return false;
 +     if (st->service || (st->flow && !st->grant)) return false;
 
 @ test_std | sim/lens_sim_std.c | start_powered
-= l'adaptateur du F051 perd la mise en page qu'on lui donne (interface_std : la mise en page de `grant`)
+= the F051 adapter loses the layout it is given (interface_std: the layout of `grant`)
 -     lstd_start_powered(l, t, st->flow, st->grant);
 +     lstd_start_powered(l, t, st->flow, st->flow ? (const uint8_t[16]){0xFF, 0x7F, 0, 0, 0, 0, 0, 0, 0x3F} : NULL);
 
 @ test_std | sim/lens_sim_std.c | out
-= l'adaptateur du F051 rend LENS_CS comme un octet (interface_std : LENS_CS haute, basse, haute, basse)
+= the F051 adapter returns LENS_CS as a byte (interface_std: LENS_CS high, low, high, low)
 -     *o = (lens_sim_out_t){x.t, x.kind == LSTD_OUT_BYTE ? LENS_SIM_BYTE : LENS_SIM_LENS_CS, x.v};
 +     *o = (lens_sim_out_t){x.t, LENS_SIM_BYTE, x.v};
 
 @ test_std | sim/lens_sim_std.c | byte_us
-= l'adaptateur du F051 donne à la PHY simulée une autre durée d'octet que celle du modèle (interface_std : byte_us)
+= the F051 adapter gives the simulated PHY a byte duration other than the model's (interface_std: byte_us)
 - ->p.byte_us; }
 + ->p.lens_cs_lead_us; }
 
 @ test_std | sim/lens_sim_std.c | lens_cs_tail_us
-= l'adaptateur du F051 donne à la PHY simulée une autre retombée de LENS_CS que celle du modèle (interface_std)
+= the F051 adapter gives the simulated PHY a LENS_CS fall other than the model's (interface_std)
 - ->p.lens_cs_tail_us; }
 + ->p.byte_us; }
 
 @ test_lens135 | sim/lens_sim_135.c | start_powered
-= l'adaptateur du 135 accepte une mise en page, qu'il perdrait (t_adapter : une mise en page refusée)
+= the 135 adapter accepts a layout, which it would lose (t_adapter: a layout refused)
 -     if (st->grant) return false;
 +     if (0) return false;
 
 @ test_lens135 | sim/lens_sim_135.c | start_powered
-= l'adaptateur du 135 perd le mode service (t_adapter : flux et mode service passés)
+= the 135 adapter loses the service mode (t_adapter: stream and service mode passed)
 -     l135_start_powered(l, t, st->flow, st->service);
 +     l135_start_powered(l, t, st->flow, false);
 
 @ test_lens135 | sim/lens_sim_135.c | out
-= l'adaptateur du 135 rend LENS_CS comme un octet (t_power_on, t_handshake_uart : LENS_CS ne remonte plus)
+= the 135 adapter returns LENS_CS as a byte (t_power_on, t_handshake_uart: LENS_CS does not rise)
 -     *o = (lens_sim_out_t){x.t, x.kind == L135_OUT_BYTE ? LENS_SIM_BYTE : LENS_SIM_LENS_CS, x.v};
 +     *o = (lens_sim_out_t){x.t, LENS_SIM_BYTE, x.v};
 
 @ test_lens135 | sim/lens_sim.h | lens_sim_vd
-= l'interface ne transmet pas le front VD au faux objectif (t_flow, t_cadence : plus de flux)
+= the interface does not pass the VD edge to the fake lens (t_flow, t_cadence: no more stream)
 - static inline void lens_sim_vd(lens_sim_t l, uint64_t t) { l.ops->vd(l.self, t); }
 + static inline void lens_sim_vd(lens_sim_t l, uint64_t t) { l.ops->advance(l.self, t); }
 
-# ── la liste des constats (sim/test/constats_std.txt), lue par test_std dans la copie mutée ──
+# ── the findings list (sim/test/findings_std.txt), read by test_std in the mutated copy ──
 
-@ test_std | sim/test/constats_std.txt
-= un scénario qui passe inscrit dans la liste : le constat est réglé, test_std doit rougir (homing_10_01 passe)
-- § (classe et type FF, § 2.3) ; test_std.c:reste_alimente_reset
-+ § (classe et type FF, § 2.3) ; test_std.c:reste_alimente_reset
+@ test_std | sim/test/findings_std.txt
+= a passing scenario entered in the list: the finding is resolved, test_std must go red (homing_10_01 passes)
+- § (class and type FF, § 2.3); test_std.c:stays_powered_reset
++ § (class and type FF, § 2.3); test_std.c:stays_powered_reset
 +
 + @ homing_10_01
-+ = inscrit pour la mutation
-+ § aucune
++ = entered for the mutation
++ § none
 
-@ test_std | sim/test/constats_std.txt
-= un scénario en échec retiré de la liste : test_std doit rougir (reste_alimente échoue, hors de la liste)
-- @ reste_alimente
-- = Le premier 0x01 n'est pas reçu comme un 0x01 : au lieu de 02 02 FF 04, le F051 rend 02 FF FF 01 puis 02 FF FF 03. La
-- = poignée de main du firmware finit par BODY_CS basse et le 0x01 la relève aussitôt ; liaison ouverte, le F051 clôt à
-- = la retombée un emplacement vide (longueur 0 lue dans l'anneau), dont le traitement, 500 µs plus tard, lit les octets
-- = du 0x01 encore incomplets (code 1) et en écrase les octets 3 et 5 ; le 0x01 complet, dans le même emplacement, échoue
-- = ensuite à sa somme (code 3). Ce que le vrai F051 fait d'un emplacement de longueur 0 n'est pas établi : modèle ou
-- = firmware, à arbitrer. C'est la seule cause qui reste : les deuxième et troisième 0x01 reçoivent 02 02 FF 04, le
-- = reset soft ramène la phase init, l'init y est servie et le firmware atteint READY, à la position du flux, sans FAULT
-- = (reste_alimente_reset).
-- § 7_Docs/E-Mount/tamron.md § 2.3, § 2.8, § 8, § 10 ; lens_std.c « Couche physique », lstd_body_cs, dispatch
-- § (classe et type FF, § 2.3) ; test_std.c:reste_alimente_reset
-+ # reste_alimente retiré
+@ test_std | sim/test/findings_std.txt
+= a failing scenario removed from the list: test_std must go red (stays_powered fails, outside the list)
+- @ stays_powered
+- = The first 0x01 is not received as a 0x01: instead of 02 02 FF 04, the F051 returns 02 FF FF 01 then 02 FF FF 03. The
+- = firmware's handshake ends with BODY_CS low and the 0x01 raises it at once; link open, the F051 closes at
+- = the drop an empty slot (length 0 read from the ring buffer), whose processing, 500 µs later, reads the bytes
+- = of the 0x01 still incomplete (code 1) and overwrites its bytes 3 and 5; the complete 0x01, in the same slot, then fails
+- = its checksum (code 3). What the real F051 does with a slot of length 0 is not established: model or
+- = firmware, to be decided. It is the only cause left: the second and third 0x01 receive 02 02 FF 04, the
+- = soft reset brings back the init phase, the init is served there and the firmware reaches READY, at the stream position,
+- = without FAULT (stays_powered_reset).
+- § 7_Docs/E-Mount/tamron.md § 2.3, § 2.8, § 8, § 10; lens_std.c « Couche physique », lstd_body_cs, dispatch
+- § (class and type FF, § 2.3); test_std.c:stays_powered_reset
++ # stays_powered removed
 
-@ test_std | sim/test/constats_std.txt
-= un constat qui ne nomme aucun scénario : test_std doit rougir
-- § (classe et type FF, § 2.3) ; test_std.c:reste_alimente_reset
-+ § (classe et type FF, § 2.3) ; test_std.c:reste_alimente_reset
+@ test_std | sim/test/findings_std.txt
+= a finding that names no scenario: test_std must go red
+- § (class and type FF, § 2.3); test_std.c:stays_powered_reset
++ § (class and type FF, § 2.3); test_std.c:stays_powered_reset
 +
 + @ scenario_inconnu
-+ = inscrit pour la mutation
-+ § aucune
++ = entered for the mutation
++ § none
 
-@ test_std | sim/test/constats_std.txt
-= un constat sans citation : test_std doit rougir (reste_alimente)
-- § 7_Docs/E-Mount/tamron.md § 2.3, § 2.8, § 8, § 10 ; lens_std.c « Couche physique », lstd_body_cs, dispatch
-- § (classe et type FF, § 2.3) ; test_std.c:reste_alimente_reset
-+ = sans citation
+@ test_std | sim/test/findings_std.txt
+= a finding without a citation: test_std must go red (stays_powered)
+- § 7_Docs/E-Mount/tamron.md § 2.3, § 2.8, § 8, § 10; lens_std.c « Couche physique », lstd_body_cs, dispatch
+- § (class and type FF, § 2.3); test_std.c:stays_powered_reset
++ = no citation
 
-# ── E3 contre le faux F051 ──
+# ── a homing that fails, against the fake F051 ──
 
 @ test_std | components/session/lens_rx.c
-= E3 : le 10 01 du F051 n'est pas lu comme un échec (homing_10_01 : FAULT, E_HOME_FAILED)
+= the F051's 10 01, a reply of two bytes, is not read as a homing failure (homing_10_01: FAULT, E_HOME_FAILED)
 - #define MIN10          2u
 + #define MIN10          3u
 
-# ── perte, reprise, faute contre le faux F051 ──
+# ── loss, resume, fault against the fake F051 ──
 
 @ test_std | components/session/init.c | init_reply
-= jamais de reset soft (muet_fault : 4 0x0A, le reset soft de chaque essai)
+= never a soft reset (mute_fault: 4 0x0A, the soft reset of each attempt)
 -         } else if (!in.reset_done) {
 +         } else if (0) {
 
 @ test_std | components/session/session.c
-= FAULT au cinquième échec (muet_fault : FAULT, E_LOST, après trois reprises)
+= FAULT at the fifth failure (mute_fault: FAULT, E_LOST, after three resumes)
 - #define MAX_FAILS      4 
 + #define MAX_FAILS      5 
 
 @ test_std | components/session/init.c
-= le reset soft dès le premier 0x01 sans réponse (muet_puis_repond : le même 0x01 à 300 ms, un seul 0x0A)
+= the soft reset from the first unanswered 0x01 (mute_then_answer: the same 0x01 at 300 ms, a single 0x0A)
 - #define TRIES01        3
 + #define TRIES01        1
 
 @ test_std | components/journal/journal.c | frame_all
-= les morceaux d'une trame entière sous LOG ALL sans un même #id (log_all_minute : la réponse au 0x08, 202 octets, jamais réassemblée)
--             int w = n > CHUNK ? snprintf(s, sizeof s, "%s +%u/%u#%lu", pre, (unsigned)off, (unsigned)n, (unsigned long)j.frames)
-+             int w = n > CHUNK ? snprintf(s, sizeof s, "%s +%u/%u#%lu", pre, (unsigned)off, (unsigned)n, (unsigned long)(j.frames + off))
+= the chunks of a whole frame under LOG ALL without a common #id (log_all_minute: the reply to the 0x08, 202 bytes, never reassembled)
+-     else for (size_t off = 0; off < n; off += CHUNK) put(s, hex_chunk(s, pre, b, off, n, j.frames));
++     else for (size_t off = 0; off < n; off += CHUNK) put(s, hex_chunk(s, pre, b, off, n, j.frames + (uint32_t)off));
 
 @ test_std | components/journal/journal.c
-= le 0x05 reçu jamais en différence (log_all_minute : neuf trames sur dix en différence)
-- static const struct { bool rx; uint8_t type; } KEYS[N_REF] = {{false, 0x03}, {false, 0x04}, {true, 0x02}, {true, 0x05},
-+ static const struct { bool rx; uint8_t type; } KEYS[N_REF] = {{false, 0x03}, {false, 0x04}, {true, 0x02}, {true, 0x06},
+= the received 0x05 never in difference (log_all_minute: nine frames out of ten in difference)
+- static const struct { bool rx; uint8_t type; } KEYS[] = {{false, 0x03}, {false, 0x04}, {true, 0x02}, {true, 0x05},
++ static const struct { bool rx; uint8_t type; } KEYS[] = {{false, 0x03}, {false, 0x04}, {true, 0x02}, {true, 0x06},
 
 @ test_std | components/txn/txn.c | bsk_txn_on_event
-= LOG ALL retarde le 0x04 (log_all_minute : la paire à VD + 10,1 ms sous LOG ALL, contre le faux F051)
+= LOG ALL delays the 0x04 (log_all_minute: the pair at VD + 10.1 ms under LOG ALL, against the fake F051)
 -             x.at04 = e->t_us + PAIR04_US;
 +             x.at04 = e->t_us + PAIR04_US + (bsk_journal_all() ? 1000u : 0u);
 
-# ── le 0x08 de l'init, 06 pour un Samyang reconnu seul ──
+# ── the init's 0x08, 06 for a recognised Samyang only ──
 
 @ test_std | components/session/init.c | body08_flags
-= le 0x08 porte 06 pour tout objectif (demarrage_froid : le F051, drapeaux 00)
-- in.samyang ? 0x06 : 0x00
-+ in.samyang ? 0x06 : 0x06
+= the 0x08 carries 06 for any lens (cold_start: the F051, flags 00)
+- samyang() ? 0x06 : 0x00
++ samyang() ? 0x06 : 0x06

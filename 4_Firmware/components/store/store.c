@@ -1,22 +1,11 @@
-/* SOURCE: composant store — le magasin de la marque sur la carte (voir include/bsk_store.h)
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — la carte seule (NVS, FreeRTOS) ; joué par aucun test hôte (les tests ont sim/store_sim.c, en mémoire) ;
- *         ticket #528 : la tâche abonnée au chien de garde, son attente des dépôts bornée ; ticket #676 : l'état de la NVS
- *         à l'init (bsk_store_nvs), une lecture en erreur distinguée d'une clé absente (err)
- *
- * Une tâche du magasin fait les opérations dans l'ordre de leur dépôt. Deux files : les dépôts (la SESSION n'y attend
- * jamais, pleine elle refuse) et les résultats (la tâche du magasin y attend, la SESSION les relève à chaque pas). */
+/* The board's mark store (bsk_store.h): an NVS worker task behind a request queue and a result
+ * queue. SESSION submits requests and consumes results; result-queue backpressure stops the worker
+ * rather than silently losing a completion. */
 
-/* Pièges :
- *   - l'espace `mark` et un entier de 32 bits par clé : c'est ainsi que les marques déjà rangées dans une carte se
- *     relisent (PROTOCOL.md § 2, `j`) ; n'en changer ni l'espace ni le type ;
- *   - ce que la tâche ne supprime pas : pendant l'écriture ou l'effacement d'une page, le cache de la flash est coupé, et
- *     le code en flash ne tourne pas, SESSION comprise (ESP-IDF découpe un effacement long,
- *     CONFIG_SPI_FLASH_YIELD_DURING_ERASE). Une écriture n'a lieu que sur un geste de l'utilisateur. Non mesuré sur la
- *     carte ;
- *   - priorité 1, celle de app_main : la boucle de la SESSION rend la main un tick à chaque tour, le magasin tourne
- *     alors ; cœur 0, comme toutes les tâches. */
+/* Keep namespace `mark` and u32 values compatible with existing persisted marks.
+ * A worker task does not eliminate flash-cache stalls during programming/erase; SESSION can
+ * still pause. Writes occur only for user mark actions. The worker shares app_main's priority
+ * and runs when scheduling permits; all tasks use core 0. */
 #include "bsk_store.h"
 
 #include <stdlib.h>
@@ -33,10 +22,11 @@
 #define MUST(x) do { if (!(x)) abort(); } while (0)
 
 #define NS      "mark"
-#define DEPTH   8u         /* dépôts en attente : une écriture par geste de l'utilisateur, une lecture par clé */
+#define DEPTH   8u
 #define STACK   3072u
-#define PRIO    1u         /* ESP_TASK_MAIN_PRIO */
-#define IDLE_MS 1000u      /* l'attente d'un dépôt, bornée pour nourrir le chien de garde ; bien sous ses 10 s */
+#define PRIO    1u         /* Same priority as app_main. */
+/* Bound idle receive waits so the worker can feed its watchdog without requests. */
+#define IDLE_MS 1000u
 
 typedef struct {
     bsk_store_op_t op;
@@ -45,13 +35,11 @@ typedef struct {
 } req_t;
 
 static QueueHandle_t reqs, results;
-static bsk_store_nvs_t state;   /* posé par bsk_store_init, avant la tâche ; lu par la SESSION */
+static bsk_store_nvs_t state;   /* Initialized before worker creation, then read by SESSION. */
 
-/* Sans borne sur la valeur : c'est la SESSION qui la lit. La frontière entre absence et erreur (bsk_store.h) :
- * ESP_ERR_NVS_NOT_FOUND est une absence, qu'il vienne de nvs_open en lecture seule (l'espace `mark` n'existe pas encore :
- * carte neuve, NVS effacée à l'init, image -full.bin flashée ; « ESP_ERR_NVS_NOT_FOUND if namespace doesn't exist yet and
- * mode is NVS_READONLY », API NVS d'ESP-IDF) ou de nvs_get_u32 (la clé absente) ; tout autre échec est une erreur, dont
- * ESP_ERR_NVS_NOT_INITIALIZED quand l'init est en panne. */
+/* Do not validate the value format here; mark.c owns decoding. ESP_ERR_NVS_NOT_FOUND means
+ * absence for either an uncreated namespace or a missing key. Every other read failure is an
+ * error, including an uninitialized NVS subsystem. */
 static void get(const char *key, bsk_store_res_t *r)
 {
     nvs_handle_t h;
@@ -75,7 +63,6 @@ static bool put(const char *key, uint32_t v)
     return e == ESP_OK;
 }
 
-/* Une clé absente est effacée (bsk_store.h). */
 static bool del(const char *key)
 {
     nvs_handle_t h;
@@ -87,12 +74,10 @@ static bool del(const char *key)
     return e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND;
 }
 
-/* Abonnée au chien de garde (ticket #528, sdkconfig.defaults), nourri à chaque tour. Ses attentes : un dépôt, bornée à
- * IDLE_MS (sans dépôt, le tour ne fait que nourrir) ; l'opération NVS, une écriture et au pis l'effacement d'une page
- * (des dizaines à quelques centaines de millisecondes, non mesuré sur la carte) ; la place dans la file des résultats,
- * que la SESSION vide à chaque pas (mark.c) : elle n'attend donc qu'une SESSION figée, que le chien de garde redémarre
- * de toute façon. Une opération NVS figée (un verrou de la flash jamais rendu) redémarre la carte au lieu d'arrêter
- * la marque en silence. */
+/* Watch the worker so a stuck NVS call cannot silently disable persistence. Feed each iteration
+ * and bound idle request waits. Result-queue sends may wait indefinitely; normal SESSION polling
+ * drains them, and a frozen SESSION is separately watched. No NVS wall-clock latency bound is
+ * enforced here. */
 static void store_task(void *arg)
 {
     (void)arg;
@@ -112,8 +97,9 @@ static void store_task(void *arg)
     }
 }
 
-/* L'effacement sur NO_FREE_PAGES et NEW_VERSION_FOUND, l'usage d'ESP-IDF, perd les marques : il est dit (bsk_store_nvs,
- * `nvs` de DEBUG). Une NVS en panne n'arrête rien : le magasin tourne, ses opérations échouent, la carte est sans marque. */
+/* NO_FREE_PAGES and NEW_VERSION_FOUND trigger partition erase and loss of marks; expose that
+ * outcome through DEBUG's nvs field. Other initialization failures leave the store running but
+ * operations failing, without blocking lens startup. */
 void bsk_store_init(void)
 {
     esp_err_t e = nvs_flash_init();
@@ -126,7 +112,7 @@ void bsk_store_init(void)
     if (e != ESP_OK) state = BSK_STORE_NVS_BROKEN;
     MUST((reqs = xQueueCreate(DEPTH, sizeof(req_t))) != NULL);
     MUST((results = xQueueCreate(DEPTH, sizeof(bsk_store_res_t))) != NULL);
-    MUST(xTaskCreatePinnedToCore(store_task, "store", STACK, NULL, PRIO, NULL, 0) == pdPASS);
+    MUST(xTaskCreatePinnedToCore(store_task, BSK_STORE_TASK, STACK, NULL, PRIO, NULL, 0) == pdPASS);
 }
 
 bool bsk_store_request(bsk_store_op_t op, const char *key, uint32_t value)

@@ -1,24 +1,24 @@
-/* SOURCE: 7_Docs/E-Mount/tamron.md et protocol.md ; analyse statique privée du firmware 3.01 du Tamron F051, écrit à la main
- * AUTHOR: engineer
- * DATE: 2026-09-29
- * STATUS: actif — joué par test_lens_std, et par test_std à travers lens_sim_std.c
+/* The "standard" fake lens, the Tamron F051: the interface and the parameters, written by hand. Run by test_lens_std,
+ * and by test_std through lens_sim_std.c. Sources: 7_Docs/E-Mount/tamron.md and protocol.md; the static analysis of
+ * firmware 3.01 of the F051, the only source of tamron.md (tamron.md § 0; 7_Docs/E-Mount/provenance.md, "Evidence is
+ * scoped").
  *
- * Le faux objectif « standard », le Tamron F051 vu du fil : il reçoit ce qu'un boîtier enverrait (octets,
- * fronts VD, BODY_CS, alimentation) et rend ce que le F051 rendrait (octets, LENS_CS), sur une horloge
- * virtuelle en microsecondes. Même forme d'interface que le faux 135, préfixe lstd_.
+ * The F051 seen from the wire: the model takes what a body would send (bytes, VD edges, BODY_CS, power) and gives back
+ * what the F051 would (bytes, LENS_CS), on a virtual clock in microseconds. Same interface shape as the fake 135,
+ * prefix lstd_.
  *
- * Le comportement est celui que décrit 7_Docs/E-Mount/tamron.md (« § n » dans lens_std.c et ses tests), cité à
- * chaque mécanisme ; ce que seule l'analyse statique privée du firmware établit est dit tel, sans renvoi. Ce que
- * l'analyse laisse [NÉ] et que le modèle doit pourtant fixer est un PARAMÈTRE ci-dessous ; ce qu'il ne suit pas est
- * une simplification déclarée en tête de lens_std.c.
+ * The behaviour is the one 7_Docs/E-Mount/tamron.md describes ("§ n" in lens_std.c and its tests), cited at each
+ * mechanism; what the analysis establishes and tamron.md does not publish is said as such, without a reference.
+ * What the analysis leaves [ASSUMED] (not established) and the model must still fix is a parameter below; what the
+ * model does not follow is a simplification declared at the top of lens_std.c.
  *
- * Ce qui est servi : la liste blanche de la carte (spec § 7.1.3 : 0x01, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0A,
- * 0x0B, 0x0D, 0x10, 0x1C, 0x1D, 0x3F), plus 0x19 et 0x1B pour les états de réponse (§ 2.6, § 5.4). Les gardes
- * de phase et d'état (§ 2.2) valent pour TOUS les types : un type refusé reçoit son 0x02 (§ 2.3), servi ou
- * non. Un type accepté hors de ce qui est servi est consommé selon sa longueur (§ 2.2) et compté « non
- * modélisé » (lstd_unmodelled), sans réponse ni effet, s'il ne change aucun état que le boîtier observe ;
- * sinon il met le modèle « hors modèle » (lstd_out_of_model) : il se tait, et un test doit le voir. Le 0x14
- * (sortie de l'application, § 6.1) le « bloque » (lstd_blocked) jusqu'à la coupure. */
+ * What is served: the board's send allowlist (components/bench_core/bench_core.c: 0x01, 0x03, 0x04, 0x07, 0x08, 0x09,
+ * 0x0A, 0x0B, 0x0D, 0x10, 0x1C, 0x1D, 0x3F), plus 0x19 and 0x1B for the reply states (§ 2.6, § 5.4). The phase and
+ * state guards (§ 2.2) hold for all types: a refused type gets its 0x02 (§ 2.3), served or not. A type accepted
+ * outside what is served is consumed by its length (§ 2.2) and counted "unmodelled" (lstd_unmodelled), with no reply
+ * nor effect, if it changes no state the body observes; otherwise it puts the model "out of model"
+ * (lstd_out_of_model): the model goes silent, and a test must see it. 0x14 (exit from the application, § 6.1)
+ * "blocks" it (lstd_blocked) until power-off. */
 #ifndef LENS_STD_H
 #define LENS_STD_H
 
@@ -26,71 +26,72 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ── Paramètres : chaque délai ou valeur que le code ne donne pas est ici ; la source de la valeur par
- *    défaut est dans lstd_params_default ── */
+/* ── Parameters: every delay or value the code does not give is here; the source of the default value is in
+ *    lstd_params_default ── */
 typedef struct {
-    /* Couche physique (lens_std.c, « Couche physique ») */
-    uint64_t byte_us;            /* durée d'un octet : 10 bits à 750 000 bauds [É] */
-    uint64_t lens_cs_lead_us;    /* LENS_CS levée -> début du premier octet : des boucles vides (§ 2.8) [NÉ] */
-    uint64_t lens_cs_tail_us;    /* fin du dernier octet -> LENS_CS rabaissée : latence de la boucle de fond,
-                                  * plafonnée par un repli de 200 µs [NÉ] ; 0 (Sony réel) à des centaines de µs */
-    uint64_t tx_poll_us;         /* conditions d'émission réunies -> LENS_CS levée : latence de la tâche [NÉ] */
-    uint64_t boot_us;            /* mise sous tension -> début de la poignée de main [NÉ] */
-    uint64_t hs_us;              /* LENS_CS levée par la poignée de main -> sa seconde étape (§ 2.8) [NÉ] */
-    /* Boucle de fond (§ 2.5, § 2.6) */
-    uint64_t loop_us;            /* BODY_CS retombée -> traitement de la trame par la boucle de fond [NÉ] */
-    uint64_t defer_us;           /* réponse différée prête -> son émission par la tâche de fond (§ 2.6) [NÉ] */
-    uint64_t service_us;         /* liaison ouverte -> module de mise au point en service [NÉ] */
-    uint64_t frame_period_us;    /* 0 : la routine de trame ne tourne qu'aux fronts VD ; sinon, aussi sur une
-                                  * horloge interne de cette période (§ 2.5) [NÉ] */
-    uint64_t q05_us, q06_us;     /* routine de trame -> 0x05 / 0x06 mis en file par leurs interruptions (§ 2.5) [NÉ] */
+    /* Physical layer (lens_std.c, "Physical layer") */
+    uint64_t byte_us;            /* duration of a byte: 10 bits at 750 000 baud [E] */
+    uint64_t lens_cs_lead_us;    /* LENS_CS raised -> start of the first byte: empty loops (§ 2.8) [ASSUMED] */
+    uint64_t lens_cs_tail_us;    /* end of the last byte -> LENS_CS lowered: latency of the background loop,
+                                  * capped by a 200 µs fallback [ASSUMED]; 0 (real Sony) to hundreds of µs */
+    uint64_t tx_poll_us;         /* transmit conditions met -> LENS_CS raised: latency of the task [ASSUMED] */
+    uint64_t boot_us;            /* power-on -> start of the handshake [ASSUMED] */
+    uint64_t hs_us;              /* LENS_CS raised by the handshake -> its second step (§ 2.8) [ASSUMED] */
+    /* Background loop (§ 2.5, § 2.6) */
+    uint64_t loop_us;            /* BODY_CS fallen -> frame handled by the background loop [ASSUMED] */
+    uint64_t defer_us;           /* deferred reply ready -> sent by the background task (§ 2.6) [ASSUMED] */
+    uint64_t service_us;         /* link open -> focus module in service [ASSUMED] */
+    uint64_t frame_period_us;    /* 0: the frame routine runs only on VD edges; otherwise also on an internal
+                                  * clock of this period (§ 2.5) [ASSUMED] */
+    uint64_t q05_us, q06_us;     /* frame routine -> 0x05 / 0x06 queued by their interrupts (§ 2.5) [ASSUMED] */
     /* Homing (§ 3) */
-    uint64_t homing_busy_us;     /* attente active de l'étape 3, boucle de fond bloquée [NÉ] */
-    uint64_t homing_ref_us;      /* étape 1 -> servo posé (étape 4) : le référencement des modules [NÉ] */
-    bool     homing_fails;       /* un indicateur d'erreur de la mise au point ou de l'iris : `10 01` au lieu de `10 00` [NÉ] */
-    int32_t  home_pos;           /* position après un homing de la mise au point (bit 3 du 0x10) [NÉ] */
+    uint64_t homing_busy_us;     /* busy wait of step 3, background loop blocked [ASSUMED] */
+    uint64_t homing_ref_us;      /* step 1 -> servo settled (step 4): referencing of the modules [ASSUMED] */
+    bool     homing_fails;       /* an error flag of the focus or the iris: `10 01` instead of `10 00` [ASSUMED] */
+    int32_t  home_pos;           /* position after a focus homing (bit 3 of 0x10) [ASSUMED] */
     /* 0x1B (§ 5.4) */
-    uint64_t iris_1b_us;         /* 0x1B -> la condition sur le module d'iris vraie (attente -> prête) [NÉ] ; UINT64_MAX : jamais */
-    uint8_t  r1b[10];            /* les 10 octets de la réponse 1B après le type, tirés du module d'iris [NÉ] */
-    /* Valeurs de l'objectif, lues dans sa mémoire ou calculées à l'exécution */
-    uint32_t serial;             /* 0x08, offsets 27-30 : numéro de série de l'exemplaire [NÉ] */
-    uint32_t steps_per_s;        /* vitesse du moteur de mise au point [NÉ] */
-    uint16_t lim_low, lim_high;  /* bornes de la cible (§ 4.3) [I] */
-    uint16_t soft_low, soft_high;/* limites logicielles (§ 4.3) [NÉ] */
-    uint16_t soft_margin;        /* la marge des drapeaux de limite logicielle [NÉ] */
-    uint16_t hard_low, hard_high;/* butées dures : deux grandeurs du module de mise au point moins un décalage
+    uint64_t iris_1b_us;         /* 0x1B -> the condition on the iris module true (waiting -> ready) [ASSUMED];
+                                  * UINT64_MAX: never */
+    uint8_t  r1b[10];            /* the 10 bytes of the 1B reply after the type, taken from the iris module [ASSUMED] */
+    /* Values of the lens, read from its memory or computed at run time */
+    uint32_t serial;             /* 0x08, offsets 27-30: serial number of the unit [ASSUMED] */
+    uint32_t steps_per_s;        /* speed of the focus motor [ASSUMED] */
+    uint16_t lim_low, lim_high;  /* limits of the target (§ 4.3) [I] */
+    uint16_t soft_low, soft_high;/* software limits (§ 4.3) [ASSUMED] */
+    uint16_t soft_margin;        /* the margin of the software limit flags [ASSUMED] */
+    uint16_t hard_low, hard_high;/* hard end stops: two quantities of the focus module minus an offset
                                   * (§ 4.3, § 4.6) [I] */
-    int32_t  initial_position;   /* position mécanique à la mise sous tension [NÉ] */
+    int32_t  initial_position;   /* mechanical position at power-on [ASSUMED] */
 } lstd_params_t;
 
 void lstd_params_default(lstd_params_t *p);
 
-/* ── Pannes émises, réglables (comme l135_faults_t) ── */
+/* ── Emitted faults, set by the test (like l135_faults_t) ── */
 typedef struct {
-    bool     silent;          /* l'objectif n'émet plus aucune trame (ni octet, ni LENS_CS) ; la poignée de main reste */
-    uint64_t delay_us;        /* chaque trame de classe 2/3 part d'autant plus tard */
-    uint16_t truncate_after;  /* chaque trame de classe 2/3 est coupée après k octets (0 : non) */
-    bool     frozen_position; /* le moteur de mise au point est commandé mais la position ne change plus */
+    bool     silent;          /* the lens emits no frame (no byte, no LENS_CS); the handshake stays */
+    uint64_t delay_us;        /* each class 2/3 frame leaves that much later */
+    uint16_t truncate_after;  /* each class 2/3 frame is cut after k bytes (0: no) */
+    bool     frozen_position; /* the focus motor is driven but the position stays where it is */
 } lstd_faults_t;
 
-/* ── Sorties sur le fil, horodatées ── */
+/* ── Outputs on the wire, timestamped ── */
 typedef enum { LSTD_OUT_BYTE, LSTD_OUT_LENS_CS } lstd_out_kind_t;
 typedef struct {
     uint64_t        t;
     lstd_out_kind_t kind;
-    uint8_t         v;        /* octet, ou niveau de LENS_CS (1 = haut) */
+    uint8_t         v;        /* byte, or LENS_CS level (1 = high) */
 } lstd_out_t;
 
 #define LSTD_OUT_CAP 8192u
-#define LSTD_RING 3072u       /* anneau de réception (§ 2.8) */
-#define LSTD_RX_SLOTS 8u      /* trames reçues en attente de la boucle de fond (§ 2.8) */
-#define LSTD_BUF 512u         /* un tampon d'émission (analyse statique privée) */
+#define LSTD_RING 3072u       /* receive ring (§ 2.8) */
+#define LSTD_RX_SLOTS 8u      /* received frames waiting for the background loop (§ 2.8) */
+#define LSTD_BUF 512u         /* one transmit buffer (static analysis, not published) */
 
-/* Phase et état de réponse (§ 2.1). */
+/* Phase and reply state (§ 2.1). */
 enum { LSTD_INIT = 1, LSTD_FLOW };
 enum { LSTD_FREE = 1, LSTD_WAIT, LSTD_READY };
 
-/* Les tampons d'émission : chacun est de la mémoire que le DMA lit pendant l'émission. */
+/* The transmit buffers: each is memory the DMA reads during transmission. */
 enum { LSTD_B05, LSTD_B06, LSTD_BREP, LSTD_BERR, LSTD_NBUF };
 
 typedef struct {
@@ -98,101 +99,101 @@ typedef struct {
     lstd_faults_t f;
     uint64_t now;
 
-    /* ── alimentation, blocage, hors modèle ── */
+    /* ── power, blocking, out of model ── */
     bool powered;
-    bool blocked;                 /* hors de l'application (0x14, § 6.1) */
-    bool oom;                     /* hors modèle */
+    bool blocked;                 /* out of the application (0x14, § 6.1) */
+    bool oom;                     /* out of model */
     const char *oom_why;
-    uint32_t unmodelled[256];     /* par type : types acceptés hors de ce qui est servi, variantes non modélisées */
+    uint32_t unmodelled[256];     /* per type: types accepted outside what is served, unmodelled variants */
     const char *unmodelled_why;
-    uint32_t silenced;            /* trames tues par la panne « silence » */
-    uint32_t replaced;            /* trames remplacées dans la file d'émission avant d'être parties */
+    uint32_t silenced;            /* frames silenced by the "silent" fault */
+    uint32_t replaced;            /* frames replaced in the transmit queue before leaving */
     uint64_t t_power;
-    uint64_t busy_until;          /* la boucle de fond ne tourne pas avant cet instant (homing, étape 3) */
+    uint64_t busy_until;          /* the background loop does not run before this instant (homing, step 3) */
 
-    /* ── broches, poignée de main, liaison ── */
+    /* ── pins, handshake, link ── */
     bool     body_cs, lens_cs;
-    uint64_t t_body_cs, t_lens_cs;/* instant du dernier changement de niveau */
-    int      hs;                  /* 0 attente, 1 attend BODY_CS haute, 2 LENS_CS haute, 3 attend BODY_CS basse, 4 ouverte */
+    uint64_t t_body_cs, t_lens_cs;/* instant of the last level change */
+    int      hs;                  /* 0 waiting, 1 awaits BODY_CS high, 2 LENS_CS high, 3 awaits BODY_CS low, 4 open */
     uint64_t t_hs;
-    bool     link;                /* réception armée */
-    bool     in_service;          /* module de mise au point en service */
+    bool     link;                /* reception armed */
+    bool     in_service;          /* focus module in service */
     uint64_t t_link;
 
-    /* ── réception (§ 2.8) ── */
+    /* ── reception (§ 2.8) ── */
     uint8_t  ring[LSTD_RING];
-    uint32_t dma;                 /* prochaine écriture du DMA dans l'anneau */
-    uint32_t off;                 /* début de l'emplacement courant */
-    bool     rx_open;             /* un front montant de BODY_CS a ouvert l'emplacement */
-    uint32_t q_off[LSTD_RX_SLOTS];/* trames closes, en attente de la boucle de fond */
+    uint32_t dma;                 /* next DMA write into the ring */
+    uint32_t off;                 /* start of the current slot */
+    bool     rx_open;             /* a BODY_CS rising edge opened the slot */
+    uint32_t q_off[LSTD_RX_SLOTS];/* closed frames, waiting for the background loop */
     uint64_t q_t[LSTD_RX_SLOTS];
     uint8_t  q_n;
 
     /* ── session (§ 2.1) ── */
     int      phase;               /* LSTD_INIT, LSTD_FLOW */
-    int      rstate;              /* LSTD_FREE, LSTD_WAIT, LSTD_READY (réponse différée prête) */
-    uint8_t  rtype;               /* type de la réponse en attente */
+    int      rstate;              /* LSTD_FREE, LSTD_WAIT, LSTD_READY (deferred reply ready) */
+    uint8_t  rtype;               /* type of the pending reply */
     uint64_t t_rstate;
 
-    /* ── flux (§ 2.4, § 2.5) ── */
-    uint16_t pos05[19], pos06[9]; /* offset de chaque bloc dans son tampon ; 0 : bloc non accordé */
-    uint16_t end05, end06;        /* fin des blocs accordés */
-    uint16_t w06;                 /* pointeur d'écriture du 0x06 : les accusés s'y ajoutent */
-    uint16_t seq;                 /* séquence de la classe 1 */
-    bool     arm05, arm06;        /* interruptions qui mettent le 0x05 / le 0x06 en file, armées */
+    /* ── flow (§ 2.4, § 2.5) ── */
+    uint16_t pos05[19], pos06[9]; /* offset of each block in its buffer; 0: block not granted */
+    uint16_t end05, end06;        /* end of the granted blocks */
+    uint16_t w06;                 /* write pointer of 0x06: the acks are appended there */
+    uint16_t seq;                 /* class 1 sequence */
+    bool     arm05, arm06;        /* interrupts that queue 0x05 / 0x06, armed */
     uint64_t t_q05, t_q06;
-    uint64_t t_frame;             /* prochaine routine de trame sur l'horloge interne */
-    bool     referenced;          /* référencé par un homing (après l'étape 2) */
+    uint64_t t_frame;             /* next frame routine on the internal clock */
+    bool     referenced;          /* referenced by a homing (after step 2) */
 
     /* ── homing (§ 3) ── */
-    int      hstep;               /* -1 : pas de tâche ; 0 à 4 */
-    uint8_t  hmask;               /* l'offset 0 de la requête, bits 3 (mise au point) et 2 (iris) */
+    int      hstep;               /* -1: no task; 0 to 4 */
+    uint8_t  hmask;               /* offset 0 of the request, bits 3 (focus) and 2 (iris) */
     uint64_t t_hstep;
 
-    /* ── travail de mise au point (§ 4.1) ── */
-    int      jtype;               /* arrêt (0x1C), 0x1D, repos : J_STOP, J_GOTO, J_REST de lens_std.c */
+    /* ── focus job (§ 4.1) ── */
+    int      jtype;               /* stop (0x1C), 0x1D, rest: J_STOP, J_GOTO, J_REST of lens_std.c */
     bool     jdone, jnew, jengaged, jerr;
     uint16_t jtarget;
     uint8_t  jmsg[5];
-    /* moteur (simplification S3) */
+    /* motor (simplification S3) */
     int64_t  m0;
     uint64_t t_m0;
     bool     moving;
     int      dir;
     int32_t  target;
 
-    /* ── émission (§ 2.8) ── */
+    /* ── transmission (§ 2.8) ── */
     uint8_t  buf[LSTD_NBUF][LSTD_BUF];
-    int      pend;                /* tampon en file, -1 aucun */
+    int      pend;                /* queued buffer, -1 none */
     uint16_t pend_len;
     uint64_t t_pend;
-    int      tx;                  /* tampon en cours d'émission, -1 aucun */
+    int      tx;                  /* buffer being sent, -1 none */
     uint16_t tx_len, tx_i;
-    int      tx_state;            /* 0 libre, 1 LENS_CS haute, 2 octets, 3 dernier octet fini */
+    int      tx_state;            /* 0 free, 1 LENS_CS high, 2 bytes, 3 last byte done */
     uint64_t t_tx;
 
-    /* ── sorties ── */
+    /* ── outputs ── */
     lstd_out_t out[LSTD_OUT_CAP];
     uint32_t   out_head, out_n;
 } lstd_t;
 
-/* ── API (même forme que lens135.h) ── */
-void lstd_init(lstd_t *l, const lstd_params_t *p);    /* hors tension, horloge à 0 */
-void lstd_power(lstd_t *l, uint64_t t, bool on);       /* mise sous tension (état initial, § 2.1) ou coupure */
-/* Objectif resté alimenté (§ 8) : la liaison est ouverte depuis longtemps, les modules en service et
- * référencés ; `flow` : il est en flux, la mise en page tracée par un premier 0x0A dont `grant` porte les
- * octets 1 à 16 de la réponse ; sinon en phase init, sans mise en page. */
+/* ── API (same shape as lens135.h) ── */
+void lstd_init(lstd_t *l, const lstd_params_t *p);    /* powered off, clock at 0 */
+void lstd_power(lstd_t *l, uint64_t t, bool on);       /* power-on (initial state, § 2.1) or power-off */
+/* Lens left powered (§ 8): the link has been open for long, the modules in service and referenced; `flow`: it
+ * is in flow, the layout set by a first 0x0A whose reply bytes 1 to 16 `grant` carries; otherwise in init phase,
+ * without layout. */
 void lstd_start_powered(lstd_t *l, uint64_t t, bool flow, const uint8_t grant[16]);
 void lstd_body_cs(lstd_t *l, uint64_t t, bool high);
-void lstd_byte(lstd_t *l, uint64_t t, uint8_t b);      /* un octet reçu (fin de son dernier bit) */
-void lstd_vd(lstd_t *l, uint64_t t);                   /* un front VD */
-void lstd_advance(lstd_t *l, uint64_t t);              /* fait tourner le modèle jusqu'à t */
-uint64_t lstd_next_event(const lstd_t *l);             /* prochain instant où le modèle agit seul */
-bool lstd_out(lstd_t *l, lstd_out_t *o);               /* sortie suivante, dans l'ordre */
+void lstd_byte(lstd_t *l, uint64_t t, uint8_t b);      /* a received byte (end of its last bit) */
+void lstd_vd(lstd_t *l, uint64_t t);                   /* a VD edge */
+void lstd_advance(lstd_t *l, uint64_t t);              /* runs the model up to t */
+uint64_t lstd_next_event(const lstd_t *l);             /* next instant the model acts on its own */
+bool lstd_out(lstd_t *l, lstd_out_t *o);               /* next output, in order */
 
 bool lstd_blocked(const lstd_t *l);
 bool lstd_out_of_model(const lstd_t *l);
 uint32_t lstd_unmodelled(const lstd_t *l, uint8_t type);
-int32_t lstd_position(const lstd_t *l);                /* position mécanique, pour les tests de pannes */
+int32_t lstd_position(const lstd_t *l);                /* mechanical position, for the fault tests */
 
 #endif

@@ -1,8 +1,5 @@
-/* SOURCE: les traces de traces/, lues en hexadécimal (voir frame.h)
- * AUTHOR: engineer
- * DATE: 2026-09-26
- * STATUS: actif — lié aux programmes de la suite de 4_Firmware/ (sim/test/programmes.sh)
- * La lecture des octets hexadécimaux des traces ; le codec des trames est dans components/phy/phy_common.c. */
+/* Reading the hexadecimal bytes of the lens traces (4_Firmware/traces); the frame codec is in
+ * components/phy/phy_common.c. Linked into the programs of the 4_Firmware/ suite (sim/test/programs.sh). */
 #include "frame.h"
 
 static int hexval(char c)

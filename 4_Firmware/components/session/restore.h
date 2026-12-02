@@ -1,14 +1,6 @@
-/* SOURCE: spec de l'atelier § 3.1 et § 9 — RESTORING, le retour à la marque ou à la position de reprise
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — en-tête privé de la SESSION, inclus par session.c et restore.c seuls ; ticket #674 : la position de
- *         reprise
- *
- * À la fin d'un démarrage, aller à la position de reprise, à la marque, ou nulle part, et par quel trajet ; en RESTORING,
- * le goto suivant et la cause de la sortie. Les gotos sont ceux de MOUVEMENT (motion_restore). Le superviseur garde les
- * états : il attend la lecture de la marque, entre en READY ou en RESTORING selon restore_plan, et passe à READY quand
- * restore_track le dit ou sur q ; il tient la position de reprise par restore_note en READY et l'efface par restore_drop
- * (restore.c dit quand). */
+/* Private interface of the return to the mark (restore.c), called by session.c on the session
+ * task: the route is planned after startup, then its legs run as MOTION gotos that no host
+ * command tracks. SESSION owns the lifecycle transitions and logs restore_cause on exit. */
 #ifndef BSK_SESSION_RESTORE_H
 #define BSK_SESSION_RESTORE_H
 
@@ -17,42 +9,43 @@
 
 #include "bsk_session.h"
 
-/* Ce que le superviseur fait en RESTORING, à chaque pas. */
+/* What restore_track asks of the supervisor. */
 typedef enum {
-    RESTORE_WAIT,      /* le goto en cours n'est pas fini : rien */
-    RESTORE_NEXT,      /* le dépassement arrivé : le goto à la cible déposé */
-    RESTORE_END,       /* arrivé sur la cible, bloqué, ou la clé ou les bornes changées (le 0x1C émis) : READY
-                          (restore_cause) */
+    RESTORE_WAIT,      /* The current leg is still moving; nothing to do. */
+    RESTORE_NEXT,      /* Overshoot completed; final leg submitted. */
+    RESTORE_END,       /* Restoration ended; SESSION enters READY and logs restore_cause. */
 } restore_step_t;
 
-/* Au bsk_session_init : la mémoire de la position de reprise (NULL : celle de restore.c), relue si warm, effacée sinon. */
+/* Initialize retained storage, using internal fallback if NULL. Reuse only when warm and valid;
+ * otherwise clear it. */
 void restore_init(bsk_session_keep_t *keep, bool warm);
 
-/* La position de reprise effacée : le prochain démarrage va à la marque. */
+/* Discard recovery position so the next startup considers the stored mark. */
 void restore_drop(void);
 
-/* READY, au début de chaque pas (bsk_session_step) : la position de reprise tenue. */
+/* Called at the start of READY steps to retain recovery intent/position. */
 void restore_note(void);
 
-/* La fin d'un démarrage, la lecture de la marque rendue ou échue : vrai, un trajet est tracé (RESTORING, restore_start) ;
- * faux, READY (restore_skip) : ni position de reprise pour la clé courante ni marque, ou la cible hors des bornes du
- * 0x06. */
+/* After mark loading completes or times out, choose a valid restoration route. True requires
+ * restore_start; false requires READY and restore_skip. */
 bool restore_plan(void);
 
-/* Après l'entrée en READY sur un restore_plan faux : la ligne `* restore … skip=`, `nomark` le jeton sans marque
- * (`nomark`, `storeer` la lecture en erreur, ou `timeout` à l'échéance de la lecture). */
+/* Log a skipped plan after entering READY. nomark supplies the missing-mark reason; an
+ * inadmissible chosen target is reported as limit. */
 void restore_skip(const char *nomark);
 
-/* Après l'entrée en RESTORING sur un restore_plan vrai : la ligne `* restore`, le premier goto déposé à `now` (µs). */
+/* After entering RESTORING, log the plan and submit its first leg at now microseconds. */
 void restore_start(uint64_t now);
 
+/* In RESTORING, at each advance at now microseconds. A changed key or measured range stops the
+ * motion and ends restoration ("changed"); an arrived overshoot leg submits the final leg; an
+ * arrival at the target ("arrived") or a stall ("stall") ends it. */
 restore_step_t restore_track(uint64_t now);
 
-/* q en RESTORING : la cause de la sortie est l'arrêt. */
+/* Set the exit reason after q stops restoration. */
 void restore_stop(void);
 
-/* La cause de la dernière sortie de RESTORING vers READY (`arrived`, `stall`, `stop`, `changed`), pour le
- * journal. */
+/* Exit reason for SESSION's journal record. */
 const char *restore_cause(void);
 
 #endif

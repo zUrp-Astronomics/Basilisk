@@ -1,42 +1,7 @@
-/* SOURCE: spec de l'atelier § 1 (R1) et § 2 — la PHY de la carte (include/bsk_phy.h), sur ESP-IDF 5.3.2
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — compilé par ESP-IDF seul : aucun test hôte ne le joue (seul phy_common.c l'est, dans les deux PHY) ;
- *         ticket #528 : l'ISR de l'UART en IRAM, la tâche abonnée au chien de garde, le compteur des fronts perdus, la
- *         VD refusée arrête la carte ; ticket #574 : les EN par leur polarité (pins.h), mis en sortie déjà coupés ;
- *         ticket #590 : les FAULT des rails lus par interruption, comptés, rapportés ;
- *         ticket #606 : les FAULT toujours lus, la carte v1.0 seule (pins.h)
- *
- * L'UART, les lignes, la VD, les rails, leurs FAULT et le verrou de XDETECT de la carte ; la réception en flux, la
- * présence et la lecture des FAULT viennent de phy_common.c. La fenêtre d'écoute (bsk_phy.h, bsk_phy_lines) : RXD
- * routée à l'UART lignes pilotées seulement, et la tâche de PHY qui ne rend rien de la réception fenêtre fermée ; ce que
- * RXD présente à l'objectif lignes au repos est démontré en tête de rxd_rest, d'après les sources d'ESP-IDF 5.3.2.
- *
- * Les FAULT des rails (bsk_phy.h, BSK_PHY_FAULT), démontrés ici en lecture, d'après les sources d'ESP-IDF 5.3.2 ; non
- * vérifié sur la carte :
- *   - un front n'est jamais compté deux fois. Le service d'interruption des GPIO (gpio_intr_service puis gpio_isr_loop,
- *     esp_driver_gpio/src/gpio.c) lit le statut des broches, puis, pour chacune, efface son statut avant d'appeler son
- *     interruption quand elle est armée sur un front (isr_clr_on_entry_mask, posé par gpio_set_intr_type pour
- *     GPIO_INTR_ANYEDGE, celui de fault_arm) ; un statut reposé ensuite relance le service, la source restant active.
- *     fault_isr relit le niveau par fault_settle (phy_common.h), la logique que test_phy joue contre une broche qui a ce
- *     statut ; seuls ses deux accès sont propres à la carte : fault_low, le niveau (gpio_ll_get_level, hal/esp32c3) ;
- *     fault_again, le statut de la broche (gpio_ll_get_intr_status, pcpu_int, le statut des interruptions armées vers le
- *     processeur), effacé s'il est posé (gpio_ll_clear_intr_status, status_w1tc), comme le service l'efface. La relecture
- *     du niveau ne se fait qu'après un effacement, et le statut est relu après elle : la prise que le statut d'un front vu
- *     dans le niveau relançait (le fantôme) ne l'est plus, et l'impulsion brève, deux fronts avant la prise, reste comptée ;
- *   - une rafale de fronts de FAULT ne touche pas raw_q. fault_isr n'y écrit rien : chaque prise va, une seule fois, dans
- *     fault_q (FAULT_LEN), et la tâche en fait les événements (fault_events). fault_q pleine, la prise n'est pas
- *     rapportée ; elle est comptée quand même (fault_edge, avant l'envoi), et ni raw_lost ni E_BUS n'en naissent. raw_q
- *     ne porte que LENS_CS, la VD et les rebonds de D2 : aucun de leurs fronts n'y est perdu pour un FAULT ;
- *   - ev_q, elle, reste commune : la tâche y pousse les changements d'un FAULT comme tout événement, et push y jette le
- *     plus ancien quand elle est pleine (evq_drop). Une rafale de FAULT plus rapide que la lecture de la SESSION peut donc
- *     y évincer des événements de LENS_CS ou de VD, comptés dans evq_drop. Au plus deux changements par prise ; le filtre
- *     du commutateur (5 ms au moins en surintensité) et ses cycles thermiques espacent les prises bien plus que la
- *     SESSION, qui lit la file à chaque pas (1 ms), ne tarde à la vider, hors d'un pas retenu (une écriture en flash).
- *
- * L'ordre des présences et des événements de la file que rend bsk_phy_poll, file pleine et tête jetée par push pendant la
- * lecture compris, est démontré en lecture en tête de bsk_phy_poll ; non vérifié sur la carte.
- */
+/* The board PHY, on ESP-IDF: UART, VD, BODY_CS, rails and the XDETECT interlock of the v1.0 board,
+ * behind bsk_phy.h. Shared decoding and interlock logic lives in phy_common.c/.h. Rail faults
+ * use a separate ISR queue so chatter cannot consume LENS_CS/VD slots. The final event queue is
+ * shared: its overflow can still evict any queued event. */
 #include "bsk_phy.h"
 
 #include <stdint.h>
@@ -53,10 +18,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
-/* Exception à -Wconversion (components/phy/CMakeLists.txt), pour cet en-tête seul : les fonctions inline de
- * hal/gpio_ll.h d'ESP-IDF 5.3.2 (gpio_ll.h:187, :564, :565, et les macros REG_SET_FIELD / SET_PERI_REG_BITS de
- * soc/soc.h:87, :140 qu'elles déploient) convertissent sans cast ; on ne touche pas à ESP-IDF. Notre code qui les
- * appelle reste sous l'option. */
+/* Limit conversion-warning exemptions to this ESP-IDF 5.3.2 header: its inline GPIO helpers and
+ * register macros perform implicit conversions. Project callers remain checked. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wconversion"
 #pragma GCC diagnostic ignored "-Wsign-conversion"
@@ -70,32 +33,32 @@
 #include "phy_common.h"
 #include "pins.h"
 
-/* UART : 750 000 bauds 8N1, tampons de 4096 et 1200 octets, seuil de FIFO 8 et délai de réception de 2 symboles,
- * la configuration éprouvée sur le 135. CS_GUARD_US : la garde de BODY_CS autour des octets émis. */
+/* The lens link runs at 750 000 baud, 8N1 (7_Docs/E-Mount/protocol.md § 1.2). CS_GUARD_US is the
+ * BODY_CS margin before and after each write. */
 #define BAUD         750000
 #define CS_GUARD_US  40
 #define UART_RX_BUF  4096
 #define UART_TX_BUF  1200
 #define UART_EV_LEN  32
-#define RAW_LEN      64          /* fronts de LENS_CS et de VD, rebonds de D2, des interruptions à la tâche (raw_q) */
-#define FAULT_LEN    16          /* prises des FAULT des rails, des interruptions à la tâche (fault_q) */
-#define EV_LEN       32          /* événements remontés, en attente de bsk_phy_poll */
-#define POLL_MS      5           /* D2 et le flux relus au moins toutes les 5 ms */
+#define RAW_LEN      64          /* ISR-to-task queue: LENS_CS, VD and D2 bounce records. */
+#define FAULT_LEN    16          /* Separate ISR-to-task rail-fault queue. */
+#define EV_LEN       32          /* Events waiting for bsk_phy_poll. */
+/* Maximum queue-set wait before servicing receive expiry and insertion sampling. */
+#define POLL_MS      5
 
 #define VD_TIMER   LEDC_TIMER_0
 #define VD_CHANNEL LEDC_CHANNEL_0
 #define VD_MODE    LEDC_LOW_SPEED_MODE
+/* 1u << VD_RES steps per period: LEDC_TIMER_<n>_BIT equals n (hal/ledc_types.h). */
 #define VD_RES     LEDC_TIMER_13_BIT
 #define VD_LOW_US  60
 
-/* Les niveaux des EN, de la polarité de la carte (pins.h, décision Q6 de l'humain) : toute écriture sur une broche EN
- * passe par eux, aucune n'emploie de niveau littéral ; le tirage vers « coupé » est posé par en_init. */
+/* Every EN write uses these board-polarity levels, never a literal. */
 #define EN_ON   (EN_ACTIVE_LOW ? 0u : 1u)
 #define EN_OFF  (EN_ACTIVE_LOW ? 1u : 0u)
 
 #define MUST(x) do { if (!(x)) abort(); } while (0)
 
-/* RAW_BOUNCE : posé par drop_expire */
 typedef enum { RAW_LENS_CS, RAW_VD, RAW_BOUNCE } raw_kind_t;
 
 typedef struct {
@@ -104,7 +67,7 @@ typedef struct {
     int64_t    t_us;
 } raw_t;
 
-/* Une prise d'un FAULT (fault_isr, fault_arm) : ce qu'elle a vu (fault_edge), le rail, son état commandé, son instant. */
+/* One rail-fault observation with commanded rail state and capture time. */
 typedef struct {
     fault_ev_t k;
     bsk_rail_t rail;
@@ -114,54 +77,42 @@ typedef struct {
 
 static QueueHandle_t uart_q, raw_q, fault_q, ev_q;
 static QueueSetHandle_t set;
-/* Les fronts qu'une interruption n'a pas pu poser (file des fronts pleine), comptés par les interruptions sous raw_mux
- * (cs_isr, vd_isr et drop_expire peuvent s'interrompre l'une l'autre si leurs niveaux diffèrent) ; la tâche de PHY lit
- * le compteur d'un seul accès (un mot aligné) et rapporte une E_BUS dès qu'il a changé depuis son dernier relevé
- * (raw_seen, à elle seule) : un front perdu entre la lecture et le relevé suivant reste compté, et rapporté au tour
- * suivant (audit M7 : le booléen d'avant pouvait être remis à faux par-dessus un front perdu). */
+/* ISR loss increments are serialized by raw_mux. The PHY task samples an aligned counter rather
+ * than clearing a flag, so a loss concurrent with a sample is still visible on the next
+ * iteration. raw_seen belongs only to the task. */
 static volatile uint32_t raw_lost;
 static portMUX_TYPE raw_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* La présence et le verrou, partagés par les interruptions, la tâche de PHY et les commandes, sous pres_mux. */
+/* Presence/interlock state shared by ISRs, PHY and commands under pres_mux. */
 static pres_t pres;
 static portMUX_TYPE pres_mux = portMUX_INITIALIZER_UNLOCKED;
-static esp_timer_handle_t drop_timer;    /* l'échéance d'une retombée */
+static esp_timer_handle_t drop_timer;
 
-/* Les FAULT et l'état commandé des rails, indexés par bsk_rail_t, sous pres_mux aussi : fault_isr les lit ensemble,
- * bsk_phy_rail et cut écrivent rail_on avec les EN. */
+/* Fault state and commanded rail levels, indexed by bsk_rail_t and protected by pres_mux so
+ * fault_isr captures them together. */
 static fault_t fault[2];
 static bool    rail_on[2];
 
-/* La fenêtre d'écoute (bsk_phy.h, bsk_phy_lines) : sa génération, impaire ouverte, paire fermée, avancée d'un à chaque
- * ouverture et à chaque fermeture, sous pres_mux, par bsk_phy_lines (tâche de SESSION) et par cut (interruptions). La tâche
- * de PHY la lit d'un seul accès (un mot aligné) au début de chaque jugement (heard). */
+/* Odd generation means RX open, even means closed. Change it under pres_mux on each open/close;
+ * heard() detects an entire close/reopen cycle even if it missed the closed state. */
 static volatile uint32_t rx_gen;
 
-/* État de la tâche de PHY, qu'elle seule touche. */
-static rx_t    rx;                       /* la réception en flux (phy_common.h) */
-static uint32_t rx_seen;                 /* rx_gen au dernier jugement */
+/* Owned exclusively by the PHY task. */
+static rx_t    rx;
+static uint32_t rx_seen;
 static bool    lens_cs;
-static uint32_t raw_seen;                /* raw_lost au dernier relevé */
+static uint32_t raw_seen;
 
-/* Les compteurs de DEBUG (bsk_phy_stats), à zéro au démarrage. evq_drop : écrit par la tâche de PHY seule (push), lu par
- * la tâche de SESSION, un mot aligné, lu et écrit d'un seul accès. tx_wait_us et tx_timeout : la tâche de SESSION seule,
- * qui émet (bsk_phy_send) et les lit. */
+/* evq_drop has one PHY-task writer and a session-task reader using aligned word accesses. TX
+ * statistics are both written and read by the session task. */
 static volatile uint32_t evq_drop;
 static uint32_t tx_wait_us, tx_timeout;
-static bool     tx_late;                 /* la dernière attente de fin d'émission a échoué (bsk_phy_send) : la tâche de
-                                            SESSION seule */
+/* Session-owned flag: the previous TX completion wait failed. */
+static bool     tx_late;
 
-/* ─────────────────────────── interruptions ─────────────────────────── */
-/* Tout ce qui touche au verrou de XDETECT le fait sous pres_mux, la section critique que prennent aussi les
- * interruptions :
- *   - bsk_phy_rail lit le verrou et allume le rail sous elle : aucune retombée entre les deux ;
- *   - bsk_phy_lines(true) et bsk_phy_vd(hz) passent par le pilote (uart_set_pin, ledc_*), qu'on n'appelle pas sous
- *     section critique : le verrou est lu avant (refus, rien n'est touché), puis relu après, sous elle (lock_held,
- *     lines_held) ;
- *     s'il est tombé pendant l'appel, cut() est rejouée et la commande rend false. La fenêtre où une ligne peut être
- *     pilotée après la retombée est la fin de l'appel au pilote, quelques microsecondes ;
- *   - la tâche de PHY lit D2 au moins toutes les POLL_MS pour l'insertion (pres_sample), bsk_phy_poll rend la présence
- *     tenue (pres_next). La retombée, elle, n'est pas lue par la tâche : elle passe par detect_isr. */
+/* pres_mux serializes interlock checks and rail writes, including ISR access. UART/LEDC driver
+ * calls cannot stay inside that critical section: check before, then recheck and repeat cut() if
+ * removal raced with configuration. */
 
 static void IRAM_ATTR raw_lost_one(void)
 {
@@ -195,33 +146,12 @@ static void IRAM_ATTR vd_isr(void *arg)
     raw_from_isr(RAW_VD, false);
 }
 
-/* RXD au repos, la fenêtre d'écoute fermée (bsk_phy.h, bsk_phy_lines) : l'entrée de réception de l'UART reliée au 1
- * constant de la matrice, son repos, qui ne fait ni octet ni erreur ; la broche tirée bas, son tirage haut retiré. Appelée
- * sous pres_mux, par cut en interruption comme par bsk_phy_lines(false) et bsk_phy_init : en IRAM, des registres et une
- * fonction de la ROM (esp_rom_gpio_connect_in_signal, gpio_matrix_in de la ROM du C3, esp32c3.rom.api.ld), rien en
- * flash. Le signal est nommé par sa constante (U1RXD_IN_IDX), pas par la table uart_periph_signal, et le tirage bas est
- * écrit dans le registre IO_MUX de la broche, comme gpio_ll_pulldown_dis le fait, pas par gpio_ll_pulldown_en, qui
- * l'adresse par la table GPIO_PIN_MUX_REG : deux tables en flash.
- * Lignes au repos, RXD ne présente aucun niveau haut à l'objectif. Pourquoi c'est vrai (sources d'ESP-IDF 5.3.2) :
- *   - le tirage haut vient d'uart_set_pin (esp_driver_uart/src/uart.c) : pour une broche qui n'est pas la broche par
- *     défaut de l'UART dans l'IO_MUX (uart_try_set_iomux_pin), et GPIO2 ne l'est pas (l'UART1 du C3 n'en a aucune,
- *     soc/include/soc/uart_periph.h), il appelle gpio_func_sel, gpio_set_pull_mode(rx, GPIO_PULLUP_ONLY) (le tirage bas
- *     retiré, le haut posé, esp_driver_gpio/src/gpio.c), gpio_set_direction(rx, GPIO_MODE_INPUT), puis relie l'entrée
- *     de l'UART à la broche. RXD routée, la carte tire donc la ligne vers le 3,3 V : ce firmware la routait dès
- *     bsk_phy_init et ne la détachait jamais, ce tirage était présenté à l'objectif rails coupés. Elle n'est
- *     plus routée que lignes pilotées (bsk_phy_lines(true)), et la SESSION ne pilote les lignes que les deux rails
- *     établis (bsk_phy.h) : l'objectif est alimenté ;
- *   - ici, le tirage haut est retiré et le tirage bas posé (FUN_PU et FUN_PD du registre IO_MUX de la broche), et
- *     l'entrée de l'UART reliée au 1 constant (GPIO_MATRIX_CONST_ONE_INPUT, soc/esp32c3/include/soc/gpio_pins.h) ; la
- *     sortie de RXD n'est jamais ouverte : uart_set_pin la ferme (gpio_set_direction en entrée appelle
- *     gpio_output_disable), bsk_phy_init la configure en entrée, et aucune ligne de ce fichier ne l'ouvre ;
- *   - au reset, GPIO2 n'a ni sortie ni tirage, l'entrée seule (DS C3 p. 16, relevé dans plans/carte-v1.0.md de
- *     l'atelier, § 2.3), et aucun tirage externe ; bsk_phy_init la tire bas (la configuration des lignes) avant
- *     d'installer l'UART, et rien avant lui ne la touche (le bootloader ne configure de broche que pour une console UART
- *     ou des options qui ne sont pas posées, en_init). Broche de strapping, elle n'est lue qu'au reset et ne décide pas
- *     du mode de démarrage (pins.h) : son tirage bas est sans effet sur lui.
- * Non vérifié sur la carte. */
-_Static_assert(LENS_UART == UART_NUM_1, "rxd_rest nomme l'entrée de réception de l'UART1 (U1RXD_IN_IDX)");
+/* Under pres_mux, including from cut() in ISR context. Feed UART idle-high through the matrix,
+ * disconnect the physical RX pin and pull it down to avoid biasing an unpowered lens.
+ * uart_set_pin enables its pull-up in ESP-IDF 5.3.2.
+ * Keep this path in IRAM/ROM: U1RXD_IN_IDX avoids the flash-resident UART signal table; direct
+ * IO_MUX access avoids GPIO_PIN_MUX_REG used by gpio_ll_pulldown_en. */
+_Static_assert(LENS_UART == UART_NUM_1, "rxd_rest names the receive input of UART1 (U1RXD_IN_IDX)");
 
 static void IRAM_ATTR rxd_rest(void)
 {
@@ -230,16 +160,10 @@ static void IRAM_ATTR rxd_rest(void)
     REG_SET_BIT(IO_MUX_GPIO0_REG + PIN_LENS_RXD * 4u, FUN_PD);
 }
 
-/* La coupure du verrou, sans tâche ni file, en IRAM, des registres seulement (gpio_ll, en ligne) et rxd_rest. Appelée
- * sous pres_mux. Les rails ; l'interruption de la VD avant sa sortie (la retombée vers le repos n'est pas un front de VD) ;
- * la sortie de TXD, BODY_CS et VD coupée, détachée de l'UART et du LEDC ; la fenêtre d'écoute fermée, RXD au repos. Le
- * tirage bas de TXD, BODY_CS et VD y est déjà, posé par bsk_phy_init et rest(), et aucune commande de ce fichier ne le
- * retire ; celui de RXD, qu'uart_set_pin remplace par un tirage haut, est reposé par rxd_rest.
- * Elle n'arrête pas le LEDC (ledc_stop n'est pas en IRAM) : il tourne, détaché de la broche et sans interruption,
- * jusqu'à ce que la SESSION arrête la VD en passant à OFF, au pas suivant (une milliseconde environ, plus une écriture
- * en flash en cours). De la retombée à la coupure : 2 ms, plus la prise de l'interruption de l'esp_timer et le parcours
- * de sa liste (quelques dizaines de microsecondes estimées), plus la plus longue section critique en cours sur le
- * cœur 0 — non mesuré. */
+/* Immediate cut under pres_mux, with IRAM/ROM and direct registers only. Disable the VD
+ * interrupt before releasing its output so returning to idle is not counted as an edge.
+ * ledc_stop is not an IRAM path: detach its output here; SESSION stops the peripheral when it
+ * consumes removal. rxd_rest restores the pull-down that UART routing removed. */
 static void IRAM_ATTR cut(void)
 {
     gpio_ll_set_level(&GPIO, PIN_EN_LOGIC, EN_OFF);
@@ -253,9 +177,9 @@ static void IRAM_ATTR cut(void)
     rxd_rest();
 }
 
-/* L'échéance d'une retombée, rappelée en interruption par drop_timer : D2 relu, absent (tirage haut), la coupure ;
- * présent, le rebond vers la tâche par la file des fronts (pleine, une E_BUS comme pour un front perdu). Le réveil
- * passe par esp_timer_isr_dispatch_need_yield, comme l'exige un rappel ESP_TIMER_ISR, pas par portYIELD_FROM_ISR. */
+/* ESP_TIMER_ISR callbacks must request a task switch through esp_timer_isr_dispatch_need_yield,
+ * not portYIELD_FROM_ISR. A confirmed absence cuts immediately; a bounce is queued, with queue
+ * loss reported through raw_lost. */
 static void IRAM_ATTR drop_expire(void *arg)
 {
     uint64_t t = (uint64_t)esp_timer_get_time();
@@ -272,9 +196,8 @@ static void IRAM_ATTR drop_expire(void *arg)
     }
 }
 
-/* La retombée de XDETECT (front montant : le tirage haut, objectif absent) : objectif présent, le premier front arme
- * l'échéance ; absent, la coupure (pres_edge). Si l'esp_timer refuse d'être armé, la coupure part tout de suite (le
- * côté sûr). */
+/* XDETECT absence is a rising edge. Arm only the first removal debounce while present; if the
+ * timer cannot be armed, expire as absent and cut immediately. */
 static void IRAM_ATTR detect_isr(void *arg)
 {
     uint64_t t = (uint64_t)esp_timer_get_time();
@@ -295,8 +218,7 @@ static void IRAM_ATTR detect_isr(void *arg)
 
 #define FAULT_PIN(rail) ((uint32_t)((rail) == BSK_RAIL_LOGIC ? PIN_FAULT_LOGIC : PIN_FAULT_MOTOR))
 
-/* Les deux accès de fault_settle à la broche d'un FAULT, des registres seulement (gpio_ll, en ligne) : son niveau
- * (true : FAULT# à 0) ; son statut d'interruption, posé par un front depuis son dernier effacement, effacé s'il l'est. */
+/* IRAM-safe fault_settle accessors: active-low level and consume-on-read interrupt status. */
 static bool IRAM_ATTR fault_low(bsk_rail_t rail) { return gpio_ll_get_level(&GPIO, FAULT_PIN(rail)) == 0; }
 
 static bool IRAM_ATTR fault_again(bsk_rail_t rail)
@@ -308,10 +230,8 @@ static bool IRAM_ATTR fault_again(bsk_rail_t rail)
     return true;
 }
 
-/* Un front de FAULT# (les deux sens, arg : le rail) : le niveau relu tant qu'un front arrive pendant la prise
- * (fault_settle, en tête de ce fichier), ce qu'il dit depuis le dernier connu (fault_edge, qui compte), et l'état commandé
- * du rail, lus ensemble sous pres_mux ; puis la prise vers la tâche, par sa propre file, jamais par celle des fronts
- * (pleine : la prise n'est pas rapportée, le compte, lui, est fait). Rien n'est coupé ni décidé ici. */
+/* Count before enqueueing: a full fault queue loses the report, not the activation count.
+ * Capture the commanded rail state under the same lock as fault history. */
 static void IRAM_ATTR fault_isr(void *arg)
 {
     bsk_rail_t rail = (bsk_rail_t)(uintptr_t)arg;
@@ -326,7 +246,6 @@ static void IRAM_ATTR fault_isr(void *arg)
     if (hp) portYIELD_FROM_ISR();
 }
 
-/* Le verrou levé ? Sans rien toucher. */
 static bool lock_open(void)
 {
     bool open;
@@ -336,7 +255,7 @@ static bool lock_open(void)
     return open;
 }
 
-/* Après une commande passée par le pilote : le verrou encore levé ? Sinon, la coupure rejouée. */
+/* Recheck after a driver call; cut again if removal raced with configuration. */
 static bool lock_held(void)
 {
     bool open;
@@ -347,10 +266,10 @@ static bool lock_held(void)
     return open;
 }
 
-/* ─────────────────────────── la tâche de PHY ─────────────────────────── */
 
-/* La file pleine (personne ne lit assez vite) : on perd le plus ancien, compté (evq_drop de DEBUG). Le seul
- * producteur est cette tâche : la place libérée est la sienne. */
+/* The PHY task is the sole producer after startup; initial fault sampling runs before task
+ * creation. Evicting the oldest item therefore reserves a slot without another producer taking
+ * it. */
 static void push(const bsk_phy_event_t *e)
 {
     if (xQueueSend(ev_q, e, 0) != pdTRUE) {
@@ -360,13 +279,11 @@ static void push(const bsk_phy_event_t *e)
     }
 }
 
-/* La fenêtre d'écoute, lue au début de chaque jugement : true, ouverte. Une génération changée depuis le dernier
- * jugement vide la réception sans rien rapporter (rx_clear) : ce qu'elle tenait a été reçu dans une fenêtre fermée depuis.
- * La règle de la PHY simulée (sim/phy_sim.c), qui juge chaque octet à son instant. Ici, un jugement n'est pas coupé en deux
- * par une commande de la SESSION : sa tâche, celle d'app_main, a la priorité 1 (ESP_TASK_MAIN_PRIO), celle-ci 12, sur un
- * seul cœur, et un jugement n'attend rien (uart_read_bytes et la file des événements sans attente). Seule la coupure du
- * verrou, en interruption, peut tomber entre la lecture de la fenêtre et la file : l'événement jugé alors est poussé
- * après elle, fait d'octets reçus lignes pilotées, comme un événement déjà dans la file. */
+/* A changed RX generation invalidates buffered bytes without reporting errors from a closed
+ * window.
+ * On this single-core target, the priority-12 PHY task cannot be preempted by priority-1 SESSION
+ * during a nonblocking receive judgement. The removal ISR can still cut between the window check
+ * and enqueueing; such an event is treated like a pre-cut event already queued. */
 static bool heard(void)
 {
     uint32_t g = rx_gen;
@@ -377,7 +294,6 @@ static bool heard(void)
     return (g & 1u) != 0;
 }
 
-/* Ce que le flux a à rendre, jugé maintenant, fenêtre d'écoute ouverte. */
 static void drain(void)
 {
     bsk_phy_event_t e = {.kind = BSK_PHY_FRAME};
@@ -385,12 +301,9 @@ static void drain(void)
     while (rx_next(&rx, (uint64_t)esp_timer_get_time(), &e)) push(&e);
 }
 
-/* Une E_BUS. flush, une erreur du pilote UART (débordement du FIFO ou du tampon, erreur de trame, de parité, break) :
- * le flux est vidé, des octets lui manquent, sa suite est jugée comme tout octet reçu, et l'erreur porte ceux qu'il
- * n'avait pas encore rapportés (rendus par le pilote, pris par aucune trame : rx_flush) — les octets écartés en attente
- * de leur E_FRAMING, qui n'en aura pas, puis ceux qui attendaient leur jugement. Aucun autre n'est disponible : ceux que
- * uart_flush_input jette ne sont pas lus, et le pilote ne rend pas ceux qu'il a perdus. Sinon, un front de LENS_CS ou de
- * VD perdu (file des interruptions pleine) : le flux n'est pas touché, aucun octet. */
+/* UART errors flush undecided bytes into the E_BUS raw report: pending framing junk first, then
+ * buffered input. Bytes discarded inside the UART driver are unavailable. A lost GPIO/VD queue
+ * record instead reports E_BUS without discarding the receive stream. */
 static void bus_error(bool flush)
 {
     bsk_phy_event_t e = {.kind = BSK_PHY_ERROR, .t_us = (uint64_t)esp_timer_get_time()};
@@ -399,8 +312,8 @@ static void bus_error(bool flush)
     push(&e);
 }
 
-/* Fenêtre d'écoute fermée, rien n'est lu ni rapporté : ce que le pilote tient est jeté (RXD détachée, rien n'y entre
- * plus ; ce qui y était avant est d'une fenêtre fermée). */
+/* Discard driver input while the receive window is closed: those bytes belong to an invalidated
+ * window and must not generate protocol errors. */
 static void on_uart(const uart_event_t *u)
 {
     if (!heard()) {
@@ -408,7 +321,8 @@ static void on_uart(const uart_event_t *u)
         return;
     }
     switch (u->type) {
-    case UART_DATA: {                          /* lu dans la place libre, jamais nulle après drain, jugé à sa lecture */
+    /* drain() frees space before another read; never overwrite undecided bytes. */
+    case UART_DATA: {
         size_t n = u->size;
         while (n) {
             size_t room = RX_CAP - rx.n;
@@ -430,12 +344,11 @@ static void on_uart(const uart_event_t *u)
     case UART_BREAK:
         bus_error(true);
         break;
-    default:                                   /* émission (UART_DATA_BREAK), rien d'autre n'est armé */
+    default:
         break;
     }
 }
 
-/* Le ou les changements d'une prise d'un FAULT, au même instant (fault_events, phy_common.c). */
 static void on_fault(const fault_raw_t *r)
 {
     bsk_phy_event_t e[2];
@@ -458,10 +371,9 @@ static void on_raw(const raw_t *r)
     push(&e);
 }
 
-/* Abonnée au chien de garde (ticket #528, sdkconfig.defaults), nourri à chaque tour : sa seule attente est la file des
- * événements, bornée à POLL_MS, et rien d'autre n'y attend (le pilote UART est lu sans attente). Figée, elle ne rendrait
- * plus ni trame, ni front, ni insertion : la SESSION verrait un objectif muet, perdu, sans que rien ne redémarre ; le
- * chien de garde redémarre la carte. Un flux de bruit qui l'occupe la ralentit sans la figer : elle le nourrit encore. */
+/* Watch PHY because a frozen receiver looks like a silent lens to SESSION. The bounded queue
+ * wait and nonblocking UART reads let each iteration feed the watchdog; this detects stalls, not
+ * excessive traffic latency. */
 static void phy_task(void *arg)
 {
     (void)arg;
@@ -482,12 +394,14 @@ static void phy_task(void *arg)
             if (xQueueReceive(fault_q, &r, 0) == pdTRUE) on_fault(&r);
         }
         lost = raw_lost;
-        if (lost != raw_seen) {                /* des fronts perdus depuis le relevé : LENS_CS publiée peut être fausse */
+        /* Published LENS_CS may be stale after a lost edge. */
+        if (lost != raw_seen) {
             raw_seen = lost;
             bus_error(false);
         }
-        drain();                               /* un début de trame périmé */
-        {                                      /* l'insertion ; tenue dans pres, rendue par bsk_phy_poll */
+        /* Check receive expiry even when no new UART data arrives. */
+        drain();
+        {
             bool present = gpio_get_level(PIN_LENS_DETECT) == 0;
             uint64_t t = (uint64_t)esp_timer_get_time();
             portENTER_CRITICAL(&pres_mux);
@@ -497,48 +411,25 @@ static void phy_task(void *arg)
     }
 }
 
-/* ─────────────────────────── bsk_phy.h ─────────────────────────── */
 
-/* BODY_CS levée, garde, les octets, attente de fin d'émission, garde, BODY_CS rabaissée.
- * L'attente de fin d'émission (uart_wait_tx_done, 100 ms au plus) bloque l'appelant, la tâche de SESSION : sa durée la
- * plus longue et ses échéances atteintes sont relevées pour DEBUG (tx_wait_us, tx_timeout), deux lectures de
- * l'horloge, rien d'autre. tx_wait_us est la durée de cet appel seul, du retour d'uart_write_bytes au retour
- * d'uart_wait_tx_done (l'envoi des octets sur le fil, ce qui préempte la SESSION pendant ce temps) : ni les deux gardes
- * de BODY_CS, ni la copie dans le tampon du pilote (uart_write_bytes), ni une trame refusée sans rien écrire n'y
- * comptent. tx_timeout compte les attentes qui rendent ESP_ERR_TIMEOUT, et les trames refusées sans rien écrire (la
- * relecture du repos ratée, ci-dessous) ; une attente en autre erreur rend E_BUS sans être comptée.
- * L'échéance d'ensemble : une émission bloque la tâche de SESSION au plus 100 ms, les deux gardes et la copie dans le
- * tampon du pilote, uart_write_bytes compris. Démontré en lecture, d'après les sources d'ESP-IDF 5.3.2
- * (esp_driver_uart/src/uart.c) ; non vérifié sur la carte :
- *   - uart_write_bytes (uart_tx_all) n'attend, sans échéance (portMAX_DELAY), qu'en deux points : tx_mux, puis la place
- *     dans le tampon d'émission (xRingbufferSend, l'événement puis les données, un anneau RINGBUF_TYPE_NOSPLIT de
- *     UART_TX_BUF octets). Le pilote n'émet pas d'autre façon : le contrôle de flux est coupé (bsk_phy_init), et les
- *     octets ne dépendent que de l'horloge de l'UART ;
- *   - tx_mux n'est pris que par les fonctions d'émission du pilote, uart_write_bytes et uart_wait_tx_done ici, qui le
- *     rendent avant de rendre la main ; seule bsk_phy_send les appelle, sur la tâche de SESSION seule : il est toujours
- *     libre quand elle le demande ;
- *   - le tampon n'est jamais plein : aucune trame n'est écrite sans que l'émission d'avant ait été vue finie, l'UART au
- *     repos (uart_wait_tx_done rend ESP_OK sur uart_hal_is_tx_idle, ou sur le TX_DONE de son interruption). Après une
- *     attente échue ou en erreur (tx_late), la trame suivante relit le repos sans attendre (0 tic) ; pas au repos, elle
- *     n'écrit rien, rend E_BUS et compte une échéance (tx_timeout) : une émission ratée, comme une attente échue. Au
- *     moment d'écrire, le tampon ne tient donc que des octets que l'interruption du pilote (en IRAM,
- *     CONFIG_UART_ISR_IN_IRAM) n'a pas encore passés au FIFO quand l'UART s'est vu au repos, au plus quelques trames,
- *     qu'elle passera sans la tâche de SESSION : une trame y prend deux éléments,
- *     l'événement et ses données (au plus BSK_FRAME_MAX octets, sous la moitié de la taille d'élément la plus grande),
- *     chacun avec 8 octets d'en-tête, moins de 300 octets ; UART_TX_BUF en tient quatre.
- * Rien ne change sur le fil ni dans la durée d'une émission qui aboutit : la relecture du repos ne se fait qu'après une
- * attente ratée.
- * Pas d'attente que LENS_CS retombe avant d'émettre : quand émettre est la décision de TRANSACTION, propriétaire du bus,
- * qui voit LENS_CS en événement. Pas de mutex d'émission, ni de paire 0x03/0x04 sous un même numéro de séquence : un
- * seul émetteur, et la séquence est un champ de la trame, posé au-dessus. */
+/* SESSION is the sole transmitter, through bench_core. After a failed completion wait, require
+ * an idle recheck before writing again so buffered frames cannot accumulate; a frame refused there
+ * writes nothing and counts in tx_timeout.
+ * The failure says what was written (bsk_phy.h): E_BUS, nothing (the previous frame not yet gone,
+ * or uart_write_bytes took nothing); E_BUS_WRITTEN, bytes handed to the driver but the write was
+ * partial or its completion wait timed out or failed: the driver ISR still moves them to the FIFO,
+ * so the frame may reach the lens. A partly written frame counts as written: its start may have left.
+ * The 100 ms argument bounds only uart_wait_tx_done, as measured by tx_wait_us. uart_write_bytes
+ * has unbounded internal waits in ESP-IDF 5.3.2; this path relies on disabled flow control, an
+ * IRAM ISR and enough ring space for one framed write plus driver metadata. */
 bsk_err_t bsk_phy_send(const bsk_frame_t *f)
 {
     uint8_t b[BSK_FRAME_MAX];
-    size_t n = fr_encode(f->cls, f->seq, f->msg, f->len, b, sizeof b);
+    size_t n = fr_encode(f->cls, f->seq, f->msg, f->len, b);
     int w;
     esp_err_t e;
     int64_t t0, dt;
-    if (tx_late && uart_wait_tx_done(LENS_UART, 0) != ESP_OK) {   /* la trame d'avant pas encore partie : rien n'est écrit */
+    if (tx_late && uart_wait_tx_done(LENS_UART, 0) != ESP_OK) {
         tx_timeout++;
         return E_BUS;
     }
@@ -549,32 +440,29 @@ bsk_err_t bsk_phy_send(const bsk_frame_t *f)
     t0 = esp_timer_get_time();
     e = uart_wait_tx_done(LENS_UART, pdMS_TO_TICKS(100));
     dt = esp_timer_get_time() - t0;
-    if (dt > (int64_t)tx_wait_us) tx_wait_us = (uint32_t)dt;   /* 100 ms et une préemption : loin de 2^32 µs */
+    if (dt > (int64_t)tx_wait_us) tx_wait_us = (uint32_t)dt;
     if (e == ESP_ERR_TIMEOUT) tx_timeout++;
     tx_late = e != ESP_OK;
     esp_rom_delay_us(CS_GUARD_US);
     gpio_set_level(PIN_BODY_CS, 0);
-    return w == (int)n && e == ESP_OK ? E_OK : E_BUS;
+    if (w == (int)n && e == ESP_OK) return E_OK;
+    return w > 0 ? E_BUS_WRITTEN : E_BUS;
 }
 
 void bsk_phy_body_cs(bool high) { gpio_set_level(PIN_BODY_CS, high ? 1 : 0); }
 
-/* La broche elle-même, pas l'état de la tâche de PHY, qui publie ses fronts. */
 bool bsk_phy_lens_cs(void) { return gpio_get_level(PIN_LENS_CS) != 0; }
 
-/* Le repos d'une ligne émise : haute impédance, tirée bas, au démarrage comme à l'arrêt. Sur la carte cible, les rails
- * de l'objectif sont commutés, et une ligne haute vers un objectif non alimenté l'alimenterait par ses diodes de
- * protection. Sur le proto, aux rails non commutés, c'est sans conséquence : le 135 jette tout octet reçu BODY_CS
- * basse, et une VD basse ne produit aucun front. gpio_set_direction en entrée coupe la
- * sortie et détache de la broche tout signal de périphérique, UART ou LEDC (gpio_output_disable ->
- * gpio_ll_output_disable, ESP-IDF 5.3.2). Le tirage d'abord : la broche ne flotte pas entre les deux. */
+/* Apply the pull-down before disabling the output so the line does not float during handoff.
+ * Undriven low lines avoid back-powering an unpowered lens through its protection diodes.
+ * ESP-IDF's input-direction change disables the peripheral output driver. */
 static void rest(gpio_num_t pin)
 {
     gpio_set_pull_mode(pin, GPIO_PULLDOWN_ONLY);
     gpio_set_direction(pin, GPIO_MODE_INPUT);
 }
 
-/* L'interruption d'abord : la retombée vers le repos n'est pas un front de VD. */
+/* Disable the interrupt first: returning VD to idle is not a clock edge. */
 static void vd_stop(void)
 {
     gpio_intr_disable(PIN_BODY_VD);
@@ -582,10 +470,9 @@ static void vd_stop(void)
     rest(PIN_BODY_VD);
 }
 
-/* LEDC 13 bits, une impulsion basse de VD_LOW_US en tête de période ; la broche relue pour l'interruption du front
- * descendant, qui date chaque VD. La SESSION ne demande que VD_HZ ou 0, et la configuration du LEDC est constante : un
- * refus du LEDC ne peut être qu'un bug, et il arrête la carte (MUST : DEBUG dira reset=panic) au lieu de laisser la VD
- * arrêtée en silence (ticket #528, audit M2). */
+/* SESSION uses VD_HZ or zero. Treat LEDC configuration failure as fatal rather than silently
+ * running a session with no VD. A GPIO falling-edge interrupt timestamps the actual output
+ * pulse. */
 bool bsk_phy_vd(uint16_t hz)
 {
     uint32_t period_us, low_ticks;
@@ -610,11 +497,12 @@ bool bsk_phy_vd(uint16_t hz)
     if (!lock_open()) return false;
     MUST(ledc_timer_config(&t) == ESP_OK);
     period_us = 1000000u / hz;
-    low_ticks = (VD_LOW_US * 8192u + period_us / 2) / period_us;   /* 29 pas à 60 Hz (VD_HZ), seule cadence */
-    c.duty = 8192u - low_ticks;                                     /* durée à l'état haut */
-    c.hpoint = (int)low_ticks;                                      /* l'impulsion basse en tête de période */
+    low_ticks = (VD_LOW_US * (1u << VD_RES) + period_us / 2) / period_us;   /* 29 steps at 60 Hz (VD_HZ). */
+    c.duty = (1u << VD_RES) - low_ticks;
+    /* Place the low pulse at the start of the period. */
+    c.hpoint = (int)low_ticks;
     MUST(ledc_channel_config(&c) == ESP_OK);
-    /* relire notre propre sortie pour dater chaque front, sans toucher au routage de sortie (LEDC) */
+    /* Read back the output for edge timestamps without replacing LEDC routing. */
     gpio_ll_input_enable(&GPIO, PIN_BODY_VD);
     gpio_set_intr_type(PIN_BODY_VD, GPIO_INTR_NEGEDGE);
     gpio_intr_enable(PIN_BODY_VD);
@@ -632,25 +520,14 @@ void bsk_phy_stats(bsk_phy_stats_t *st)
     portEXIT_CRITICAL(&pres_mux);
 }
 
-/* L'événement retiré de la file et pas encore rendu, à la tâche de SESSION seule (bsk_phy_poll) : push ne le voit pas. */
 static bsk_phy_event_t held;
 static bool held_ok;
 
-/* La présence tenue d'abord, si elle précède l'événement retenu ; sinon l'événement, rendu tel qu'il a été comparé.
- * Pourquoi l'événement est retiré avant d'être comparé, et non regardé en tête de file puis retiré (le défaut O14 de
- * l'audit, ce que faisait ce code) : file pleine, push, sur la tâche de PHY (priorité 12, qui préempte la SESSION,
- * priorité 1), jette la tête pour faire place au nouveau ; entre le regard et le retrait, l'événement retiré n'était plus
- * celui qui avait été comparé, et un événement plus récent qu'une retombée pouvait être rendu avant elle. Ici :
- *   - l'événement comparé est `held`, une copie hors de la file que seule cette fonction touche : celui qui est rendu
- *     est celui qui a été comparé, quoi que push fasse de la file pendant ce temps. Comparé à une présence plus ancienne,
- *     il est gardé pour l'appel suivant, où il est comparé de nouveau ;
- *   - un événement rendu `e` est plus ancien que toute retombée pas encore rendue : pres_next, sous pres_mux, n'en tenait
- *     aucune datée au plus de e.t_us ; une retombée posée ensuite l'est par une interruption (detect_isr, drop_expire)
- *     qui lit son instant en entrant, et une interruption qui a commencé finit avant que la SESSION ne reprenne (un seul
- *     cœur) : elle a commencé après la section critique, donc après la création de `e`, qui date son instant ;
- *   - rien n'est perdu de plus : push compte dans evq_drop chaque événement qu'il jette de la file pleine, comme avant ;
- *     `held` n'est plus dans la file, et ne peut pas être jeté. La présence ne passe pas par la file (pres_next) ;
- *   - rien n'attend : la file est lue sans attente, et pres_mux n'entoure que pres_next, sans appel à FreeRTOS. */
+/* Dequeue before comparing with retained presence: push() can evict a full queue's head between
+ * a peek and a later dequeue. held is consumer-owned, so the delivered event is the one
+ * compared; earlier presence leaves it for the next call.
+ * pres_next runs under pres_mux. On this single-core target, a running ISR finishes before
+ * SESSION resumes, so the comparison includes its captured removal. */
 bool bsk_phy_poll(bsk_phy_event_t *ev)
 {
     bool got;
@@ -677,8 +554,8 @@ bool bsk_phy_rail(bsk_rail_t rail, bool on)
     return ok;
 }
 
-/* Après le routage des lignes : le verrou encore levé, la fenêtre d'écoute ouverte (déjà ouverte, la reprise, elle le
- * reste) ; sinon, la coupure rejouée. */
+/* Open RX only after routing succeeds and the interlock is rechecked. Reopening an already open
+ * window must preserve its generation during recovery. */
 static bool lines_held(void)
 {
     bool open;
@@ -690,9 +567,8 @@ static bool lines_held(void)
     return open;
 }
 
-/* Pilotées : TXD rattachée à l'UART (uart_set_pin la pose haute avant de la router), RXD aussi (tirée haut, rxd_rest),
- * BODY_CS basse avant que sa sortie ne soit ouverte, puis la fenêtre d'écoute ouverte. Relâchées : la fenêtre fermée et
- * RXD au repos d'abord, puis TXD et BODY_CS. La VD n'est pas touchée : bsk_phy_vd la démarre. */
+/* Close RX before releasing outputs; bytes from a disabled window must not reach the next
+ * session. VD has its own lifecycle. */
 bool bsk_phy_lines(bool drive)
 {
     if (!drive) {
@@ -711,23 +587,11 @@ bool bsk_phy_lines(bool drive)
     return lines_held();
 }
 
-/* Les EN mis en sortie sans jamais sortir ni être tirés vers « allumé » (ticket #574) : du reset jusqu'à la demande
- * de la SESSION (bsk_phy_rail), aucune écriture de ce firmware ne va vers « allumé ». Pourquoi c'est vrai :
- *   - au reset, la sortie de GPIO7 et GPIO8 du C3 est coupée (DS C3, table 2-1) : R1 et R4 tiennent les /EN hauts,
- *     rails coupés. Ouvrir une sortie sort ce que contient le registre de sortie du GPIO, que rien ici n'a écrit : sur
- *     le C3, 0 est « allumé ». D'où le niveau écrit avant que la sortie ne soit ouverte ;
- *   - gpio_config (ESP-IDF 5.3.2, lu dans ses sources) ouvre la sortie, pose les tirages, puis seulement choisit la
- *     fonction GPIO de la broche, et n'écrit jamais le niveau. D'où trois temps : gpio_config en mode DISABLE (la
- *     sortie fermée, le tirage vers « coupé », la fonction GPIO) ; le niveau « coupé » écrit, sortie toujours fermée ;
- *     la sortie ouverte (gpio_set_direction : l'entrée et le drain ouvert fermés, la sortie ouverte, rien d'autre).
- *     Ouverte, la broche sort le niveau déjà écrit ;
- *   - le tirage vers « coupé » (haut sur le C3) va dans le sens de R1 et R4 : il ne les combat pas ;
- *   - avant bsk_phy_init, rien ne touche les EN : le bootloader et le démarrage d'ESP-IDF 5.3.2 ne nomment ni GPIO7 ni
- *     GPIO8 du C3 (lu dans leurs sources ; le bootloader ne configure de broches que pour une console UART ou les
- *     options BOOTLOADER_FACTORY_RESET et BOOTLOADER_APP_TEST, aucune posée), et rien n'est appelé avant bsk_phy_init
- *     dans app_main (main/main.c). Non vérifié sur la carte.
- * Ce que la puce fait seule à la mise sous tension n'en relève pas : le créneau bas de 5 ns de GPIO7 (MTDO) est du
- * silicium, avant tout code, et l'humain l'a jugé sans effet. */
+/* Avoid an active-low EN glitch: set off-level pulls with output disabled, preload EN_OFF, then
+ * enable output. gpio_config does not preload the level itself. After a chip reset the board's
+ * R1/R4 pull-ups hold these rails off. A CPU-only reset (panic, task watchdog) does not touch
+ * these pins: their outputs, and so the rails, keep their state until this function runs. No
+ * earlier code may repurpose their pins. */
 static void en_init(void)
 {
     const gpio_config_t en = {
@@ -743,11 +607,11 @@ static void en_init(void)
     ESP_ERROR_CHECK(gpio_set_direction(PIN_EN_MOTOR, GPIO_MODE_OUTPUT));
 }
 
-/* Un FAULT armé : son niveau lu d'abord, puis son interruption sur les deux fronts. Actif, c'est une activation, rail
- * coupé (rien ne l'a encore allumé), rapportée par la tâche de PHY, pas encore créée : seule productrice de la file des
- * événements, elle n'y entre pas en concurrence. Un front entre la lecture et l'armement, quelques microsecondes, rails
- * coupés, ne serait pas vu ; le prochain l'est, mais fault_edge le jugerait par rapport au niveau lu avant. Non vérifié
- * sur la carte. */
+/* Read the initial level before arming both edges. An already active fault is counted and
+ * published synchronously by on_fault before the PHY task is created, so event production does
+ * not race that task.
+ * An edge between the initial read and interrupt enable may be missed; the next observation is
+ * compared with that initial level. */
 static void fault_arm(bsk_rail_t rail, gpio_num_t pin)
 {
     if (gpio_get_level(pin) == 0) {
@@ -761,12 +625,12 @@ static void fault_arm(bsk_rail_t rail, gpio_num_t pin)
 
 void bsk_phy_init(void)
 {
-    const gpio_config_t lines = {   /* au repos (rest) : TXD et RXD ne sont pas routées, VD arrêtée */
+    const gpio_config_t lines = {
         .pin_bit_mask = (1ULL << PIN_LENS_TXD) | (1ULL << PIN_LENS_RXD) | (1ULL << PIN_BODY_CS) | (1ULL << PIN_BODY_VD),
         .mode = GPIO_MODE_INPUT,
         .pull_down_en = GPIO_PULLDOWN_ENABLE,
     };
-    const gpio_config_t detect = {   /* la retombée (front montant, tirage haut) par interruption */
+    const gpio_config_t detect = {
         .pin_bit_mask = 1ULL << PIN_LENS_DETECT,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
@@ -778,10 +642,8 @@ void bsk_phy_init(void)
         .pull_down_en = GPIO_PULLDOWN_ENABLE,
         .intr_type = GPIO_INTR_ANYEDGE,
     };
-    /* Les FAULT# : entrées, jamais sorties, tirées haut comme R3 et R6 et comme après le reset (DS C3, table 2-1 : le
-     * tirage haut de GPIO9, celui de GPIO6 selon l'eFuse du JTAG) ; aucun tirage bas. GPIO9 est la broche de strapping
-     * du mode de démarrage : rien ici ne la tire vers 0. L'interruption est armée par fault_arm, après la lecture du
-     * niveau. */
+    /* FAULT pins remain inputs with pull-ups, matching R3/R6. In particular GPIO9 is a boot
+     * strap and must not be driven low here. fault_arm samples before enabling interrupts. */
     const gpio_config_t faults = {
         .pin_bit_mask = (1ULL << PIN_FAULT_MOTOR) | (1ULL << PIN_FAULT_LOGIC),
         .mode = GPIO_MODE_INPUT,
@@ -798,7 +660,6 @@ void bsk_phy_init(void)
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    /* rien n'est émis : lignes au repos, rails coupés */
     ESP_ERROR_CHECK(gpio_config(&lines));
     en_init();
     ESP_ERROR_CHECK(gpio_config(&detect));
@@ -813,12 +674,12 @@ void bsk_phy_init(void)
     MUST(xQueueAddToSet(fault_q, set) == pdPASS);
 
     ESP_ERROR_CHECK(uart_param_config(LENS_UART, &ucfg));
-    /* ESP_INTR_FLAG_IRAM, avec CONFIG_UART_ISR_IN_IRAM (sdkconfig.defaults) : l'ISR de l'UART vide le FIFO de
-     * réception pendant une écriture de la marque en NVS, cache de la flash coupé (ticket #528, audit M3) */
+    /* Keep the UART ISR in IRAM so RX FIFO servicing continues while NVS writes disable the
+     * flash cache; requires CONFIG_UART_ISR_IN_IRAM. */
     ESP_ERROR_CHECK(uart_driver_install(LENS_UART, UART_RX_BUF, UART_TX_BUF, UART_EV_LEN, &uart_q, ESP_INTR_FLAG_IRAM));
-    MUST(xQueueAddToSet(uart_q, set) == pdPASS);   /* vide : les broches ne sont pas routées */
-    /* TXD et RXD au repos jusqu'à bsk_phy_lines(true) : l'entrée de l'UART sur le 1 constant, la fenêtre d'écoute fermée
-     * (rx_gen à zéro) */
+    MUST(xQueueAddToSet(uart_q, set) == pdPASS);
+    /* Keep RX disconnected until bsk_phy_lines(true); a closed software window alone would not
+     * remove the physical UART pull-up. */
     portENTER_CRITICAL(&pres_mux);
     rxd_rest();
     portEXIT_CRITICAL(&pres_mux);
@@ -826,10 +687,9 @@ void bsk_phy_init(void)
     ESP_ERROR_CHECK(uart_set_rx_timeout(LENS_UART, 2));
 
     lens_cs = gpio_get_level(PIN_LENS_CS) != 0;
-    /* Avant l'interruption qui l'arme. ESP_TIMER_ISR exige CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD
-     * (sdkconfig.defaults). Pourquoi un esp_timer : son interruption est allouée avec ESP_INTR_FLAG_IRAM et, l'option
-     * posée, son traitement des rappels en interruption est en IRAM, comme esp_timer_start_once (lu dans les sources
-     * d'ESP-IDF 5.3.2, non vérifié sur la carte). Il compte le temps réel, ni en VD ni en tick FreeRTOS. */
+    /* Create the removal timer before enabling the ISR that arms it. ESP_TIMER_ISR and its SDK
+     * configuration keep debounce independent of task scheduling and callable while flash cache
+     * is disabled. */
     {
         const esp_timer_create_args_t drop = {
             .callback = drop_expire,
@@ -838,18 +698,14 @@ void bsk_phy_init(void)
         };
         ESP_ERROR_CHECK(esp_timer_create(&drop, &drop_timer));
     }
-    /* ESP_INTR_FLAG_IRAM : les interruptions tournent en IRAM, cache de la flash coupé compris (une écriture de la
-     * marque en NVS) ; un front n'est pas perdu pendant une écriture en flash */
+    /* GPIO handlers must remain callable during NVS cache stalls. */
     ESP_ERROR_CHECK(gpio_install_isr_service(ESP_INTR_FLAG_IRAM));
     ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_LENS_CS, cs_isr, NULL));
     ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BODY_VD, vd_isr, NULL));
-    /* le verrou est posé (pres à zéro, « absent ») avant que l'interruption ne soit armée ; une insertion se confirme
-     * par la tâche, 300 ms après */
     ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_LENS_DETECT, detect_isr, NULL));
     fault_arm(BSK_RAIL_MOTOR, PIN_FAULT_MOTOR);
     fault_arm(BSK_RAIL_LOGIC, PIN_FAULT_LOGIC);
 
-    /* le cœur 0, comme toutes les tâches (décision de l'humain) : la carte v1.0 est un ESP32-C3, à un seul cœur (le
-     * cœur 0). */
-    MUST(xTaskCreatePinnedToCore(phy_task, "phy", 4096, NULL, 12, NULL, 0) == pdPASS);
+    /* Core 0, like every task of the firmware; the C3 has a single core. */
+    MUST(xTaskCreatePinnedToCore(phy_task, BSK_PHY_TASK, 4096, NULL, 12, NULL, 0) == pdPASS);
 }

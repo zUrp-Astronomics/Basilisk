@@ -1,8 +1,7 @@
-/* SOURCE: spec de l'atelier § 3.3 (la boucle cadencée) ; traces full:67-68
- * AUTHOR: engineer
- * DATE: 2026-09-26
- * STATUS: actif — lié à test_lens135, replay et test_phy (sim/test/programmes.sh), la PHY simulée sans SESSION
- * Le banc commun du rejeu et des tests de pannes (voir bench.h). */
+/* The bench shared by the replay and the fault tests (contract in bench.h): it plays the board over the simulated PHY,
+ * without SESSION. Linked into test_lens135, replay and test_phy (sim/test/programs.sh).
+ *
+ * `full:<line>` cites a line of 4_Firmware/traces/sy135-2026-09-20-full.txt, frozen captured data. */
 #include "bench.h"
 
 #include <string.h>
@@ -11,7 +10,7 @@
 
 bench_t g_bench;
 
-/* full:67 (0x03, sans le « 2F 5F 5F » qui le suit) et full:68 (0x04) : la paire tracée */
+/* full:67 (0x03, without the "2F 5F 5F" that follows it) and full:68 (0x04): the traced pair */
 static const uint8_t LOOP_03[] = {0x03, 0xC2, 0x2E, 0x00, 0xB2, 0x11, 0xB2, 0x11, 0x1C, 0x00, 0x00,
                                   0x06, 0x00, 0x00, 0x02, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00};
 static const uint8_t LOOP_04[] = {0x04, 0x00, 0x00, 0x19, 0x83, 0x00, 0x00, 0x3D, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
@@ -27,7 +26,7 @@ void bench_loop_msgs(const uint8_t *m03, size_t n03, const uint8_t *m04, size_t 
 void bench_init(lens_sim_t lens, uint64_t t0)
 {
     memset(&g_bench, 0, sizeof g_bench);
-    lens_sim_advance(lens, t0);      /* hors tension : l'horloge avance, rien d'autre */
+    lens_sim_advance(lens, t0);      /* unpowered: the clock advances, nothing else */
     phy_sim_init(lens, t0);
     bench_loop_msgs(LOOP_03, sizeof LOOP_03, LOOP_04, sizeof LOOP_04);
 }
@@ -68,7 +67,7 @@ void bench_run(uint64_t t)
         phy_sim_run(tn);
         while (bsk_phy_poll(&e)) {
             if (e.kind == BSK_PHY_VD) {
-                if (g_bench.loop) {    /* la paire porte une seule séquence (full:67-68) */
+                if (g_bench.loop) {    /* the pair carries a single sequence (full:67-68) */
                     uint8_t s = g_bench.seq++;
                     g_bench.seq = s;
                     if (g_bench.n03) bench_send(1, g_bench.m03, g_bench.n03);

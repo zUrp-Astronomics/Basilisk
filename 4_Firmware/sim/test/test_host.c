@@ -1,30 +1,26 @@
-/* SOURCE: spec § 4.5 (atelier), la table de traduction ; PROTOCOL.md pour la forme ; pour Moonlite, spec § 4.5.4
- * AUTHOR: engineer
- * DATE: 2026-09-27
- * STATUS: actif — joué par 4_Firmware/run.sh (job `firmware`), arguments : la page de banc, puis le CMakeLists.txt du firmware
+/* Tests of the HOST layer, the USB line of 7_Docs/PROTOCOL.md (§ 1 the rules, § 2 the letters, § 3 the lab lines,
+ * § 4 Moonlite, § 5 `t`): the real translation, components/host/host.c, and the real journal against a scripted
+ * session, each line followed through to what it deposits and what it returns, in every state. Run by
+ * 4_Firmware/run.sh (CI job `firmware`), with two arguments: the bench page, then the firmware's CMakeLists.txt.
+ * The page's patterns (expectFor) and the lines it sends are read from the bench page, not copied: t_page plays those
+ * lines and applies the patterns to every reply.
  *
- * La couche HOTE (la vraie traduction, components/host/host.c, et le vrai journal) contre une session scriptée :
- * chaque ligne suivie jusqu'à ce qu'elle dépose et à ce qu'elle rend, dans chaque état. Les motifs de la page
- * (expectFor) sont lus dans la page de banc (premier argument), pas recopiés : t_page les applique à chaque réponse.
- *
- * Ce fichier implémente bsk_session_status, bsk_session_command et bsk_session_ack, et ce que `DEBUG` lit : le compteur de
- * refus de bench_core (bsk_bench_refused, la valeur que le test pose : REFUSED), les compteurs du temps réel
- * (bsk_session_debug, ceux que le test pose : DBG) et les marges de pile des tâches (bsk_host_stacks, celles que le test
- * pose : STACKS), et la mesure du capteur de la carte (bsk_sensor_read, celle que le test pose : SENSOR) ; il donne à
- * bsk_host_init l'horloge de la carte que lit `x` (celle que le test pose : CLOCK). L'instantané est
- * celui que le
- * test pose (ST) ; une commande déposée est notée (CMDS) et reçoit l'accusé que le test a prévu (RULE, comme la
- * session : ACK_ACCEPTED, et ACK_COMPLETED tout de suite pour ce qui finit dans l'appel) ; les accusés finaux
- * et les changements d'état d'une session qui avance sont posés par le test (push, ST), puis lus par
+ * This file implements bsk_session_status, bsk_session_command and bsk_session_ack, and what `DEBUG` reads: the
+ * bench_core refusal counter (bsk_bench_refused, the value the test sets: REFUSED), the real-time counters
+ * (bsk_session_debug, those the test sets: DBG), the task stack margins (bsk_host_stacks, those the test sets: STACKS),
+ * the heap (bsk_host_heap, the one the test sets: HEAP) and the board sensor's measurement (bsk_sensor_read, the one
+ * the test sets: SENSOR); it gives bsk_host_init the board clock that `x` reads (the one the test sets: CLOCK). The
+ * snapshot is the one the test sets (ST); a deposited command is recorded (CMDS) and receives the ack the test planned
+ * (RULE, like the session: ACK_ACCEPTED, and ACK_COMPLETED at once for what finishes within the call; UNSERVED: none);
+ * the final acks and the state changes of a session that progresses are set by the test (push, ST), then read by
  * bsk_host_observe. */
-#define _POSIX_C_SOURCE 200809L   /* alarm, la garde de durée */
+#define _POSIX_C_SOURCE 200809L   /* setitimer, the duration guard */
 
+#include <ctype.h>
 #include <regex.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "bsk_bench_core.h"
 #include "bsk_contract.h"
@@ -33,62 +29,51 @@
 #include "bsk_led.h"
 #include "bsk_sensor.h"
 #include "bsk_session.h"
+#include "../../components/host/lens_names.h"
 
 static int checks, fails;
 
-/* La garde de durée, en secondes : 10 ; la passe sous sanitizers de 4_Firmware/run.sh et les mutants en -O0
- * (sim/test/mutants.sh) la relèvent (-DGARDE_S). */
-#ifndef GARDE_S
-#define GARDE_S 10
-#endif
-#define TEXTE_(x) #x
-#define TEXTE(x) TEXTE_(x)
-
-static void too_long(int sig)
-{
-    static const char m[] = "  ECHEC : le programme ne termine pas en " TEXTE(GARDE_S) " s (boucle sans fin)\n";
-    (void)sig;
-    (void)!write(1, m, sizeof m - 1);
-    _exit(1);
-}
+#include "duration_guard.h"
 
 #define CHECK(c, ...)                                                   \
     do {                                                                \
         checks++;                                                       \
         if (!(c)) {                                                     \
             fails++;                                                    \
-            printf("  ECHEC %s:%d : ", __FILE__, __LINE__);             \
+            printf("  FAILURE %s:%d: ", __FILE__, __LINE__);             \
             printf(__VA_ARGS__);                                        \
             printf("\n");                                               \
         }                                                               \
     } while (0)
 
-/* ─────────────────────────── la session scriptée ─────────────────────────── */
+/* ─────────────────────────── the scripted session ─────────────────────────── */
 
 static bsk_status_t ST;
 static bsk_cmd_t CMDS[64];
 static size_t n_cmds;
-static size_t n_ring_set;   /* les CMD_RING_SET déposées, toutes, au-delà de CMDS aussi */
+static size_t n_ring_set;   /* every CMD_RING_SET deposited, beyond CMDS too */
 static bsk_ack_t Q[32];
 static size_t q_head, q_n;
 
-/* Ce que reçoit la prochaine commande : accept (et, pour ATTACH, DETACH, STOP, CLEAR_FAULT, ACK_COMPLETED
- * tout de suite, comme la session ; pour SET_MARK et CLEAR_MARK aussi, comme la session quand le magasin rend l'écriture
- * dans l'appel), ou le refus `why`. Remis à « accepter » après chaque dépôt. Acceptées, DETACH pose le maintien publié
- * (held) et ATTACH le lève, comme la session (session_detach, session_attach) ; l'état, lui, reste celui que le test
- * pose. */
+/* What the next command receives: accept (and, for ATTACH, DETACH, STOP, CLEAR_FAULT, ACK_COMPLETED at once, like
+ * the session; for SET_MARK and CLEAR_MARK too, like the session when the store returns the write within the call),
+ * or the refusal `why`. Reset to "accept" after each deposit. Once accepted, DETACH sets the published hold (held)
+ * and ATTACH lifts it, like the session (session_detach, session_attach); the state stays the one the test sets. */
 static bsk_err_t RULE;
-/* Accusés que la session ajoute pendant un dépôt, après le premier (l'accusé du goto que q arrête). */
+/* Acks the session adds during a deposit, after the first one (the ack of the goto that q stops). */
 static bsk_ack_t EXTRA[4];
 static size_t n_extra;
-/* La fin de la prochaine CMD_FOCUS_STOP acceptée, ACK_FAILED avec cette raison (le 0x1C pas émis) ; E_OK :
- * ACK_COMPLETED. Remise à E_OK après chaque dépôt. */
+/* The end of the next accepted CMD_FOCUS_STOP: ACK_FAILED with this reason (the 0x1C not sent); E_OK:
+ * ACK_COMPLETED. Reset to E_OK after each deposit. */
 static bsk_err_t STOP_END;
-/* La fin de la prochaine CMD_SET_MARK ou CMD_CLEAR_MARK acceptée : ACK_FAILED avec cette raison (l'écriture ratée) ;
- * E_OK : ACK_COMPLETED ; MARK_HOLD, aucune dans l'appel (l'écriture rendue plus tard, par le test). Remises après chaque
- * dépôt. */
+/* The end of the next accepted CMD_SET_MARK or CMD_CLEAR_MARK: ACK_FAILED with this reason (the failed write);
+ * E_OK: ACK_COMPLETED; MARK_HOLD: none within the call (the write returned later, by the test). Reset after each
+ * deposit. */
 static bsk_err_t MARK_END;
 static bool MARK_HOLD;
+/* The next command is recorded and receives no ack at all, like an op listed by malformed that the switch of
+ * bsk_session_command does not serve (components/session/cmd.c). Reset after each deposit. */
+static bool UNSERVED;
 
 static void push(uint32_t seq, bsk_ack_result_t r, bsk_err_t why)
 {
@@ -104,14 +89,18 @@ static bsk_session_debug_t DBG;
 void bsk_session_debug(bsk_session_debug_t *d) { *d = DBG; }
 static bsk_host_stacks_t STACKS;
 void bsk_host_stacks(bsk_host_stacks_t *s) { *s = STACKS; }
+static bsk_host_heap_t HEAP;
+void bsk_host_heap(bsk_host_heap_t *m) { *m = HEAP; }
 
-/* L'horloge de la carte donnée à bsk_host_init (le temps écoulé depuis son redémarrage, en µs), celle que le test pose :
- * CLOCK ; 0 à chaque fresh. */
+/* The board clock given to bsk_host_init (the time elapsed since its restart, in µs), the one the test sets:
+ * CLOCK; 0 at each fresh. */
 static uint64_t CLOCK;
 static uint64_t clock_us(void) { return CLOCK; }
+/* The USB link given to bsk_led_init: only the LED ceiling is read here, the LED is never evaluated. */
+static bool link_up(void) { return true; }
 
-/* La mesure du capteur de la carte, telle que bsk_sensor_read la rend (bsk_sensor.h) ; inconnue (NONE) à chaque fresh,
- * comme avant la première lecture. */
+/* The board sensor's measurement, as bsk_sensor_read returns it (bsk_sensor.h); unknown (NONE) at each fresh,
+ * as before the first reading. */
 static bsk_sensor_t SENSOR;
 void bsk_sensor_read(bsk_sensor_t *v) { *v = SENSOR; }
 
@@ -120,7 +109,8 @@ void bsk_session_command(const bsk_cmd_t *c)
     if (n_cmds < sizeof CMDS / sizeof CMDS[0]) CMDS[n_cmds] = *c;
     n_cmds++;
     n_ring_set += c->op == CMD_RING_SET;
-    if (RULE != E_OK) {
+    if (UNSERVED) {
+    } else if (RULE != E_OK) {
         push(c->seq, ACK_REJECTED, RULE);
     } else {
         push(c->seq, ACK_ACCEPTED, E_OK);
@@ -134,6 +124,7 @@ void bsk_session_command(const bsk_cmd_t *c)
                  c->op == CMD_SET_MARK || c->op == CMD_CLEAR_MARK)
             push(c->seq, ACK_COMPLETED, E_OK);
     }
+    UNSERVED = false;
     RULE = E_OK;
     STOP_END = E_OK;
     MARK_END = E_OK;
@@ -141,7 +132,7 @@ void bsk_session_command(const bsk_cmd_t *c)
     n_extra = 0;
 }
 
-/* Les données de la réponse de l'objectif à CMD_LENS_CUSTOM, posées par le test. */
+/* The data of the lens's reply to CMD_LENS_CUSTOM, set by the test. */
 static uint8_t CDATA[BSK_CUSTOM_DATA];
 void bsk_session_custom_data(uint8_t data[BSK_CUSTOM_DATA]) { memcpy(data, CDATA, sizeof CDATA); }
 
@@ -154,13 +145,13 @@ bool bsk_session_ack(bsk_ack_t *a)
     return true;
 }
 
-/* ─────────────────────────── le banc ─────────────────────────── */
+/* ─────────────────────────── the bench ─────────────────────────── */
 
 static char R[BSK_HOST_REPLY_MAX];
 static bool replied;
 
-/* La version que la carte donne à bsk_host_init (PROJECT_VER, par esp_app_get_description), lue dans
- * CMakeLists.txt (second argument), sa seule source ; `v` la rend. L'attendu, lui, est écrit à la main : V. */
+/* The version the board gives bsk_host_init (PROJECT_VER, via esp_app_get_description), read from
+ * CMakeLists.txt (second argument), its only source; `v` returns it. The expected value is written by hand: V. */
 static char VERSION[40];
 #define V "1.3"
 
@@ -181,23 +172,23 @@ static bool load_version(const char *path)
     return VERSION[0] != 0;
 }
 
-/* Une ligne des lettres que le driver de série envoie, `f r e a d s c` et `m<n>` (PROTOCOL.md § 1, règle 4). */
+/* A line of the letters the serial driver sends, `f r e a d s c` and `m<n>` (PROTOCOL.md § 1, rule 4). */
 static bool serial_letter(const char *line)
 {
     return (line[0] && strchr("freadsc", line[0])) || (line[0] == 'm' && line[1] >= '0' && line[1] <= '9');
 }
 
-/* Une ligne reçue ; sa réponse dans R. Toute réponse : une seule ligne, que le transport termine par le `\n` que HOTE
- * lui rend ; toute erreur : sans « ok » ; la réponse à une lettre du driver de série, 15 caractères au plus
- * (PROTOCOL.md § 1) : vérifiée ici, à chaque ligne que le test envoie, donc dans chaque état qu'il pose. */
+/* A received line; its reply in R. Every reply: a single line, which the transport terminates with the `\n` that
+ * HOST returns to it; every error: without "ok"; the reply to a serial-driver letter, 15 characters at most
+ * (PROTOCOL.md § 1): checked here, on every line the test sends, hence in every state it sets. */
 static const char *ask(const char *line)
 {
     const char *tail = bsk_host_line(line, R, sizeof R);
     replied = tail != NULL;
-    CHECK(tail && !strcmp(tail, "\n"), "« %s » : la réponse suivie de \\n (« %s »)", line, tail ? tail : "(rien)");
-    CHECK(!strchr(R, '\n') && !strchr(R, '\r'), "« %s » : une seule ligne", line);
-    CHECK(strncmp(R, "er", 2) || !strstr(R, "ok"), "« %s » -> « %s » : une erreur sans « ok »", line, R);
-    CHECK(!serial_letter(line) || strlen(R) <= 15, "« %s » -> « %s » : 15 caractères au plus (%zu)", line, R, strlen(R));
+    CHECK(tail && !strcmp(tail, "\n"), "'%s': the reply followed by \\n ('%s')", line, tail ? tail : "(nothing)");
+    CHECK(!strchr(R, '\n') && !strchr(R, '\r'), "'%s': a single line", line);
+    CHECK(strncmp(R, "er", 2) || !strstr(R, "ok"), "'%s' -> '%s': an error without 'ok'", line, R);
+    CHECK(!serial_letter(line) || strlen(R) <= 15, "'%s' -> '%s': 15 characters at most (%zu)", line, R, strlen(R));
     return R;
 }
 
@@ -207,16 +198,17 @@ static bool is(const char *line, const char *want)
     return replied && !strcmp(R, want);
 }
 
-#define ASK(line, want) CHECK(is(line, want), "« %s » -> « %s », attendu « %s »", line, R, want)
+#define ASK(line, want) CHECK(is(line, want), "'%s' -> '%s', expected '%s'", line, R, want)
 
 static void state(uint8_t s) { ST.session_state = s; }
 
-/* La carte au démarrage, puis une session en READY : le 135, des bornes scriptées (13808 / 30946), au repos à 20000. */
+/* The board at startup, then a session in READY: the 135, scripted limits (13808 / 30946), at rest at 20000. */
 static void fresh(void)
 {
     memset(&ST, 0, sizeof ST);
     n_cmds = 0;
     q_n = 0;
+    UNSERVED = false;
     RULE = E_OK;
     STOP_END = E_OK;
     MARK_END = E_OK;
@@ -243,15 +235,15 @@ static void ready135(void)
     bsk_host_observe();
 }
 
-/* L'ouverture que publie le 135, en codes 256(Av+16) : sa plage, réponse au 0x08 des traces, octets 1-4,
- * BF 11 / 00 19 (sy135-2026-09-20-full.txt:15), f/1,83 et f/22,6, soit 1.8-22 au tiers usuel ;
- * relue au 0x05 du flux, offsets 0-1, B2 11 (dump05:7). */
+/* The aperture the 135 publishes, in 256(Av+16) codes: its range, reply to 0x08 in the traces, bytes 1-4,
+ * BF 11 / 00 19 (sy135-2026-09-20-full.txt:15), f/1.83 and f/22.6, i.e. 1.8-22 at the usual third-stop;
+ * read back from 0x05 of the stream, offsets 0-1, B2 11 (dump05:7). */
 static void aperture135(void)
 {
     ST.aperture_min = 0x11BF;
     ST.aperture_max = 0x1900;
     ST.aperture_current = 0x11B2;
-    ST.capabilities = CAP_APERTURE | CAP_APERTURE_READBACK;
+    ST.capabilities = CAP_APERTURE;
 }
 
 static const bsk_cmd_t *last_cmd(void) { return n_cmds ? &CMDS[(n_cmds - 1) % (sizeof CMDS / sizeof CMDS[0])] : NULL; }
@@ -262,7 +254,7 @@ static bool deposited(size_t n0, bsk_cmd_op_t op, int32_t arg)
     return n_cmds == n0 + 1 && c && c->op == op && c->arg == arg;
 }
 
-/* La valeur d'une clé de la réponse à `line` (`t`, `DEBUG` ; copiée dans v), NULL si elle manque. */
+/* The value of a key in the reply to `line` (`t`, `DEBUG`; copied into v), NULL if it is missing. */
 static const char *key_of(const char *line, const char *key)
 {
     static char v[200];
@@ -280,17 +272,21 @@ static const char *key_of(const char *line, const char *key)
 
 static const char *tkey(const char *key) { return key_of("t", key); }
 
-#define TKEY(key, want) CHECK(tkey(key) && !strcmp(tkey(key), want), "t : %s=%s, attendu %s", key, tkey(key) ? tkey(key) : "(absente)", want)
-/* Une clé de `DEBUG`. */
+#define TKEY(key, want) CHECK(tkey(key) && !strcmp(tkey(key), want), "t: %s=%s, expected %s", key, tkey(key) ? tkey(key) : "(absent)", want)
+/* A `DEBUG` key. */
 #define DKEY(key, want)                                                                                                     \
-    CHECK(key_of("DEBUG", key) && !strcmp(key_of("DEBUG", key), want), "DEBUG : %s=%s, attendu %s", key,                   \
-          key_of("DEBUG", key) ? key_of("DEBUG", key) : "(absente)", want)
+    CHECK(key_of("DEBUG", key) && !strcmp(key_of("DEBUG", key), want), "DEBUG: %s=%s, expected %s", key,                   \
+          key_of("DEBUG", key) ? key_of("DEBUG", key) : "(absent)", want)
 
-/* ─────────────────────────── READY, lettre par lettre (§ 4.5.2) ─────────────────────────── */
+/* ─────────────────────────── READY, letter by letter (PROTOCOL.md § 2) ─────────────────────────── */
 
+/* In READY the reads answer from the published snapshot and deposit nothing (PROTOCOL.md § 1 rule 6, poll, no push),
+ * each reply as its line of § 2 gives it: `c` is `ok` with nothing sent to the lens, `e` is `y` only while a move is in
+ * progress, `r` is `er link limits` without a 0x06 read, `a` and `o` are `er nocap ap` without a range. A letter
+ * followed by other text is an unknown line, `er nocap`, as § 2 states for `g`, `j`, `m`, `x` and `z`. */
 static void t_ready_reads(void)
 {
-    printf("READY, les lectures : v f r e d a o l i n w j s, et c, sans rien déposer\n");
+    printf("READY, the reads: v f r e d a o l i n w j s, and c, without depositing anything\n");
     ready135();
     ASK("v", V);
     ASK("f", "20000");
@@ -312,17 +308,17 @@ static void t_ready_reads(void)
     ASK("pl1", "er nocap");
     ASK("pm0", "er nocap");
     ASK("pm1", "er nocap");
-    ASK("x", "poweron 0");                          /* le dernier redémarrage de la carte (t_boot) */
-    ASK("h", "er nocap");                           /* le homing au démarrage seulement */
-    ASK("c", "ok");                                 /* rien déposé (le compte ci-dessous), puis e et r */
+    ASK("x", "poweron 0");                          /* the board's last restart (t_boot) */
+    ASK("h", "er nocap");                           /* homing at startup only */
+    ASK("c", "ok");                                 /* nothing deposited (the count below), then e and r */
     ASK("e", "n");
     ASK("r", "13808-30946");
     for (const char *const *l = (const char *const[]){"vv", "tx", "ex", "rx", "dx", "cx", "ox", "lx", "ix", "nx", "wx", "hx", "qx",
                                                        "bx", "jz", "j1", "jss", "jgx", NULL};
          *l; l++)
-        ASK(*l, "er nocap");                        /* une ligne est reconnue exactement */
+        ASK(*l, "er nocap");                        /* a line is recognized exactly */
     ASK("  v", V);
-    CHECK(n_cmds == 0, "aucune commande déposée (%zu)", n_cmds);
+    CHECK(n_cmds == 0, "no command deposited (%zu)", n_cmds);
     ST.motion_state = MOTION_COMMANDED; ST.moving = true;
     ASK("e", "y");
     ST.motion_state = MOTION_MOVING; ST.moving = true;
@@ -340,72 +336,80 @@ static void t_ready_reads(void)
     ASK("j", "16340");
     ST.position_valid = false;
     ST.limits_valid = false;
-    ASK("r", "er link limits");   /* aucun 0x06 lu : ni position ni bornes, PROTOCOL.md § 2 */
+    ASK("r", "er link limits");   /* no 0x06 read: neither position nor limits, PROTOCOL.md § 2 */
 }
 
+/* In READY each command deposits one session command with its argument, under a host seq that strictly increases
+ * (bsk_contract.h, BSK_SEQ_BOARD); HOST judges the text, the session the measured limits and the mark's identity.
+ * `p1` with the supplies established is `ok` without effect; `jg` goes to the stored mark as is, without the approach,
+ * `er range nomark` without one; `m<n>` is `f<n>` (PROTOCOL.md § 2, lines `f<n>`, `p0` / `p1`, `j`, `m<n>`; § 7). */
 static void t_ready_commands(void)
 {
     size_t n0;
-    printf("READY, les commandes : ce qui est déposé, ce qui est rendu\n");
+    printf("READY, the commands: what is deposited, what is returned\n");
     ready135();
     n0 = n_cmds; ASK("f25000", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 25000), "f25000 : CMD_FOCUS_GOTO 25000");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 25000), "f25000: CMD_FOCUS_GOTO 25000");
     n0 = n_cmds; ASK("f0", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0), "f0 : CMD_FOCUS_GOTO 0");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0), "f0: CMD_FOCUS_GOTO 0");
     n0 = n_cmds; ASK("f65535", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 65535), "f65535 : CMD_FOCUS_GOTO 65535");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 65535), "f65535: CMD_FOCUS_GOTO 65535");
     n0 = n_cmds; ASK("f+100", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_MOVE, 100), "f+100 : CMD_FOCUS_MOVE +100");
+    CHECK(deposited(n0, CMD_FOCUS_MOVE, 100), "f+100: CMD_FOCUS_MOVE +100");
     n0 = n_cmds; ASK("f-100", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_MOVE, -100), "f-100 : CMD_FOCUS_MOVE -100");
+    CHECK(deposited(n0, CMD_FOCUS_MOVE, -100), "f-100: CMD_FOCUS_MOVE -100");
     n0 = n_cmds; ASK("f-20000", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_MOVE, -20000), "f-20000 depuis 20000 : 0, déposé, la session juge les bornes");
+    CHECK(deposited(n0, CMD_FOCUS_MOVE, -20000), "f-20000 from 20000: 0, deposited, the session judges the bounds");
     n0 = n_cmds; ASK("f+45535", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_MOVE, 45535), "f+45535 depuis 20000 : 65535, déposé");
+    CHECK(deposited(n0, CMD_FOCUS_MOVE, 45535), "f+45535 from 20000: 65535, deposited");
     n0 = n_cmds; ASK("q", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), "q : CMD_FOCUS_STOP");
+    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), "q: CMD_FOCUS_STOP");
     n0 = n_cmds; ASK("p1", "ok");
-    CHECK(n_cmds == n0, "p1 en READY : ok, rien déposé (les alimentations établies : sans effet, ticket #686)");
+    CHECK(n_cmds == n0, "p1 in READY: ok, nothing deposited (the supplies established: no effect, ticket #686)");
     n0 = n_cmds; ASK("b", "ok");
-    CHECK(deposited(n0, CMD_ATTACH, 0), "b : CMD_ATTACH");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "b: CMD_ATTACH");
     n0 = n_cmds; ASK("p0", "ok");
-    CHECK(deposited(n0, CMD_DETACH, 0), "p0 : CMD_DETACH");
-    for (size_t i = 1; i < n_cmds; i++) CHECK(CMDS[i].seq > CMDS[i - 1].seq, "seq strictement croissant (§ 4.1)");
+    CHECK(deposited(n0, CMD_DETACH, 0), "p0: CMD_DETACH");
+    for (size_t i = 1; i < n_cmds; i++) CHECK(CMDS[i].seq > CMDS[i - 1].seq, "seq strictly increasing (§ 4.1)");
     state(SESSION_READY);
     n0 = n_cmds; ASK("js", "ok");
-    CHECK(deposited(n0, CMD_SET_MARK, BSK_MARK_HERE), "js : CMD_SET_MARK BSK_MARK_HERE");
+    CHECK(deposited(n0, CMD_SET_MARK, BSK_MARK_HERE), "js: CMD_SET_MARK BSK_MARK_HERE");
     n0 = n_cmds; ASK("jx", "ok");
-    CHECK(deposited(n0, CMD_CLEAR_MARK, 0), "jx : CMD_CLEAR_MARK");
+    CHECK(deposited(n0, CMD_CLEAR_MARK, 0), "jx: CMD_CLEAR_MARK");
     RULE = E_NOCAP; n0 = n_cmds; ASK("js", "er nocap");
-    CHECK(deposited(n0, CMD_SET_MARK, BSK_MARK_HERE), "js, sans identité : E_NOCAP -> er nocap (M6)");
-    RULE = E_LIMIT; ASK("js", "er range limits");    /* hors des bornes du 0x06 */
+    CHECK(deposited(n0, CMD_SET_MARK, BSK_MARK_HERE), "js, without identity: E_NOCAP -> er nocap (M6)");
+    RULE = E_LIMIT; ASK("js", "er range limits");    /* outside the 0x06 limits */
     RULE = E_OK;
     n0 = n_cmds; ASK("jg", "er range nomark");
-    CHECK(n_cmds == n0, "jg sans marque : rien déposé (§ 4.5.1)");
+    CHECK(n_cmds == n0, "jg without a mark: nothing deposited (§ 4.5.1)");
     ST.mark_valid = true;
     ST.mark_position = 16340;
     n0 = n_cmds; ASK("jg", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 16340), "jg : CMD_FOCUS_GOTO vers la marque, tel quel, sans recette d'approche");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 16340), "jg: CMD_FOCUS_GOTO to the mark, as is, without approach recipe");
 
-    /* m<n>, le Move du driver ASCOM, est f<n> : la même commande, le même ok. */
+    /* m<n>, the ASCOM driver's Move, is f<n>: the same command, the same ok. */
     n0 = n_cmds; ASK("m25000", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 25000), "m25000 : CMD_FOCUS_GOTO 25000");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 25000), "m25000: CMD_FOCUS_GOTO 25000");
     n0 = n_cmds; ASK("m0", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0), "m0 : CMD_FOCUS_GOTO 0 (Math.Max(0, Position))");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0), "m0: CMD_FOCUS_GOTO 0 (Math.Max(0, Position))");
     n0 = n_cmds; ASK("m65535", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 65535), "m65535 : CMD_FOCUS_GOTO 65535");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 65535), "m65535: CMD_FOCUS_GOTO 65535");
     n0 = n_cmds; ASK("m007", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 7), "m007 : CMD_FOCUS_GOTO 7, comme f007");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 7), "m007: CMD_FOCUS_GOTO 7, like f007");
     ST.mark_valid = true;
     ST.mark_position = 16340;
     n0 = n_cmds; ASK("m16340", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 16340), "m16340 : un goto, plus la marque posée à 16340 (CMD_SET_MARK)");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 16340), "m16340: a goto, plus the mark set at 16340 (CMD_SET_MARK)");
 }
 
+/* HOST judges the text of `f<n>`, `f±n` and `m<n>` before any deposit: anything but digits after the letter and its
+ * sign is `er range num`; a value, or a relative result from the position read, outside 0..65535 is `er range 65535`,
+ * read without overflow. The measured limits stay the session's, `er range limits`, a position unknown included
+ * (PROTOCOL.md § 2, lines `f<n>`, `f+n` / `f-n`, `m<n>`). */
 static void t_text(void)
 {
     size_t n0;
-    printf("ce que la couche HOTE juge elle-même : le texte (er range num, er range 65535), sans rien déposer\n");
+    printf("what the HOST layer judges itself: the text (er range num, er range 65535), without depositing anything\n");
     ready135();
     n0 = n_cmds;
     ASK("f12x", "er range num");
@@ -416,40 +420,44 @@ static void t_text(void)
     ASK("f 100", "er range num");
     ASK("f65536", "er range 65535");
     ASK("f99999999999999999999", "er range 65535");
-    ASK("f4294967296", "er range 65535");           /* 2^32 : lu sans déborder */
+    ASK("f4294967296", "er range 65535");           /* 2^32: read without overflow */
     ASK("f+4294967296", "er range 65535");
     ASK("f+65536", "er range 65535");
     ASK("f-65536", "er range 65535");
-    ASK("f+45536", "er range 65535");               /* depuis 20000 : 65536 (PROTOCOL.md § 2) */
+    ASK("f+45536", "er range 65535");               /* from 20000: 65536 (PROTOCOL.md § 2) */
     ASK("f-20001", "er range 65535");               /* -1 */
     ASK("f-65535", "er range 65535");
-    ASK("m65536", "er range 65535");                 /* m<n> comme f<n> */
+    ASK("m65536", "er range 65535");                 /* m<n> like f<n> */
     ASK("m99999999999999999999", "er range 65535");
     ASK("m12x", "er range num");
     ASK("m1 ", "er range num");
-    CHECK(n_cmds == n0, "rien déposé (%zu)", n_cmds - n0);
-    ST.position_valid = false;                       /* sans 0x06, position inconnue (publiée 0) : la session juge */
+    CHECK(n_cmds == n0, "nothing deposited (%zu)", n_cmds - n0);
+    ST.position_valid = false;                       /* no 0x06: position unknown (published 0), the session judges */
     ST.focus_position = 0;
     RULE = E_LIMIT;
     ASK("f-100", "er range limits");
-    CHECK(deposited(n0, CMD_FOCUS_MOVE, -100), "sans 0x06, f-100 : déposé, E_LIMIT de la session");
+    CHECK(deposited(n0, CMD_FOCUS_MOVE, -100), "without 0x06, f-100: deposited, E_LIMIT from the session");
 }
 
+/* Each session refusal reaches the wire as the token of PROTOCOL.md § 1 rule 5 and § 2: E_BUSY `er busy` (`er busy
+ * move` for `b`), E_LIMIT `er range limits`, E_NOCAP `er nocap`, E_FORBIDDEN `er refused`, E_TIMEOUT and E_BUS
+ * `er link <token>`, never with `ok`; `p1` in READY deposits nothing, so nothing refuses it. `q` is refused only in a
+ * homing, `er busy home`, and replies on its 0x1C: `er link bus` when it does not leave (§ 2, line `q`). */
 static void t_refusals(void)
 {
     size_t n0;
-    printf("READY, les refus du contrat : E_BUSY, E_LIMIT, E_NOCAP, E_FORBIDDEN, E_TIMEOUT ; q en HOMING\n");
+    printf("READY, the contract refusals: E_BUSY, E_LIMIT, E_NOCAP, E_FORBIDDEN, E_TIMEOUT; q in HOMING\n");
     ready135();
-    RULE = E_BUSY; ASK("f20000", "er busy");        /* une commande en vol jusqu'à son accusé final */
+    RULE = E_BUSY; ASK("f20000", "er busy");        /* a command in flight until its final ack */
     RULE = E_BUSY; ASK("f+10", "er busy");
     RULE = E_BUSY; ASK("p0", "er busy");
-    n0 = n_cmds; RULE = E_BUSY; ASK("p1", "ok");   /* sans effet en READY : rien déposé, rien à refuser (#686) */
-    CHECK(n_cmds == n0, "p1 en READY pendant un mouvement : ok, rien déposé");
+    n0 = n_cmds; RULE = E_BUSY; ASK("p1", "ok");   /* no effect in READY: nothing deposited, nothing to refuse */
+    CHECK(n_cmds == n0, "p1 in READY during a motion: ok, nothing deposited");
     RULE = E_BUSY; ASK("js", "er busy");
-    RULE = E_BUSY; ASK("m20000", "er busy");       /* comme f<n> */
-    RULE = E_BUSY; ASK("b", "er busy move");       /* b pendant un mouvement */
-    RULE = E_LIMIT; ASK("f+40000", "er range limits");  /* hors des bornes du 0x06 (§ 4.5.1) */
-    RULE = E_LIMIT; ASK("f-10000", "er range limits");  /* 10000 : dans 0..65535, hors des bornes */
+    RULE = E_BUSY; ASK("m20000", "er busy");       /* like f<n> */
+    RULE = E_BUSY; ASK("b", "er busy move");       /* b during a motion */
+    RULE = E_LIMIT; ASK("f+40000", "er range limits");  /* outside the 0x06 limits (PROTOCOL.md § 2, line `f<n>`) */
+    RULE = E_LIMIT; ASK("f-10000", "er range limits");  /* 10000: within 0..65535, outside the limits */
     RULE = E_LIMIT; ASK("f100", "er range limits");
     RULE = E_LIMIT; ASK("m100", "er range limits");
     RULE = E_NOCAP; ASK("js", "er nocap");
@@ -457,118 +465,305 @@ static void t_refusals(void)
     RULE = E_FORBIDDEN; ASK("f100", "er refused");
     RULE = E_TIMEOUT; ASK("f100", "er link timeout");
     RULE = E_BUS; ASK("f100", "er link bus");
-    RULE = E_BUSY; ASK("q", "er busy home");        /* la session ne refuse q que pendant un homing, qu'il n'arrête pas */
-    STOP_END = E_BUS; ASK("q", "er link bus");       /* accepté, le 0x1C pas émis */
-    ASK("q", "ok");                                  /* puis émis : ok */
+    RULE = E_BUSY; ASK("q", "er busy home");        /* the session refuses q only in a homing, which q does not stop */
+    STOP_END = E_BUS; ASK("q", "er link bus");       /* accepted, the 0x1C not sent */
+    ASK("q", "ok");                                  /* then sent: ok */
 }
 
-/* ─────────────────────────── l'ouverture ───────────────────────────
- * Les codes attendus sont calculés à la main, code = round(256 × (2·log2(N) + 16)) : f/5,6 -> 5369
- * (0x14F9), f/2,8 -> 4857 (0x12F9), f/1,8 -> 4530 (0x11B2), f/22 -> 6379 (0x18EB), f/2,2 -> 4678 (0x1246), f/2 -> 4608
- * (0x1200) ; f/0,5, le
- * plancher de la conversion -> 3584 (0x0E00). Et dans l'autre sens, N = 2^((code/256 - 16)/2), arrondi au tiers usuel
- * s'il en est à moins de 0,06 en log : 0x11BF -> 1,83 -> 1.8, 0x1900 -> 22,6 -> 22, 0x1405 -> 4,03 -> 4.0
- * (le Sony FE 24-105 G, capture 17-45-01-034Z.txt:65-66 et :26-30), 0x1A00 -> 32 -> 32, 0x14F0 -> 5,57 -> 5.6, 0x172C ->
- * 12,01 -> 12.0 (hors d'un demi-tiers d'un cran usuel). */
+/* A command deposited and left without any ack has no server: its line never answers a success, and the session
+ * contract (bsk_session.h) makes no line reach this case on the board. The lines that read a refusal through its reason
+ * answer `er nocap`, each in its own form: `er nocap custom`, and `er busy boot` for `p0` in a sequence, `er busy home`
+ * for `q`, whose refusal only names a homing. Nothing stays pending: the reply is immediate (ask), no move is tracked,
+ * and the next acknowledged command is served as usual. */
+static void t_unserved(void)
+{
+    static const struct { const char *line; bsk_cmd_op_t op; int32_t arg; const char *want; } LINES[] = {
+        {"a5.6", CMD_APERTURE_SET, 0x14F9, "er nocap"},
+        {"f15000", CMD_FOCUS_GOTO, 15000, "er nocap"},
+        {"f+10", CMD_FOCUS_MOVE, 10, "er nocap"},
+        {"m15000", CMD_FOCUS_GOTO, 15000, "er nocap"},
+        {"jg", CMD_FOCUS_GOTO, 16340, "er nocap"},
+        {"js", CMD_SET_MARK, BSK_MARK_HERE, "er nocap"},
+        {"jx", CMD_CLEAR_MARK, 0, "er nocap"},
+        {"b", CMD_ATTACH, 0, "er nocap"},
+        {"p0", CMD_DETACH, 0, "er nocap"},
+        {"q", CMD_FOCUS_STOP, 0, "er busy home"},
+        {"CUSTOM READ", CMD_LENS_CUSTOM, -1, "er nocap custom"},
+    };
+    size_t n0;
+    printf("a command left without any ack is refused on its line, never accepted\n");
+    for (size_t i = 0; i < sizeof LINES / sizeof LINES[0]; i++) {
+        ready135();
+        aperture135();
+        ST.mark_valid = true;
+        ST.mark_position = 16340;
+        n0 = n_cmds;
+        UNSERVED = true;
+        ASK(LINES[i].line, LINES[i].want);
+        CHECK(deposited(n0, LINES[i].op, LINES[i].arg), "'%s': op %d arg %ld deposited", LINES[i].line, (int)LINES[i].op,
+              (long)LINES[i].arg);
+        ASK("g", "-");
+        DKEY("move_rc", "-");                        /* no move tracked */
+    }
+    ready135();
+    UNSERVED = true;
+    ASK("f15000", "er nocap");
+    ASK("f15000", "ok");                             /* the next command, acknowledged */
+    push(last_cmd()->seq, ACK_COMPLETED, E_OK);
+    bsk_host_observe();
+    ASK("g", "ok");
 
+    fresh();                                         /* b in FAULT clears it; p1 in OFF attaches */
+    state(SESSION_FAULT);
+    n0 = n_cmds;
+    UNSERVED = true;
+    ASK("b", "er nocap");
+    CHECK(deposited(n0, CMD_CLEAR_FAULT, 0), "b in FAULT: CMD_CLEAR_FAULT deposited");
+    fresh();
+    n0 = n_cmds;
+    UNSERVED = true;
+    ASK("p1", "er nocap");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 in OFF: CMD_ATTACH deposited");
+    fresh();
+    state(SESSION_HOMING);
+    n0 = n_cmds;
+    UNSERVED = true;
+    ASK("p0", "er busy boot");
+    CHECK(deposited(n0, CMD_DETACH, 0), "p0 in a sequence: CMD_DETACH deposited");
+}
+
+/* ─────────────────────────── the aperture ───────────────────────────
+ * The expected codes are computed by hand, code = round(256 × (2·log2(N) + 16)): f/5.6 -> 5369 (0x14F9),
+ * f/2.8 -> 4857 (0x12F9), f/1.8 -> 4530 (0x11B2), f/22 -> 6379 (0x18EB), f/2.2 -> 4678 (0x1246), f/2 -> 4608
+ * (0x1200); f/0.5, the floor of the conversion -> 3584 (0x0E00). And the other way, N = 2^((code/256 - 16)/2),
+ * rounded to the usual third-stop if within 0.06 of it in log: 0x11BF -> 1.83 -> 1.8, 0x1900 -> 22.6 -> 22,
+ * 0x1405 -> 4.03 -> 4.0 (the Sony FE 24-105 G, capture 7_Docs/E-Mount/traces/emount-bench-2026-09-28T17-45-01-034Z.txt,
+ * lines 65-66 and 26-30), 0x1A00 -> 32 -> 32, 0x14F0 -> 5.57 -> 5.6, 0x172C -> 12.01 -> 12.0 (beyond half a third of
+ * a usual stop). */
+
+/* The aperture is f/ on the wire and a 256(Av+16) code in the session: `a` the 0x08 range, `o` the read-back clamped
+ * to it, `a<f>` and `a±x` (from the read-back) a setpoint code, the range accepted ± 0.05; without CAP_APERTURE no
+ * range and no `o`, each `er nocap ap` (PROTOCOL.md § 2, lines `a`, `a5.6`, `o`). In FAULT
+ * with an identity, `o` still reads back and `a` is `er fault`. The expected codes: the block above. */
 static void t_aperture(void)
 {
     size_t n0;
-    printf("ouverture : a (la plage), a<f>, a+x, a-x (la consigne, un code), o (relue, bornée à la plage)\n");
+    printf("aperture: a (the range), a<f>, a+x, a-x (the setpoint, a code), o (read back, bounded to the range)\n");
     ready135();
     aperture135();
     ASK("a", "1.8-22");
     ASK("o", "1.8");
     n0 = n_cmds; ASK("a5.6", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x14F9), "a5.6 : CMD_APERTURE_SET 0x14F9 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x14F9), "a5.6: CMD_APERTURE_SET 0x14F9 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
     n0 = n_cmds; ASK("a+1", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x12F9), "a+1 depuis f/1,8 relue : f/2,8, 0x12F9 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x12F9), "a+1 from f/1.8 read back: f/2.8, 0x12F9 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
     ST.aperture_current = 0x14F0;
     ASK("o", "5.6");
     n0 = n_cmds; ASK("a-3.4", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x1246), "a-3.4 depuis f/5,6 relue : f/2,2, 0x1246 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x1246), "a-3.4 from f/5.6 read back: f/2.2, 0x1246 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
     n0 = n_cmds; ASK("a22", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x18EB), "a22 : 0x18EB");
-    n0 = n_cmds; ASK("a22.04", "ok");                /* la plage ± 0,05 */
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x18EB), "a22.04 : f/ x10 220, 0x18EB");
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x18EB), "a22: 0x18EB");
+    n0 = n_cmds; ASK("a22.04", "ok");                /* the range ± 0.05 */
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x18EB), "a22.04: f/ x10 220, 0x18EB");
     n0 = n_cmds; ASK("a1.76", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x11B2), "a1.76 : f/ x10 18, 0x11B2 ; la session la borne à la plage");
-    n0 = n_cmds; ASK("a.2e1", "ok");                 /* strtod : 2 ; un nombre qui commence par un point */
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x1200), "a.2e1 : f/2, 0x1200 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
-    ST.aperture_current = 0x172C;                    /* f/12,01 : à 0,08 (en log) de f/11 et de f/13, au-delà d'un
-                                                        demi-tiers : la valeur exacte */
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x11B2), "a1.76: f/ x10 18, 0x11B2; the session bounds it to the range");
+    n0 = n_cmds; ASK("a.2e1", "ok");                 /* strtod: 2; a number that starts with a point */
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x1200), "a.2e1: f/2, 0x1200 (%ld)", last_cmd() ? (long)last_cmd()->arg : -1L);
+    ST.aperture_current = 0x172C;                    /* f/12.01: 0.08 (in log) from f/11 and from f/13, beyond half
+                                                        a third: the exact value */
     ASK("o", "12.0");
-    ST.aperture_current = 0x1000;                    /* relue sous la plage, f/1,0 : bornée au minimum */
+    ST.aperture_current = 0x1000;                    /* read back below the range, f/1.0: clamped to the minimum */
     ASK("o", "1.8");
-    ST.aperture_current = 0x1A00;                    /* au-dessus : au maximum */
+    ST.aperture_current = 0x1A00;                    /* above: to the maximum */
     ASK("o", "22.0");
     ST.aperture_current = 0x1405;
-    ST.aperture_min = 0x1405;                        /* le Sony FE 24-105 G : f/4, f/22 */
+    ST.aperture_min = 0x1405;                        /* the Sony FE 24-105 G: f/4, f/22 */
     ASK("a", "4.0-22");
     ASK("o", "4.0");
 
     ready135();
-    aperture135();
-    ST.capabilities = CAP_APERTURE;                  /* consigne sans relecture */
-    ASK("a", "1.8-22");
-    ASK("o", "er nocap ap");
-    ST.capabilities = CAP_APERTURE_READBACK;         /* sans CAP_APERTURE : pas de plage */
+    ST.aperture_current = 0x11B2;                    /* without CAP_APERTURE: a read-back, the range zero */
     ASK("a", "er nocap ap");
     ASK("o", "er nocap ap");
-    ST.capabilities = CAP_APERTURE | CAP_APERTURE_READBACK;
-    RULE = E_BUSY; ASK("a5.6", "er busy");          /* un goto en vol */
+    aperture135();
+    RULE = E_BUSY; ASK("a5.6", "er busy");          /* a goto in flight */
     RULE = E_NOCAP; ASK("a5.6", "er nocap");
-    CHECK(n_cmds == 2, "les refus du contrat : déposés (%zu)", n_cmds);
+    CHECK(n_cmds == 2, "the contract refusals: deposited (%zu)", n_cmds);
 
-    state(SESSION_FAULT);                            /* FAULT, identité établie : o relit ce que l'objectif a publié */
+    state(SESSION_FAULT);                            /* FAULT, identity known: o reads back what the lens published */
     ASK("o", "1.8");
     ASK("a", "er fault");
 }
 
-/* L'ouverture inconnue (L03-02, L07-03). La session ne publie que des codes du domaine que la carte convertit, 0x0E00
- * (f/0,5, Av -2) à 0x2000 (f/256, Av 16), bornes comprises, ou 0 (bsk_contract.h) : un code reçu hors de lui est publié 0,
- * une plage du 0x08 hors de lui ou inversée sans CAP_APERTURE, et c'est la session qui le juge (lens_rx.c ; ses cas hors
- * du domaine, à travers HOTE, dans t_aperture_domain et t_aperture_inverted de test_session_script). Ici, ce qu'HOTE fait
- * de ce qu'elle publie. Une ouverture relue inconnue, 0 (la session sans 0x05, son flux arrêté, un code hors du domaine) :
- * `o` rend `er link aperture`, jamais une valeur ramenée à la plage ; `a+x` et `a-x`, qui partent d'elle, `er nocap ap`
- * (arbitrage de l'architecte), rien déposé ; `a`, `a<f>` absolu ne la lisent pas. Aux bornes du domaine, la conversion, à
- * la main : 0x0E00 -> f/0,5, 5 ; 0x2000 -> f/256, 2560. */
+/* The code `a<f>` deposits, round(512 x log2(f) + 4096): each power of two exactly, each end of the domain, both sides
+ * of the rounding edge, and a last digit that carries into the next power of two. Each one computed by hand from the
+ * definition above, in 60-digit arithmetic. */
+static void t_aperture_codes(void)
+{
+    static const struct {
+        const char *line;
+        int32_t     code;
+    } CODES[] = {
+        {"a0.5", 0x0E00},    /* 3584, the bottom of the domain */
+        {"a0.6", 0x0E87},    /* 3718.674 */
+        {"a0.7", 0x0EF9},    /* 3832.539 */
+        {"a0.9", 0x0FB2},    /* 4018.174 */
+        {"a1", 0x1000},      /* 4096 */
+        {"a1.1", 0x1046},    /* 4166.402 */
+        {"a1.5", 0x112C},    /* 4395.5008: rounded up, by the smallest margin of the codes rounded up */
+        {"a2", 0x1200},      /* 4608 */
+        {"a4", 0x1400},      /* 5120 */
+        {"a8", 0x1600},      /* 5632 */
+        {"a16", 0x1800},     /* 6144 */
+        {"a32", 0x1A00},     /* 6656 */
+        {"a64", 0x1C00},     /* 7168 */
+        {"a84.3", 0x1CCB},   /* 7371.49989: rounded down, by the smallest margin of the domain */
+        {"a128", 0x1E00},    /* 7680 */
+        {"a255.9", 0x2000},  /* 8191.71: rounded up to the next power of two */
+        {"a256", 0x2000},    /* 8192, the top of the domain */
+    };
+    printf("aperture: the code a<f> deposits, at the powers of two, the rounding edges and the ends of the domain\n");
+    ready135();
+    aperture135();
+    ST.aperture_min = 0x0E00;
+    ST.aperture_max = 0x2000;
+    for (size_t k = 0; k < sizeof CODES / sizeof CODES[0]; k++) {
+        size_t n0 = n_cmds;
+        ASK(CODES[k].line, "ok");
+        CHECK(deposited(n0, CMD_APERTURE_SET, CODES[k].code), "%s: CMD_APERTURE_SET 0x%04lX (%ld)", CODES[k].line,
+              (long)CODES[k].code, last_cmd() ? (long)last_cmd()->arg : -1L);
+    }
+}
+
+/* The calls to log, log2 and log10, counted: the aperture lines are served on the session task, without one (host.c,
+ * fnum_x10_from_ap_code, ap_code_from_fnum_x10). All three, because the libc of the board and that of this host do not
+ * split them alike: the board's newlib defines log2(x) as log(x) / ln 2, and here log2 is a symbol of its own. What
+ * this proves is about the source of host.c on this host's libc, not the board's binary. Linked with --wrap
+ * (sim/test/programs.sh). */
+static long n_log;
+double __real_log(double x);
+double __wrap_log(double x);
+double __wrap_log(double x)
+{
+    n_log++;
+    return __real_log(x);
+}
+double __real_log2(double x);
+double __wrap_log2(double x);
+double __wrap_log2(double x)
+{
+    n_log++;
+    return __real_log2(x);
+}
+double __real_log10(double x);
+double __wrap_log10(double x);
+double __wrap_log10(double x)
+{
+    n_log++;
+    return __real_log10(x);
+}
+
+/* The name `o` gives a read-back code: the usual third nearest in ratio when it is within half a third of it,
+ * |ln(T / f)| < 0.06, otherwise the exact f/ rounded to the tenth, with f = 2^((code/256 - 16)/2). The scale itself is
+ * checked stop by stop in t_thirds of test_session_script; here, the edges where the name changes: the two codes on
+ * either side of the crossing between two thirds, of the edge of half a third on each side of a third, of both ends of
+ * the scale, and the ends of the domain. The range is the whole domain, so nothing is clamped. Each code computed by
+ * hand from the definition above. */
+static void t_aperture_names(void)
+{
+    static const struct {
+        uint16_t    code;
+        const char *name;
+    } NAMES[] = {
+        {0x0E00, "0.5"},    /* f/0.5, the bottom of the domain: exact */
+        {0x0FD3, "0.9"},    /* f/0.9409, |ln(1.0 / f)| = 0.0609: below the scale, too far from its first third */
+        {0x0FD4, "1.0"},    /* f/0.9422, 0.0596 */
+        {0x1000, "1.0"},    /* f/1 exactly, on a third */
+        {0x1023, "1.0"},    /* f/1.0485: the crossing of f/1.0 and f/1.1, at sqrt(1.0 x 1.1) = 1.0488 */
+        {0x1024, "1.1"},    /* f/1.0499 */
+        {0x10B2, "1.2"},    /* f/1.2725, |ln(1.2 / f)| = 0.0587: above a third, within half a third */
+        {0x10B3, "1.3"},    /* f/1.2742, 0.06001: beyond it, by the smallest margin of the domain */
+        {0x1200, "2.0"},    /* f/2 exactly */
+        {0x1524, "5.6"},    /* f/5.9394: the crossing of f/5.6 and f/6.3, at 5.9397 */
+        {0x1525, "6.3"},    /* f/5.9474 */
+        {0x1717, "11.0"},   /* f/11.6715, |ln(11 / f)| = 0.0593 */
+        {0x1718, "11.7"},   /* f/11.6873, 0.0606 */
+        {0x173A, "12.2"},   /* f/12.2379, |ln(13 / f)| = 0.0604: below a third, too far from it */
+        {0x173B, "13.0"},   /* f/12.2545, 0.0591 */
+        {0x1AD0, "40.0"},   /* f/42.4076: the crossing of f/40 and f/45, at 42.4264 */
+        {0x1AD1, "45.0"},   /* f/42.4650 */
+        {0x1B28, "45.0"},   /* f/47.7730, |ln(45 / f)| = 0.0598: above the scale, within half a third of its last third */
+        {0x1B29, "47.8"},   /* f/47.8378, 0.0612 */
+        {0x2000, "256.0"},  /* f/256, the top of the domain: exact */
+    };
+    printf("aperture: the name of a read-back code, on either side of each edge where it changes\n");
+    ready135();
+    aperture135();
+    ST.aperture_min = 0x0E00;
+    ST.aperture_max = 0x2000;
+    for (size_t k = 0; k < sizeof NAMES / sizeof NAMES[0]; k++) {
+        ST.aperture_current = NAMES[k].code;
+        CHECK(is("o", NAMES[k].name), "o, read back 0x%04X -> '%s', expected '%s'", NAMES[k].code, R, NAMES[k].name);
+    }
+    ASK("a", "0.5-256");
+    n_log = 0;
+    ST.aperture_current = 0x1400;
+    ASK("o", "4.0");
+    ASK("a", "0.5-256");
+    ASK("a+1", "ok");
+    ASK("a-1", "ok");
+    ASK("a5.6", "ok");
+    CHECK(n_log == 0, "o, a, a+1, a-1, a5.6: no call to log, log2 or log10 (%ld)", n_log);
+}
+
+/* The unknown aperture. The session publishes only codes of the domain the board converts, 0x0E00 (f/0.5, Av -2) to
+ * 0x2000 (f/256, Av 16), bounds included, or 0 (bsk_contract.h): a code received outside it is published 0, a 0x08
+ * range outside it, or inverted, is published without CAP_APERTURE, and it is the session that judges it (lens_rx.c;
+ * its out-of-domain cases, through HOST, in t_aperture_domain and t_aperture_inverted of test_session_script). Here,
+ * what HOST does with what it publishes. An aperture read back unknown, 0 (the session without 0x05, its stream
+ * stopped, a code outside the domain): `o` returns `er link aperture`, never a value brought back into the range;
+ * `a+x` and `a-x`, which start from it, `er nocap ap`, nothing deposited (PROTOCOL.md § 2, lines `o` and `a5.6`);
+ * `a` and absolute `a<f>` do not read it. At the bounds of the domain, the conversion, by hand: 0x0E00 -> f/0.5, 5;
+ * 0x2000 -> f/256, 2560. */
 static void t_aperture_unknown(void)
 {
     size_t n0;
-    printf("ouverture inconnue : o -> er link aperture, a±x -> er nocap ap ; les bornes du domaine converties\n");
+    printf("unknown aperture: o -> er link aperture, a±x -> er nocap ap; the bounds of the range converted\n");
     ready135();
     aperture135();
     ST.aperture_current = 0;
     n0 = n_cmds;
-    CHECK(is("o", "er link aperture"), "relue inconnue, 0 : o -> « %s », attendu er link aperture", R);
-    CHECK(is("a+1", "er nocap ap"), "relue inconnue : a+1 -> « %s », attendu er nocap ap", R);
-    CHECK(is("a-0.3", "er nocap ap"), "relue inconnue : a-0.3 -> « %s »", R);
-    CHECK(n_cmds == n0, "relue inconnue : rien déposé");
+    CHECK(is("o", "er link aperture"), "read-back unknown, 0: o -> '%s', expected er link aperture", R);
+    CHECK(is("a+1", "er nocap ap"), "read-back unknown: a+1 -> '%s', expected er nocap ap", R);
+    CHECK(is("a-0.3", "er nocap ap"), "read-back unknown: a-0.3 -> '%s'", R);
+    CHECK(n_cmds == n0, "read-back unknown: nothing deposited");
     ASK("a", "1.8-22");
     n0 = n_cmds; ASK("a5.6", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x14F9), "a5.6 absolu : déposé, 0x14F9");
-    ASK("a+abc", "er range num");                    /* le texte d'abord */
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x14F9), "a5.6 absolute: deposited, 0x14F9");
+    ASK("a+abc", "er range num");                    /* the text first */
     state(SESSION_FAULT);
-    ASK("o", "er link aperture");                    /* FAULT, identité établie : la même lecture */
+    ASK("o", "er link aperture");                    /* FAULT, identity established: the same reading */
     state(SESSION_READY);
 
-    ST.aperture_current = 0x0E00;                    /* les bornes du domaine : connues */
+    ST.aperture_current = 0x0E00;                    /* the bounds of the domain: known */
     ST.aperture_min = 0x0E00;
     ST.aperture_max = 0x2000;
     ASK("a", "0.5-256");
     n0 = n_cmds;
-    ASK("a300", "er range ap");                      /* S2 : la plage n'y est pas (« er range 0.5 256 », 16 caractères) */
-    CHECK(n_cmds == n0, "a300 hors de la plage : rien déposé");
+    ASK("a300", "er range ap");                      /* not the range: "er range 0.5 256" is 16 characters */
+    CHECK(n_cmds == n0, "a300 outside the range: nothing deposited");
     ASK("o", "0.5");
     ST.aperture_current = 0x2000;
     ASK("o", "256.0");
 }
 
+/* HOST judges the aperture's text, nothing deposited: a finite number read whole, otherwise `er range num` (NaN, inf
+ * refused); outside the range of `a` ± 0.05, absolute or relative to the read-back, `er range ap`, a token that keeps
+ * this Pinefeat reply within 15 characters (PROTOCOL.md § 1 rule 4; § 2, line `a5.6`). */
 static void t_aperture_text(void)
 {
     size_t n0;
-    printf("ouverture : ce que la couche HOTE juge elle-même (er range num, er range ap), sans rien déposer\n");
+    printf("aperture: what the HOST layer judges itself (er range num, er range ap), without depositing anything\n");
     ready135();
     aperture135();
     n0 = n_cmds;
@@ -578,17 +773,18 @@ static void t_aperture_text(void)
         ASK(*l, "er range num");
     ASK("a22.06", "er range ap");
     ASK("a1.74", "er range ap");
-    ASK("a+20.3", "er range ap");                /* 1,8 + 20,3 = 22,1 */
+    ASK("a+20.3", "er range ap");                /* 1.8 + 20.3 = 22.1 */
     ASK("a-0.1", "er range ap");
     ASK("a0", "er range ap");
     ASK("a100", "er range ap");
-    CHECK(n_cmds == n0, "rien déposé (%zu)", n_cmds - n0);
+    CHECK(n_cmds == n0, "nothing deposited (%zu)", n_cmds - n0);
 }
 
-/* ─────────────────────────── hors READY (§ 4.5.1, tableau d'état) ─────────────────────────── */
+/* ─────────────────────────── outside READY (PROTOCOL.md § 1 rule 5, § 2) ─────────────────────────── */
 
-/* Réponse attendue par colonne : OFF, états de séquence, FAULT identité établie, FAULT sans identité. NULL : la
- * lettre est jouée ailleurs. */
+/* Expected reply per state column: OFF, sequence states, FAULT with identity established, FAULT without identity;
+ * each as the line of its letter in PROTOCOL.md § 2 states it (`nc` or `er nolens` without a lens, `er busy boot`
+ * during a start-up, `er fault`). NULL: the letter is tested elsewhere. */
 static const struct {
     const char *line, *off, *seq, *fault_id, *fault_noid;
 } COLS[] = {
@@ -600,10 +796,10 @@ static const struct {
     {"d", "nc", "er busy boot", "er fault", "er fault"},
     {"a", "nc", "er busy boot", "er fault", "er fault"},
     {"a5.6", "nc", "er busy boot", "er fault", "er fault"},
-    {"c", "nc", "er busy boot", "er fault", "er fault"},   /* comme f<n> */
+    {"c", "nc", "er busy boot", "er fault", "er fault"},   /* like f<n> */
     {"e", "n", "y", "n", "n"},
     {"h", "er nocap", "er nocap", "er nocap", "er nocap"},
-    {"m100", "nc", "er busy boot", "er fault", "er fault"},   /* comme f100 */
+    {"m100", "nc", "er busy boot", "er fault", "er fault"},   /* like f100 */
     {"m100x", "nc", "er busy boot", "er fault", "er fault"},
     {"js", "er nolens", "er busy boot", "er fault", "er fault"},
     {"jx", "er nolens", "er busy boot", "er fault", "er fault"},
@@ -612,7 +808,7 @@ static const struct {
     {"i", "er nolens", "er busy boot", "SAMYANG AF 135mm F1.8", "er nolens"},
     {"j", "er nolens", "er busy boot", "-", "er nolens"},
     {"jz", "er nocap", "er nocap", "er nocap", "er nocap"},
-    {"m", "er nocap", "er nocap", "er nocap", "er nocap"},       /* des lignes inconnues */
+    {"m", "er nocap", "er nocap", "er nocap", "er nocap"},       /* unknown lines */
     {"ms", "er nocap", "er nocap", "er nocap", "er nocap"},
     {"mg", "er nocap", "er nocap", "er nocap", "er nocap"},
     {"mx", "er nocap", "er nocap", "er nocap", "er nocap"},
@@ -620,16 +816,16 @@ static const struct {
     {"v", V, V, V, V},
     {"DEBUG", "ok reset=poweron dropped=0 move_rc=- refused=0 evq_drop=0 ev_back=0 ev_back_us=0 "
      "tx_wait_us=0 tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok",
+     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok heap_free=0 heap_min=0",
      "ok reset=poweron dropped=0 move_rc=- refused=0 evq_drop=0 ev_back=0 ev_back_us=0 "
      "tx_wait_us=0 tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok",
+     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok heap_free=0 heap_min=0",
      "ok reset=poweron dropped=0 move_rc=- refused=0 evq_drop=0 ev_back=0 ev_back_us=0 "
      "tx_wait_us=0 tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok",
+     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok heap_free=0 heap_min=0",
      "ok reset=poweron dropped=0 move_rc=- refused=0 evq_drop=0 ev_back=0 ev_back_us=0 "
      "tx_wait_us=0 tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok"},
+     "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok heap_free=0 heap_min=0"},
     {"s3", "ok", "ok", "ok", "ok"},
     {"cm", "er nocap", "er nocap", "er nocap", "er nocap"},
     {"l", "er nocap focal", "er nocap focal", "er nocap focal", "er nocap focal"},
@@ -641,11 +837,11 @@ static const struct {
     {"ua", "er nocap", "er nocap", "er nocap", "er nocap"},
     {"p", "er nocap", "er nocap", "er nocap", "er nocap"},
     {"pm1", "er nocap", "er nocap", "er nocap", "er nocap"},
-    {"g", "-", "-", "-", "-"},                       /* une lecture pure, dans tout état */
+    {"g", "-", "-", "-", "-"},                       /* a pure read, in every state */
     {"gx", "er nocap", "er nocap", "er nocap", "er nocap"},
-    {"z", "-", "-", "-", "-"},                       /* le capteur de la carte, dans tout état ; inconnu ici */
+    {"z", "-", "-", "-", "-"},                       /* the board sensor, in every state; unknown here */
     {"zx", "er nocap", "er nocap", "er nocap", "er nocap"},
-    {"x", "poweron 0", "poweron 0", "poweron 0", "poweron 0"},   /* le dernier redémarrage de la carte, dans tout état */
+    {"x", "poweron 0", "poweron 0", "poweron 0", "poweron 0"},   /* the board's last restart, in every state */
     {"x0", "er nocap", "er nocap", "er nocap", "er nocap"},
     {"xa", "er nocap", "er nocap", "er nocap", "er nocap"},
 };
@@ -665,95 +861,102 @@ static void column(uint8_t s, bool id, const char *name, size_t k)
         }
         ST.mark_valid = false;
         n0 = n_cmds;
-        CHECK(is(COLS[i].line, want), "%s : « %s » -> « %s », attendu « %s »", name, COLS[i].line, R, want);
-        CHECK(n_cmds == n0, "%s : « %s » ne dépose rien", name, COLS[i].line);
+        CHECK(is(COLS[i].line, want), "%s: '%s' -> '%s', expected '%s'", name, COLS[i].line, R, want);
+        CHECK(n_cmds == n0, "%s: '%s' deposits nothing", name, COLS[i].line);
     }
 }
 
+/* Outside READY a letter that needs the lens answers by state, never with a value and never with a deposit: COLS,
+ * from PROTOCOL.md § 1 rule 5, § 2 and § 7 (`er busy boot` from `powering` to `restoring` and in `recovering`, `e`
+ * `y` there). The letters served in any state and the unknown lines keep their reply; in FAULT, an identity
+ * established by the name or by the LensType2 code alone serves `i`, `j` and `o` as in READY. */
 static void t_states(void)
 {
-    printf("hors READY : chaque lettre dans chaque colonne du tableau d'état (OFF, séquence, FAULT), rien déposé\n");
+    printf("outside READY: each letter in each column of the state table (OFF, sequence, FAULT), nothing deposited\n");
     column(SESSION_OFF, false, "off", 0);
     for (size_t i = 0; i < sizeof SEQ_STATES; i++) column(SEQ_STATES[i], true, bsk_state_name(SEQ_STATES[i]), 1);
-    column(SESSION_FAULT, true, "fault (identité établie)", 2);
-    column(SESSION_FAULT, false, "fault (sans identité)", 3);
+    column(SESSION_FAULT, true, "fault (identity established)", 2);
+    column(SESSION_FAULT, false, "fault (without identity)", 3);
     fresh();
     state(SESSION_FAULT);
-    ST.lens_id_product = 0xC93A;   /* un code sans nom : identité établie par le code seul */
+    ST.lens_id_product = 0xC93A;   /* a code without a name: identity established by the code only */
     ASK("o", "er nocap ap");
     ASK("i", "Samyang AF 24mm F1.8");
 }
 
-/* q, b, p0, p1 hors READY : ils déposent (§ 4.5.1). */
+/* q, b, p0, p1 outside READY: they deposit (PROTOCOL.md § 2, lines `q`, `p0` / `p1`, `b`). */
 static void t_state_commands(void)
 {
     size_t n0;
-    printf("hors READY : q, b, p0, p1 ; le maintien de p0, lu dans l'instantané\n");
-    fresh();                                        /* OFF, D2 absent, pas de maintien */
+    printf("outside READY: q, b, p0, p1; the p0 hold, read in the snapshot\n");
+    fresh();                                        /* OFF, D2 absent, no hold */
     n0 = n_cmds; ASK("b", "er nolens");
-    CHECK(n_cmds == n0, "b en OFF sans p0 : er nolens, rien déposé");
+    CHECK(n_cmds == n0, "b in OFF without p0: er nolens, nothing deposited");
     n0 = n_cmds; ASK("q", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), "q en OFF : CMD_FOCUS_STOP, ok (q passe toujours)");
+    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), "q in OFF: CMD_FOCUS_STOP, ok (q always passes)");
     n0 = n_cmds; ASK("p1", "ok");
-    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 en OFF : CMD_ATTACH, ok (p1 autorise l'alimentation, comme la v1)");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 in OFF: CMD_ATTACH, ok (p1 allows the power supply, like the v1)");
     n0 = n_cmds; ASK("p0", "ok");
-    CHECK(deposited(n0, CMD_DETACH, 0), "p0 en OFF : CMD_DETACH, ok");
+    CHECK(deposited(n0, CMD_DETACH, 0), "p0 in OFF: CMD_DETACH, ok");
     n0 = n_cmds; ASK("b", "ok");
-    CHECK(deposited(n0, CMD_ATTACH, 0), "b en OFF après p0 : CMD_ATTACH, ok (b lève le maintien de p0, comme la v1)");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "b in OFF after p0: CMD_ATTACH, ok (b lifts the p0 hold, like the v1)");
     n0 = n_cmds; ASK("b", "er nolens");
-    CHECK(n_cmds == n0, "b a levé le maintien : de nouveau er nolens");
+    CHECK(n_cmds == n0, "b lifted the hold: er nolens again");
     ASK("p0", "ok");
     ASK("p1", "ok");
     n0 = n_cmds; ASK("b", "er nolens");
-    CHECK(n_cmds == n0, "p1 a levé le maintien");
+    CHECK(n_cmds == n0, "p1 lifted the hold");
     ASK("p0", "ok");
     RULE = E_BUSY;
     ASK("p1", "er busy");
     n0 = n_cmds; ASK("b", "ok");
-    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 refusé ne lève pas le maintien");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 refused does not lift the hold");
 
     for (size_t i = 0; i < sizeof SEQ_STATES; i++) {
         fresh();
         state(SEQ_STATES[i]);
         n0 = n_cmds; ASK("b", "ok");
-        CHECK(deposited(n0, CMD_ATTACH, 0), "%s : b -> CMD_ATTACH (b redémarre depuis tout état)", bsk_state_name(SEQ_STATES[i]));
+        CHECK(deposited(n0, CMD_ATTACH, 0), "%s: b -> CMD_ATTACH (b restarts from any state)", bsk_state_name(SEQ_STATES[i]));
         RULE = E_BUSY;
         ASK("p0", "er busy boot");
         n0 = n_cmds; ASK("p1", "ok");
-        CHECK(n_cmds == n0, "%s : p1 -> ok, rien déposé (la séquence en cours continue, ticket #686)", bsk_state_name(SEQ_STATES[i]));
+        CHECK(n_cmds == n0, "%s: p1 -> ok, nothing deposited (the running sequence continues, ticket #686)", bsk_state_name(SEQ_STATES[i]));
         if (SEQ_STATES[i] != SESSION_HOMING) ASK("q", "ok");
     }
     fresh();
     state(SESSION_HOMING);
     RULE = E_BUSY;
-    ASK("q", "er busy home");                       /* q n'arrête pas un homing */
+    ASK("q", "er busy home");                       /* q does not stop a homing */
     fresh();
     state(SESSION_IDENTIFYING);
     RULE = E_BUSY;
-    ASK("q", "er busy home");                       /* ni le 0x10 de l'init : la session le refuse de même */
+    ASK("q", "er busy home");                       /* nor the init's 0x10: the session refuses it likewise */
 
     fresh();
     state(SESSION_FAULT);
     ST.last_error = E_LOST;
     n0 = n_cmds; ASK("b", "ok");
-    CHECK(deposited(n0, CMD_CLEAR_FAULT, 0), "b en FAULT : CMD_CLEAR_FAULT");
+    CHECK(deposited(n0, CMD_CLEAR_FAULT, 0), "b in FAULT: CMD_CLEAR_FAULT");
     n0 = n_cmds; ASK("p0", "ok");
-    CHECK(deposited(n0, CMD_DETACH, 0), "p0 en FAULT : CMD_DETACH (p0 accepté en FAULT)");
+    CHECK(deposited(n0, CMD_DETACH, 0), "p0 in FAULT: CMD_DETACH (p0 accepted in FAULT)");
     state(SESSION_FAULT);
     n0 = n_cmds; ASK("p1", "ok");
-    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 en FAULT : CMD_ATTACH");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "p1 in FAULT: CMD_ATTACH");
     state(SESSION_FAULT);
     n0 = n_cmds; ASK("q", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), "q en FAULT : ok");
+    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), "q in FAULT: ok");
 }
 
-/* ─────────────────────────── last_op et move_rc (§ 4.5.3) ─────────────────────────── */
+/* ─────────────────────────── last_op and move_rc (PROTOCOL.md § 5, § 2 line `g`) ─────────────────────────── */
 
 static uint32_t seq_of_last(void) { return last_cmd() ? last_cmd()->seq : 0; }
 
+/* `last_op` of `t` is the result of the last start-up, written on arrival only: `-:ok` before the first, `boot:ok` on
+ * arrival in READY, `boot:er:"<token>"` on arrival in FAULT; the states between, a homing and a read without a state
+ * change write nothing, and a goto is not an operation of it (PROTOCOL.md § 5, `last_op`). */
 static void t_last_op(void)
 {
-    printf("last_op : arrivées de la session (boot:…), le plus récent l'emporte ; aucun home:…\n");
+    printf("last_op: arrivals of the session (boot:…), the most recent wins; no home:…\n");
     fresh();
     TKEY("last_op", "-:ok");
     DKEY("move_rc", "-");
@@ -761,34 +964,38 @@ static void t_last_op(void)
     state(SESSION_HOMING); bsk_host_observe();
     TKEY("last_op", "-:ok");
     state(SESSION_READY); bsk_host_observe();
-    TKEY("last_op", "boot:ok");                     /* l'arrivée du démarrage automatique */
+    TKEY("last_op", "boot:ok");                     /* the arrival of the automatic startup */
     bsk_host_observe();
-    TKEY("last_op", "boot:ok");                     /* une lecture sans changement d'état n'est pas une arrivée */
+    TKEY("last_op", "boot:ok");                     /* a read without a state change is not an arrival */
 
-    ASK("b", "ok");                                 /* CMD_ATTACH, puis la session redémarre */
+    ASK("b", "ok");                                 /* CMD_ATTACH, then the session restarts */
     state(SESSION_POWERING); bsk_host_observe();
     state(SESSION_RECOVERING); bsk_host_observe();
     state(SESSION_FAULT); ST.last_error = E_LOST; bsk_host_observe();
-    TKEY("last_op", "boot:er:\"lost\"");            /* FAULT après la reprise : une arrivée */
+    TKEY("last_op", "boot:er:\"lost\"");            /* FAULT after the resumption: an arrival */
 
     ASK("p1", "ok");
     state(SESSION_POWERING); ST.last_error = E_OK; bsk_host_observe();
-    TKEY("last_op", "boot:er:\"lost\"");            /* POWERING n'est pas une arrivée */
+    TKEY("last_op", "boot:er:\"lost\"");            /* POWERING is not an arrival */
     state(SESSION_READY); bsk_host_observe();
-    TKEY("last_op", "boot:ok");                     /* toute arrivée, p1 compris */
+    TKEY("last_op", "boot:ok");                     /* any arrival, p1 included */
     state(SESSION_HOMING); bsk_host_observe();
-    TKEY("last_op", "boot:ok");                     /* un homing en cours ne change rien */
+    TKEY("last_op", "boot:ok");                     /* a homing in progress changes nothing */
 
-    fresh();                                        /* le 0x10 de l'init dit l'échec (10 01) */
+    fresh();                                        /* the init's 0x10 reports the failure (10 01) */
     state(SESSION_IDENTIFYING); bsk_host_observe();
     state(SESSION_FAULT); ST.last_error = E_HOME_FAILED; bsk_host_observe();
     TKEY("last_op", "boot:er:\"home_failed\"");
 }
 
+/* `move_rc` of `DEBUG` and `g` report the tracked moves only (`f<n>`, `f±n`, `m<n>`, `jg`, the button's goto under
+ * BSK_SEQ_BOARD), at their final ack: `ok`, `stall`, `aborted` by `q`, `-` when the move ends outside READY; a refusal
+ * and `q`'s own ack write nothing. `g` keeps its result until the next end and turns `unconfirmed` when the session's
+ * stop_unconfirmed count changes, `move_rc` unchanged (PROTOCOL.md § 2, line `g`; § 3, `DEBUG`; bsk_contract.h). */
 static void t_move_rc(void)
 {
     uint32_t g;
-    printf("move_rc (DEBUG) et g : l'accusé final de GOTO et de MOVE ; aborted par q ; - quand la session quitte READY ; le goto du bouton\n");
+    printf("move_rc (DEBUG) and g: the final ack of GOTO and of MOVE; aborted by q; - when the session leaves READY; the button's goto\n");
     ready135();
     DKEY("move_rc", "-");
     ASK("g", "-");
@@ -800,7 +1007,7 @@ static void t_move_rc(void)
     push(g, ACK_COMPLETED, E_OK); ST.motion_state = MOTION_ARRIVED; ST.moving = false; bsk_host_observe();
     DKEY("move_rc", "ok");
     ASK("g", "ok");
-    TKEY("last_op", "boot:ok");                     /* un goto n'est pas une opération de last_op */
+    TKEY("last_op", "boot:ok");                     /* a goto is not a last_op operation */
 
     ASK("f+100", "ok");
     g = seq_of_last();
@@ -810,7 +1017,7 @@ static void t_move_rc(void)
 
     ASK("f20000", "ok");
     g = seq_of_last();
-    EXTRA[0] = (bsk_ack_t){g, ACK_FAILED, E_ABORTED};   /* l'accusé du goto arrêté, dans le dépôt de q */
+    EXTRA[0] = (bsk_ack_t){g, ACK_FAILED, E_ABORTED};   /* the ack of the stopped goto, within q's deposit */
     n_extra = 1;
     ASK("q", "ok");
     DKEY("move_rc", "aborted");
@@ -819,7 +1026,7 @@ static void t_move_rc(void)
     ASK("f20000", "ok");
     g = seq_of_last();
     push(g, ACK_FAILED, E_ABORTED);
-    state(SESSION_OFF); bsk_host_observe();         /* D2 retombe pendant le goto : le déplacement en vol est oublié */
+    state(SESSION_OFF); bsk_host_observe();         /* D2 drops during the goto: the move in flight is forgotten */
     DKEY("move_rc", "-");
     ASK("g", "-");
 
@@ -830,16 +1037,16 @@ static void t_move_rc(void)
     ASK("g", "ok");
     ASK("f21000", "ok");
     push(seq_of_last(), ACK_FAILED, E_LOST);
-    state(SESSION_RECOVERING); bsk_host_observe();  /* perte : oublié aussi */
+    state(SESSION_RECOVERING); bsk_host_observe();  /* loss: forgotten too */
     DKEY("move_rc", "-");
     ASK("g", "-");
 
     ready135();
     ASK("f25000", "ok");
-    ASK("q", "ok");                                 /* la session scriptée n'arrête pas le goto : q finit seul */
+    ASK("q", "ok");                                 /* the scripted session does not stop the goto: q finishes alone */
     bsk_host_observe();
     DKEY("move_rc", "-");
-    ASK("g", "-");                           /* l'accusé final de q ne finit pas le goto */
+    ASK("g", "-");                           /* q's final ack does not finish the goto */
 
     ready135();
     ST.mark_valid = true;
@@ -847,20 +1054,20 @@ static void t_move_rc(void)
     ASK("jg", "ok");
     push(seq_of_last(), ACK_COMPLETED, E_OK); bsk_host_observe();
     DKEY("move_rc", "ok");
-    ASK("g", "ok");                          /* jg est un goto */
+    ASK("g", "ok");                          /* jg is a goto */
     ASK("m25000", "ok");
     push(seq_of_last(), ACK_FAILED, E_STALL); bsk_host_observe();
     DKEY("move_rc", "stall");
-    ASK("g", "stall");                       /* m<n> aussi */
+    ASK("g", "stall");                       /* m<n> too */
 
     ready135();
     RULE = E_BUSY;
     ASK("f100", "er busy");
     push(seq_of_last(), ACK_COMPLETED, E_OK); bsk_host_observe();
     DKEY("move_rc", "-");
-    ASK("g", "-");                           /* un refus n'est pas un vol */
+    ASK("g", "-");                           /* a refusal is not in flight */
 
-    ready135();                                     /* le goto du bouton du fût, BSK_SEQ_BOARD */
+    ready135();                                     /* the barrel button's goto, BSK_SEQ_BOARD */
     push(BSK_SEQ_BOARD, ACK_ACCEPTED, E_OK); bsk_host_observe();
     DKEY("move_rc", "-");
     ASK("g", "-");
@@ -870,86 +1077,90 @@ static void t_move_rc(void)
     push(BSK_SEQ_BOARD, ACK_REJECTED, E_LIMIT); bsk_host_observe();
     push(BSK_SEQ_BOARD, ACK_COMPLETED, E_OK); bsk_host_observe();
     DKEY("move_rc", "stall");
-    ASK("g", "stall");                       /* refusé : pas un vol, son final n'est pas lu */
+    ASK("g", "stall");                       /* refused: not in flight, its final is not read */
     push(BSK_SEQ_BOARD, ACK_ACCEPTED, E_OK); bsk_host_observe();
     push(BSK_SEQ_BOARD, ACK_COMPLETED, E_OK); bsk_host_observe();
     DKEY("move_rc", "ok");
     ASK("g", "ok");
 
-    ready135();                                     /* g : gardé jusqu'à la fin du suivant, sortie de READY comprise */
+    ready135();                                     /* g: kept until the next one ends, leaving READY included */
     ASK("f20000", "ok");
     push(seq_of_last(), ACK_FAILED, E_STALL); bsk_host_observe();
     ASK("f21000", "ok");
     ST.motion_state = MOTION_MOVING; ST.moving = true; bsk_host_observe();
-    ASK("g", "stall");                              /* en vol : le résultat du précédent */
+    ASK("g", "stall");                              /* in flight: the result of the previous one */
     push(seq_of_last(), ACK_COMPLETED, E_OK); ST.motion_state = MOTION_ARRIVED; ST.moving = false; bsk_host_observe();
     state(SESSION_RECOVERING); bsk_host_observe();
-    ASK("g", "ok");                                 /* fini en READY, puis la perte : gardé */
+    ASK("g", "ok");                                 /* finished in READY, then the loss: kept */
     state(SESSION_READY); bsk_host_observe();
     ASK("g", "ok");
-    CHECK(n_cmds == 2, "g ne dépose rien (%zu)", n_cmds);
+    CHECK(n_cmds == 2, "g deposits nothing (%zu)", n_cmds);
 
-    ready135();                                     /* l'arrêt non confirmé : le compteur de la session change */
+    ready135();                                     /* the unconfirmed stop: the session's counter changes */
     ASK("f20000", "ok");
     EXTRA[0] = (bsk_ack_t){seq_of_last(), ACK_FAILED, E_ABORTED};
     n_extra = 1;
     ASK("q", "ok");
     ASK("g", "aborted");
     ST.stop_unconfirmed = 1; bsk_host_observe();
-    ASK("g", "unconfirmed");                        /* aborted -> unconfirmed, l'abandon 4,5 s après q */
-    DKEY("move_rc", "aborted");                     /* DEBUG ne change pas */
+    ASK("g", "unconfirmed");                        /* aborted -> unconfirmed, the give-up 4.5 s after q */
+    DKEY("move_rc", "aborted");                     /* DEBUG does not change */
     bsk_host_observe();
     ASK("g", "unconfirmed");
     ASK("f21000", "ok");
     ST.motion_state = MOTION_MOVING; ST.moving = true; bsk_host_observe();
-    ASK("g", "unconfirmed");                        /* en vol : le résultat du précédent */
+    ASK("g", "unconfirmed");                        /* in flight: the result of the previous one */
     push(seq_of_last(), ACK_COMPLETED, E_OK); ST.motion_state = MOTION_ARRIVED; ST.moving = false; bsk_host_observe();
-    ASK("g", "ok");                                 /* le compteur n'a pas changé : la fin suivante l'emporte */
+    ASK("g", "ok");                                 /* the counter has not changed: the next end wins */
     ASK("f22000", "ok");
     push(seq_of_last(), ACK_FAILED, E_STALL); bsk_host_observe();
     ASK("g", "stall");
     ST.stop_unconfirmed = 2; bsk_host_observe();
-    ASK("g", "unconfirmed");                        /* STALLED, puis son 0x1C abandonné : le plus grave l'emporte */
+    ASK("g", "unconfirmed");                        /* STALLED, then its abandoned 0x1C: the most serious wins */
     DKEY("move_rc", "stall");
     state(SESSION_OFF); bsk_host_observe();
-    ASK("g", "unconfirmed");                        /* gardé, sortie de READY comprise */
+    ASK("g", "unconfirmed");                        /* kept, leaving READY included */
     ST.stop_unconfirmed = 0xFFFF; bsk_host_observe();
     state(SESSION_READY);
     ASK("f20000", "ok");
     push(seq_of_last(), ACK_COMPLETED, E_OK); bsk_host_observe();
     ST.stop_unconfirmed = 0; bsk_host_observe();
-    ASK("g", "unconfirmed");                        /* modulo 2^16 : 0xFFFF -> 0 est un changement */
+    ASK("g", "unconfirmed");                        /* modulo 2^16: 0xFFFF -> 0 is a change */
 }
 
-/* ─────────────────────────── t (§ 4.5.3) ─────────────────────────── */
+/* ─────────────────────────── t (PROTOCOL.md § 5) ─────────────────────────── */
 
+/* `t` is the state of the board and nothing else: the nine keys of PROTOCOL.md § 5 in their order, `ext=1` first, no
+ * key that another letter or `DEBUG` returns; `power_off` is the hold the session publishes, set by `p0`, lifted by
+ * `p1` or `b`, not by a refused `p1`. `i`: the lens's own name, else the generated LensType2 table, else `#<code>`,
+ * `-` without a 0x07 (§ 2, line `i`). */
 static void t_line_t(void)
 {
     size_t n0;
-    /* Les clés que `t` ne porte pas : doublons d'une autre lettre (fw : v ; id : i ; mark : la marque ; min, max : r ;
-     * module : n), clés sans source dans la carte (caps, limits_focal, limits_src, home, focal_nom, session,
-     * boot_step, boot_reason, power, stored, sw, uptime), diagnostic de DEBUG (reset, dropped, move_rc). */
+    /* The keys `t` does not carry: duplicates of another letter (fw: v; id: i; mark: the mark; min, max: r;
+     * module: n), keys with no source in the board (caps, limits_focal, limits_src, home, focal_nom, session,
+     * boot_step, boot_reason, power, stored, sw, uptime), DEBUG diagnostics (reset, dropped, move_rc). */
     static const char *const gone[] = {"fw", "reset", "module", "caps", "id", "limits_focal", "limits_src", "mark", "min", "max",
                                        "home", "focal_nom", "session", "boot_step", "boot_reason", "power", "stored", "dropped",
                                        "move_rc", "sw", "uptime"};
-    printf("t : l'état de la carte seul, ext=1 en tête, aucun champ retiré ; i : le nom, la table de repli, "
+    printf("t: the board state alone, ext=1 first, no field removed; i: the name, the fallback table, "
            "#<code>, -\n");
     ready135();
     ASK("t", "ext=1 present=1 boot_state=ready busy=- power_off=0 last_op=boot:ok mf=- oss=- ring=-");
-    aperture135();                                   /* tout ce que l'instantané publie : t n'en dit pas plus */
+    aperture135();                                   /* everything the snapshot publishes: t says no more */
     ST.mark_valid = true;
     ST.mark_position = 16340;
     ST.ring = RING_APERTURE;
     ST.mf = BSK_NO;
     ST.oss = BSK_YES;
     ASK("t", "ext=1 present=1 boot_state=ready busy=- power_off=0 last_op=boot:ok mf=0 oss=1 ring=ap");
-    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) CHECK(!tkey(gone[i]), "clé %s retirée (« %s »)", gone[i], R);
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) CHECK(!tkey(gone[i]), "key %s removed ('%s')", gone[i], R);
     ST.lens_name[0] = 0;
-    ASK("i", "#8");                                  /* le LensType2 du 135 n'est pas dans la table ExifTool */
+    ASK("i", "#8");                                  /* the 135's LensType2 is not in the ExifTool table */
     ST.lens_id_product = 13;
-    ASK("i", "Samyang AF 35-150mm F2-2.8");          /* sans nom : la table de repli (lens_names.c, code 13) */
+    ASK("i", "Samyang AF 35-150mm F2-2.8");          /* no name: the fallback table (lens_names.c, code 13) */
     ST.lens_id_product = 0x7777;
-    ASK("i", "#30583");                              /* ni nom ni entrée : #<code> */
+    ASK("i", "#30583");                              /* neither name nor entry: #<code> */
     ST.lens_id_product = 0;
     ASK("i", "-");
 
@@ -964,7 +1175,7 @@ static void t_line_t(void)
     state(SESSION_FAULT);
     ASK("t", "ext=1 present=1 boot_state=fault busy=- power_off=0 last_op=-:ok mf=- oss=- ring=-");
 
-    printf("  power_off : le maintien de p0, levé par p1 et par b\n");
+    printf("  power_off: the p0 hold, lifted by p1 and by b\n");
     fresh();
     ASK("p0", "ok");
     TKEY("power_off", "1");
@@ -973,103 +1184,111 @@ static void t_line_t(void)
     ASK("p0", "ok");
     RULE = E_BUSY;
     ASK("p1", "er busy");
-    TKEY("power_off", "1");                         /* un p1 refusé ne lève rien */
+    TKEY("power_off", "1");                         /* a refused p1 lifts nothing */
     ASK("b", "ok");
     TKEY("power_off", "0");
 
-    printf("  power_off et b : le maintien publié par la session, sans p0 de HOTE\n");
+    printf("  power_off and b: the hold published by the session, without p0 from HOST\n");
     fresh();
     ST.held = true;
     TKEY("power_off", "1");
     n0 = n_cmds; ASK("b", "ok");
-    CHECK(deposited(n0, CMD_ATTACH, 0), "b en OFF, maintien publié sans p0 : CMD_ATTACH, ok");
+    CHECK(deposited(n0, CMD_ATTACH, 0), "b in OFF, hold published without p0: CMD_ATTACH, ok");
     TKEY("power_off", "0");
     ASK("p0", "ok");
-    ST.held = false;                                /* levé hors HOTE */
+    ST.held = false;                                /* lifted outside HOST */
     TKEY("power_off", "0");
     n0 = n_cmds; ASK("b", "er nolens");
-    CHECK(n_cmds == n0, "b en OFF, maintien levé hors HOTE : er nolens, rien déposé");
+    CHECK(n_cmds == n0, "b in OFF, hold lifted outside HOST: er nolens, nothing deposited");
 }
 
-/* Les compteurs du temps réel de `DEBUG`, tous à zéro (bsk_session_debug), puis les marges de pile, à zéro
- * (bsk_host_stacks), puis les FAULT des rails, à zéro (bsk_session_debug), puis la pile du capteur, à zéro, puis la NVS
- * saine (bsk_session_debug). */
+/* The real-time counters of `DEBUG`, all zero (bsk_session_debug), then the stack margins, zero (bsk_host_stacks),
+ * then the rail FAULTs, zero (bsk_session_debug), then the sensor stack, zero, then the NVS healthy
+ * (bsk_session_debug), then the heap, zero (bsk_host_heap). */
 #define ZERO " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 tx_timeout=0 pair_late=0 pair_late_us=0" STK0
 #define STK0 " stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 stack_journal=0" FLT0
 #define FLT0 " fault_motor=0 fault_logic=0" SNS0
 #define SNS0 " stack_sensor=0" NVS0
-#define NVS0 " nvs=ok"
+#define NVS0 " nvs=ok" HEAP0
+#define HEAP0 " heap_free=0 heap_min=0"
 
-/* `DEBUG` : le diagnostic, hors de `t`, une ligne `ok clé=valeur…`, dans tout état (t_states), rien déposé. */
+/* `DEBUG`: the diagnostics, outside `t`, one line `ok key=value…`, in every state (t_states), nothing deposited. */
 static void t_debug(void)
 {
     size_t n0;
-    printf("DEBUG : reset, dropped, move_rc, refused, les compteurs du temps réel, les marges de pile, les FAULT des "
-           "rails, la pile du capteur, la NVS ; v rend la version donnée à bsk_host_init\n");
+    printf("DEBUG: reset, dropped, move_rc, refused, the real-time counters, the stack margins, the FAULTs of the "
+           "rails, the sensor stack, the NVS, the heap; v returns the version given to bsk_host_init\n");
     ready135();
     n0 = n_cmds;
     ASK("DEBUG", "ok reset=poweron dropped=0 move_rc=- refused=0" ZERO);
     bsk_journal_lost();
     bsk_journal_lost();
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" ZERO);
-    REFUSED = 7;                                     /* le compteur de bench_core, tel qu'il le rend */
+    REFUSED = 7;                                     /* bench_core's counter, as it returns it */
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=7" ZERO);
     REFUSED = 0;
-    /* chaque compteur de bsk_session_debug à sa clé : sept valeurs distinctes, l'une à 2^32 − 1 */
+    /* each bsk_session_debug counter at its key: seven distinct values, one at 2^32 − 1 */
     DBG = (bsk_session_debug_t){.evq_drop = 11, .ev_back = 12, .ev_back_us = 13, .tx_wait_us = 14, .tx_timeout = 15,
                                 .pair_late = 16, .pair_late_us = 4294967295u};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0 evq_drop=11 ev_back=12 ev_back_us=13 tx_wait_us=14 "
                  "tx_timeout=15 pair_late=16 pair_late_us=4294967295" STK0);
     DBG = (bsk_session_debug_t){0};
-    /* chaque marge de pile à sa clé, après les compteurs (PROTOCOL.md § 3) : cinq valeurs distinctes, l'une à 2^32 − 1 */
+    /* each stack margin at its key, after the counters (PROTOCOL.md § 3): five distinct values, one at 2^32 − 1 */
     STACKS = (bsk_host_stacks_t){.session = 2100, .phy = 1300, .usb_rx = 2900, .store = 700, .journal = 4294967295u};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
                  "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=2100 stack_phy=1300 stack_usb_rx=2900 stack_store=700 "
                  "stack_journal=4294967295" FLT0);
     STACKS = (bsk_host_stacks_t){0};
-    /* les FAULT des rails, en fin de ligne, après les marges (PROTOCOL.md § 3), chacun à sa clé : deux valeurs
-     * distinctes, l'une à 2^32 − 1 */
+    /* the rail FAULTs, at the end of the line, after the margins (PROTOCOL.md § 3), each at its key: two distinct
+     * values, one at 2^32 − 1 */
     DBG = (bsk_session_debug_t){.fault_motor = 3, .fault_logic = 4294967295u};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
                  "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
                  "stack_journal=0 fault_motor=3 fault_logic=4294967295" SNS0);
     DBG = (bsk_session_debug_t){0};
-    /* la marge de pile du capteur, en fin de ligne, après les FAULT (PROTOCOL.md § 3) */
+    /* the sensor's stack margin, at the end of the line, after the FAULTs (PROTOCOL.md § 3) */
     STACKS = (bsk_host_stacks_t){.sensor = 4294967295u};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
                  "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
                  "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=4294967295" NVS0);
     STACKS = (bsk_host_stacks_t){0};
-    /* l'état de la NVS, en fin de ligne, après la pile du capteur (PROTOCOL.md § 3) : chacun des trois */
+    /* the NVS state, at the end of the line, after the sensor stack (PROTOCOL.md § 3): each of the three */
     DBG = (bsk_session_debug_t){.nvs = BSK_STORE_NVS_ERASED};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
                  "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=erased");
+                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=erased" HEAP0);
     DBG = (bsk_session_debug_t){.nvs = BSK_STORE_NVS_BROKEN};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
                  "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=er");
+                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=er" HEAP0);
     DBG = (bsk_session_debug_t){.nvs = BSK_STORE_NVS_OK};
     ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
                  "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
-                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok");
+                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok heap_free=0 heap_min=0");
     DBG = (bsk_session_debug_t){0};
-    ASK("DEBUG ", "er nocap");                       /* une ligne reconnue exactement */
+    /* the heap, at the end of the line, after the NVS (PROTOCOL.md § 3): free now, then its low-water mark, two
+     * distinct values, one at 2^32 − 1 */
+    HEAP = (bsk_host_heap_t){.free_now = 187654, .free_min = 4294967295u};
+    ASK("DEBUG", "ok reset=poweron dropped=2 move_rc=- refused=0" " evq_drop=0 ev_back=0 ev_back_us=0 tx_wait_us=0 "
+                 "tx_timeout=0 pair_late=0 pair_late_us=0 stack_session=0 stack_phy=0 stack_usb_rx=0 stack_store=0 "
+                 "stack_journal=0 fault_motor=0 fault_logic=0 stack_sensor=0 nvs=ok heap_free=187654 heap_min=4294967295");
+    HEAP = (bsk_host_heap_t){0};
+    ASK("DEBUG ", "er nocap");                       /* a line recognized exactly */
     ASK("DEBUG ALL", "er nocap");
     ASK("DEBUGX", "er nocap");
     ASK("Debug", "er nocap");
-    CHECK(n_cmds == n0, "DEBUG : rien déposé (%zu)", n_cmds - n0);
-    bsk_host_init("7.3", "task_wdt", clock_us);      /* une autre carte : v et reset sont ceux qu'on lui donne */
+    CHECK(n_cmds == n0, "DEBUG: nothing deposited (%zu)", n_cmds - n0);
+    bsk_host_init("7.3", "task_wdt", clock_us);      /* another board: v and reset are the ones it is given */
     ASK("v", "7.3");
     ASK("DEBUG", "ok reset=task_wdt dropped=2 move_rc=- refused=0" ZERO);
 }
 
-/* ─────────────────────────── `x`, le dernier redémarrage de la carte (PROTOCOL.md § 2) ─────────────────────────── */
+/* ─────────────────────────── `x`, the board's last restart (PROTOCOL.md § 2) ─────────────────────────── */
 
-/* `x` : la cause que la carte donne à bsk_host_init, chacun des dix jetons de PROTOCOL.md, puis le temps écoulé depuis ce
- * redémarrage, en ms, lu à l'horloge donnée à bsk_host_init au moment de la ligne ; dans chaque état, objectif ou non
- * (aussi t_states), rien déposé. Les attendus sont écrits à la main : ms entières, tronquées ; au-delà de 2^32 ms (49,7
- * jours), sans retour à 0. `t` et `DEBUG` n'en changent pas (t_line_t, t_debug, attendus exacts). */
+/* `x`: the cause the board gives bsk_host_init, each of the ten tokens of PROTOCOL.md, then the time elapsed since
+ * that restart, in ms, read from the clock given to bsk_host_init at the time of the line; in every state, lens or
+ * not (also t_states), nothing deposited. The expected values are written by hand: whole ms, truncated; beyond
+ * 2^32 ms (49.7 days), no wrap to 0. `t` and `DEBUG` do not change (t_line_t, t_debug, exact expected values). */
 static void t_boot(void)
 {
     static const struct {
@@ -1084,14 +1303,14 @@ static void t_boot(void)
         {"task_wdt", 73412000, "task_wdt 73412"},
         {"wdt", 4294967295000u, "wdt 4294967295"},
         {"brownout", 4294967296000u, "brownout 4294967296"},
-        {"usb", 4320000000000u, "usb 4320000000"},                /* 50 jours */
+        {"usb", 4320000000000u, "usb 4320000000"},                /* 50 days */
         {"jtag", 18446744073709551615u, "jtag 18446744073709551"},
         {"unknown", 2500, "unknown 2"},
     };
     static const uint8_t STATES[] = {SESSION_OFF, SESSION_POWERING, SESSION_IDENTIFYING, SESSION_HOMING, SESSION_RESTORING,
                                      SESSION_READY, SESSION_RECOVERING, SESSION_FAULT};
     size_t n0;
-    printf("x : la cause du dernier redémarrage de la carte et le temps écoulé depuis, en ms, dans tout état, rien déposé\n");
+    printf("x: the cause of the board's last restart and the time elapsed since, in ms, in any state, nothing deposited\n");
     for (size_t i = 0; i < sizeof BOOTS / sizeof BOOTS[0]; i++) {
         for (size_t k = 0; k < sizeof STATES; k++) {
             fresh();
@@ -1099,31 +1318,31 @@ static void t_boot(void)
             state(STATES[k]);
             CLOCK = BOOTS[i].us;
             n0 = n_cmds;
-            CHECK(is("x", BOOTS[i].want), "%s : « x » -> « %s », attendu « %s »", bsk_state_name(STATES[k]), R,
+            CHECK(is("x", BOOTS[i].want), "%s: 'x' -> '%s', expected '%s'", bsk_state_name(STATES[k]), R,
                   BOOTS[i].want);
-            CHECK(n_cmds == n0, "%s : « x » ne dépose rien", bsk_state_name(STATES[k]));
+            CHECK(n_cmds == n0, "%s: 'x' deposits nothing", bsk_state_name(STATES[k]));
         }
     }
-    /* le temps est lu à chaque ligne, pas à l'init ; deux redémarrages de même cause : le temps recule */
+    /* the time is read on each line, not at init; two restarts with the same cause: the time goes backwards */
     ready135();
     bsk_host_init(VERSION, "task_wdt", clock_us);
     CLOCK = 5000;
     ASK("x", "task_wdt 5");
     CLOCK = 61005000;
     ASK("x", "task_wdt 61005");
-    bsk_host_init(VERSION, "task_wdt", clock_us);    /* la carte redémarre, même cause : son horloge repart de 0 */
+    bsk_host_init(VERSION, "task_wdt", clock_us);    /* the board restarts, same cause: its clock starts again from 0 */
     CLOCK = 812000;
     ASK("x", "task_wdt 812");
-    ASK("x ", "er nocap");                           /* une ligne reconnue exactement */
-    ASK("X", "er nocap");                            /* une majuscule : le labo, qui ne la connaît pas */
+    ASK("x ", "er nocap");                           /* a line recognized exactly */
+    ASK("X", "er nocap");                            /* an upper-case letter: the lab, which does not know it */
 }
 
-/* ─────────────────────────── la bague, et les lignes inconnues `u…`, `cm`, `m…` ─────────────────────────── */
+/* ─────────────────────────── the ring, and the unknown lines `u…`, `cm`, `m…` ─────────────────────────── */
 
-/* Décision de l'humain : le rôle de la bague suit le commutateur, jamais forcé depuis l'hôte : `u`, `ux`, `uf`, `ua` et
- * `cm` sont des lignes inconnues, `m`, `ms`, `mg`, `mx` aussi (la marque est sur `j`) ; le rôle est lisible dans `t`
- * (`ring`), avec `mf` et `oss`. Aucune ligne d'un ou deux caractères, minuscule en tête, ne dépose CMD_RING_SET, quel que
- * soit le rôle publié. */
+/* The ring's role follows the lens's switch and no line forces it, which would reverse the switch (a design decision,
+ * PROTOCOL.md § 2, line `u`): `u`, `ux`, `uf`, `ua` and `cm` are unknown lines, and so are `m`, `ms`, `mg`, `mx`
+ * (the mark is on `j`); the role is readable in `t` (`ring`), with `mf` and `oss`. No line of one or two characters,
+ * lower case first, deposits CMD_RING_SET, whatever the published role. */
 static void t_retired(void)
 {
     static const char *const RETIRED[] = {"u", "ux", "uf", "ua", "uA", "uz", "ufx", "u ", "cm", "m", "ms", "mg", "mx", "mz", "m+5",
@@ -1132,8 +1351,8 @@ static void t_retired(void)
     static const char ALPHA[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-. ";
     char line[3];
     size_t n0;
-    printf("lignes retirées : u, ux, uf, ua, cm, m, ms, mg, mx -> er nocap, rien déposé ; aucune ligne ne dépose CMD_RING_SET ; "
-           "ring, mf et oss dans t\n");
+    printf("removed lines: u, ux, uf, ua, cm, m, ms, mg, mx -> er nocap, nothing deposited; no line deposits CMD_RING_SET; "
+           "ring, mf and oss in t\n");
     for (size_t k = 0; k < sizeof ROLES; k++) {
         ready135();
         ST.ring = ROLES[k];
@@ -1142,7 +1361,7 @@ static void t_retired(void)
         ST.mark_position = 16340;
         n0 = n_cmds;
         for (size_t i = 0; i < sizeof RETIRED / sizeof RETIRED[0]; i++) ASK(RETIRED[i], "er nocap");
-        CHECK(n_cmds == n0, "rôle %u : rien déposé (%zu)", ROLES[k], n_cmds - n0);
+        CHECK(n_cmds == n0, "role %u: nothing deposited (%zu)", ROLES[k], n_cmds - n0);
         n_ring_set = 0;
         for (const char *a = "abcdefghijklmnopqrstuvwxyz"; *a; a++) {
             line[0] = *a;
@@ -1151,17 +1370,17 @@ static void t_retired(void)
             for (const char *b = ALPHA; *b; b++) {
                 line[1] = *b;
                 line[2] = 0;
-                ready135();                          /* p0, k0… : chaque ligne part de READY */
+                ready135();                          /* p0, k0…: each line starts from READY */
                 ST.ring = ROLES[k];
                 ask(line);
             }
         }
-        CHECK(n_ring_set == 0, "rôle %u : %zu CMD_RING_SET déposée(s) par les lignes d'un ou deux caractères", ROLES[k], n_ring_set);
+        CHECK(n_ring_set == 0, "role %u: %zu CMD_RING_SET deposited by the one- or two-character lines", ROLES[k], n_ring_set);
     }
-    bsk_led_init(0);                                 /* `k0` est passé : le plafond de la LED rendu à 100 */
+    bsk_led_init(0, link_up);                        /* `k0` went through: the LED ceiling set back to 100 */
 
     ready135();
-    TKEY("ring", "-");                               /* l'offset 62 pas publié */
+    TKEY("ring", "-");                               /* offset 62 not published */
     TKEY("mf", "-");
     TKEY("oss", "-");
     ST.ring = RING_APERTURE;
@@ -1177,33 +1396,34 @@ static void t_retired(void)
     TKEY("mf", "1");
     TKEY("oss", "1");
     ST.oss = BSK_NO;
-    TKEY("mf", "1");                                /* chacun sa clé */
+    TKEY("mf", "1");                                /* each its own key */
     TKEY("oss", "0");
-    ST.mf = BSK_NO;                                  /* le rôle publié par la session, pas recalculé d'après mf */
+    ST.mf = BSK_NO;                                  /* the role published by the session, not recomputed from mf */
     TKEY("ring", "focus");
     for (size_t i = 0; i < sizeof SEQ_STATES; i++) {
         state(SEQ_STATES[i]);
-        TKEY("ring", "focus");                       /* dans tout état */
+        TKEY("ring", "focus");                       /* in every state */
     }
 }
 
-/* ─────────────────────────── le driver ASCOM de Pinefeat (PROTOCOL.md § 2.1) ─────────────────────────── */
+/* ─────────────────────────── Pinefeat's ASCOM driver (PROTOCOL.md § 2.1) ─────────────────────────── */
 
-/* La séquence du driver ASCOM de Pinefeat (github.com/pinefeat/cef135, PinefeatCEF/FocuserDriver/FocuserHardware.cs, lu, rien
- * repris) contre le 135 en READY : `v` journalisée ; `r` découpée sur `-`, l'entier du dernier morceau ; `f` int.Parse ;
- * `m` + position, `ok` exact sinon exception ; `e` : `y` exact = en mouvement ; `a` la plage ; `a` + ouverture au format
- * « 0.0#### » (22 -> « 22.0 »), `ok` exact ; `c`, `ok` exact. Chaque réponse est écrite à la main, entière. */
+/* The sequence of Pinefeat's ASCOM driver (github.com/pinefeat/cef135, PinefeatCEF/FocuserDriver/FocuserHardware.cs,
+ * read, nothing taken from it) against the 135 in READY: `v` logged; `r` split on `-`, the integer of the last piece;
+ * `f` int.Parse; `m` + position, exact `ok` otherwise an exception; `e`: exact `y` = moving; `a` the range; `a` +
+ * aperture in the format "0.0####" (22 -> "22.0"), exact `ok`; `c`, exact `ok`. Each reply is written by hand, in
+ * full. */
 static void t_ascom(void)
 {
     size_t n0;
-    printf("le driver ASCOM de Pinefeat : v, r, f, m<n>, e jusqu'à n, f, a, a<f>, c ; réponses exactes\n");
+    printf("the Pinefeat ASCOM driver: v, r, f, m<n>, e until n, f, a, a<f>, c; exact replies\n");
     ready135();
     aperture135();
     ASK("v", V);
     ASK("r", "13808-30946");
     ASK("f", "20000");
     n0 = n_cmds; ASK("m25000", "ok");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 25000), "m25000 : CMD_FOCUS_GOTO 25000");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 25000), "m25000: CMD_FOCUS_GOTO 25000");
     ST.motion_state = MOTION_MOVING; ST.moving = true;
     ST.focus_position = 21500;
     ASK("e", "y");
@@ -1217,31 +1437,31 @@ static void t_ascom(void)
     ASK("f", "25000");
     ASK("a", "1.8-22");
     n0 = n_cmds; ASK("a2.8", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x12F9), "a2.8 : CMD_APERTURE_SET 0x12F9");
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x12F9), "a2.8: CMD_APERTURE_SET 0x12F9");
     n0 = n_cmds; ASK("a22.0", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x18EB), "a22.0 : CMD_APERTURE_SET 0x18EB");
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x18EB), "a22.0: CMD_APERTURE_SET 0x18EB");
     n0 = n_cmds; ASK("a1.8", "ok");
-    CHECK(deposited(n0, CMD_APERTURE_SET, 0x11B2), "a1.8 : CMD_APERTURE_SET 0x11B2");
+    CHECK(deposited(n0, CMD_APERTURE_SET, 0x11B2), "a1.8: CMD_APERTURE_SET 0x11B2");
     n0 = n_cmds; ASK("c", "ok");
-    CHECK(n_cmds == n0, "c : rien déposé");
+    CHECK(n_cmds == n0, "c: nothing deposited");
     ASK("r", "13808-30946");
     ASK("f", "25000");
     DKEY("move_rc", "ok");
     RULE = E_LIMIT;
-    ASK("m0", "er range limits");                    /* Math.Max(0, Position) hors des bornes : pas ok, l'exception du driver */
+    ASK("m0", "er range limits");                    /* Math.Max(0, Position) out of limits: not ok, the driver throws */
 }
 
-/* ─────────────────────────── `k`, le plafond de la LED ─────────────────────────── */
+/* ─────────────────────────── `k`, the LED ceiling ─────────────────────────── */
 
-/* `k` rend le plafond en pour cent ; `k<n>`, n de 0 à 100, le règle et répond ok ; hors plage ou illisible,
- * `er range 0 100` (15 caractères au plus) ; dans tout état, rien déposé ; 100 au démarrage, rien rangé. */
+/* `k` returns the ceiling in percent; `k<n>`, n from 0 to 100, sets it and replies ok; out of range or unreadable,
+ * `er range 0 100` (15 characters at most); in every state, nothing deposited; 100 at startup, nothing stored. */
 static void t_led_ceiling(void)
 {
     static const uint8_t STATES[] = {SESSION_OFF, SESSION_POWERING, SESSION_HOMING, SESSION_READY, SESSION_FAULT};
     size_t n0;
-    printf("k : le plafond de la LED lu et réglé dans tout état, er range 0 100, rien déposé\n");
+    printf("k: the LED cap read and set in any state, er range 0 100, nothing deposited\n");
     fresh();
-    bsk_led_init(0);
+    bsk_led_init(0, link_up);
     n0 = n_cmds;
     for (size_t i = 0; i < sizeof STATES; i++) {
         state(STATES[i]);
@@ -1249,7 +1469,7 @@ static void t_led_ceiling(void)
     }
     state(SESSION_OFF);
     ASK("k5", "ok");
-    CHECK(bsk_led_ceiling() == 5, "k5 : le plafond à 5 (%u)", bsk_led_ceiling());
+    CHECK(bsk_led_ceiling() == 5, "k5: the cap at 5 (%u)", bsk_led_ceiling());
     ASK("k", "5");
     ASK("k0", "ok");
     ASK("k", "0");
@@ -1260,22 +1480,25 @@ static void t_led_ceiling(void)
     ASK("k", "7");
     for (const char *const *l = (const char *const[]){"k101", "k65536", "k-1", "k+5", "kx", "k5x", "k 5", "k5.0", NULL}; *l; l++) {
         ASK(*l, "er range 0 100");
-        CHECK(strlen(R) <= 15, "« %s » : 15 caractères au plus (%zu)", *l, strlen(R));
+        CHECK(strlen(R) <= 15, "'%s': 15 characters at most (%zu)", *l, strlen(R));
     }
     ASK("k", "7");
-    CHECK(n_cmds == n0, "k : rien déposé (%zu)", n_cmds - n0);
-    bsk_led_init(0);
+    CHECK(n_cmds == n0, "k: nothing deposited (%zu)", n_cmds - n0);
+    bsk_led_init(0, link_up);
     ASK("k", "100");
 }
 
-/* ─────────────────────────── majuscules et Moonlite ─────────────────────────── */
+/* ─────────────────────────── upper case and Moonlite ─────────────────────────── */
 
+/* A line that starts with a capital is the lab (PROTOCOL.md § 1 rule 2, § 3): `LOG ON|ALL|OFF`, its word
+ * case-insensitive, any other argument `er range LOG ON|ALL|OFF` with the log unchanged; any other capital line,
+ * those of no served command included, is `er nocap`. */
 static void t_upper(void)
 {
-    printf("LOG ON|ALL|OFF ; toute autre ligne en majuscules : er nocap (pas de mode labo)\n");
+    printf("LOG ON|ALL|OFF; any other uppercase line: er nocap (no lab mode)\n");
     fresh();
     ASK("LOG ON", "ok log=1 all=0");
-    CHECK(bsk_journal_on() && !bsk_journal_all(), "journal allumé");
+    CHECK(bsk_journal_on() && !bsk_journal_all(), "log switched on");
     ASK("LOG ALL", "ok log=1 all=1");
     CHECK(bsk_journal_all(), "LOG ALL");
     ASK("LOG OFF", "ok log=0 all=0");
@@ -1285,7 +1508,7 @@ static void t_upper(void)
     ASK("LOG", "er range LOG ON|ALL|OFF");
     ASK("LOG MAYBE", "er range LOG ON|ALL|OFF");
     ASK("LOG ON ALL", "er range LOG ON|ALL|OFF");
-    CHECK(!bsk_journal_on(), "un LOG refusé ne change rien");
+    CHECK(!bsk_journal_on(), "a refused LOG changes nothing");
     ASK("LOGON", "er nocap");
     ASK("DUMP", "er nocap");
     ASK("DUMP 05", "er nocap");
@@ -1297,7 +1520,7 @@ static void t_upper(void)
 
 /* ─────────────────────────── CUSTOM (PROTOCOL.md § 3.1) ─────────────────────────── */
 
-/* Une ligne dont la réponse attend la session : BSK_HOST_LATER, rien d'écrit. */
+/* A line whose reply waits for the session: BSK_HOST_LATER, nothing written. */
 static bool later(const char *line)
 {
     R[0] = 'x';
@@ -1305,7 +1528,7 @@ static bool later(const char *line)
     return bsk_host_line(line, R, sizeof R) == BSK_HOST_LATER;
 }
 
-/* La réponse différée, après un pas : bsk_host_later rend `\n` et `want`, ou toujours BSK_HOST_LATER (want NULL). */
+/* The deferred reply, after a step: bsk_host_later returns `\n` and `want`, or always BSK_HOST_LATER (want NULL). */
 static bool later_is(const char *want)
 {
     const char *tail;
@@ -1315,6 +1538,10 @@ static bool later_is(const char *want)
     return tail && tail != BSK_HOST_LATER && !strcmp(tail, "\n") && !strcmp(R, want);
 }
 
+/* `CUSTOM` writes the 135's flash, so HOST deposits only `READ` or `WRITE` with two digits 0 to 2 (`er range CUSTOM
+ * READ|WRITE <0-2><0-2>` otherwise, nothing deposited): no other value can be emitted. The reply waits for that
+ * command's own final ack: `ok` and the 16 data bytes in hex, in order, or its error; outside READY, the state table
+ * of `j` (PROTOCOL.md § 3.1). */
 static void t_custom(void)
 {
     static const char *const BAD[] = {"CUSTOM", "CUSTOM ", "CUSTOM READ X", "CUSTOM REA", "CUSTOM WRITE", "CUSTOM WRITE 3",
@@ -1325,45 +1552,46 @@ static void t_custom(void)
         {"CUSTOM WRITE 22", 0x22}, {"CUSTOM write 02", 0x02}, {"CUSTOM WRITE 21", 0x21}};
     size_t n0;
     uint32_t seq;
-    printf("CUSTOM READ|WRITE <h><b> : le texte, l'état, les refus, la réponse différée\n");
+    printf("CUSTOM READ|WRITE <h><b>: the text, the state, the refusals, the deferred reply\n");
     ready135();
     n0 = n_cmds;
     for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) ASK(BAD[i], "er range CUSTOM READ|WRITE <0-2><0-2>");
     ASK("CUSTOMX", "er nocap");
     ASK("CUSTOMREAD", "er nocap");
-    CHECK(n_cmds == n0, "texte refusé : rien déposé (%zu)", n_cmds - n0);
+    CHECK(n_cmds == n0, "refused text: nothing deposited (%zu)", n_cmds - n0);
     for (size_t i = 0; i < sizeof OK / sizeof OK[0]; i++) {
         ready135();
         n0 = n_cmds;
-        CHECK(later(OK[i].line) && deposited(n0, CMD_LENS_CUSTOM, OK[i].arg), "« %s » : CMD_LENS_CUSTOM %ld déposée, réponse "
-              "différée", OK[i].line, (long)OK[i].arg);
+        CHECK(later(OK[i].line) && deposited(n0, CMD_LENS_CUSTOM, OK[i].arg), "'%s': CMD_LENS_CUSTOM %ld deposited, reply "
+              "deferred", OK[i].line, (long)OK[i].arg);
     }
     ready135();
-    CHECK(later("CUSTOM READ"), "READ : différée");
+    CHECK(later("CUSTOM READ"), "READ: deferred");
     seq = last_cmd()->seq;
-    CHECK(later_is(NULL), "sans accusé final : toujours différée");
-    push(BSK_SEQ_BOARD, ACK_COMPLETED, E_OK);         /* l'accusé d'une autre commande (le goto du bouton) */
+    CHECK(later_is(NULL), "without final ack: still deferred");
+    push(BSK_SEQ_BOARD, ACK_COMPLETED, E_OK);         /* the ack of another command (the button's goto) */
     push(seq + 1, ACK_FAILED, E_TIMEOUT);
-    CHECK(later_is(NULL), "l'accusé final d'une autre commande : toujours différée");
+    CHECK(later_is(NULL), "the final ack of another command: still deferred");
     for (uint8_t i = 0; i < BSK_CUSTOM_DATA; i++) CDATA[i] = (uint8_t)(i == 7 ? 0x21 : 0xA0 + i);
     push(seq, ACK_COMPLETED, E_OK);
-    CHECK(later_is("ok A0 A1 A2 A3 A4 A5 A6 21 A8 A9 AA AB AC AD AE AF"), "COMPLETED : ok et les 16 octets, en hexadécimal, "
-          "dans l'ordre (« %s »)", R);
+    CHECK(later_is("ok A0 A1 A2 A3 A4 A5 A6 21 A8 A9 AA AB AC AD AE AF"), "COMPLETED: ok and the 16 bytes, in hexadecimal, "
+          "in order ('%s')", R);
     ASK("v", V);
     {
         static const struct { bsk_err_t why; const char *want; } FAILS[] = {
             {E_TIMEOUT, "er link timeout"}, {E_FRAMING, "er link framing"}, {E_ABORTED, "er link aborted"},
-            {E_FORBIDDEN, "er refused"}, {E_BUS, "er link bus"}};
+            {E_FORBIDDEN, "er refused"}, {E_BUS, "er link bus"}, {E_BUS_WRITTEN, "er link bus"}};
         for (size_t i = 0; i < sizeof FAILS / sizeof FAILS[0]; i++) {
             ready135();
-            CHECK(later("CUSTOM WRITE 21"), "WRITE : différée");
+            CHECK(later("CUSTOM WRITE 21"), "WRITE: deferred");
             push(last_cmd()->seq, ACK_FAILED, FAILS[i].why);
-            CHECK(later_is(FAILS[i].want), "FAILED %s : « %s » (« %s »)", bsk_err_token(FAILS[i].why), FAILS[i].want, R);
+            CHECK(later_is(FAILS[i].want), "FAILED %s: '%s' ('%s')", bsk_err_token(FAILS[i].why), FAILS[i].want, R);
         }
     }
     {
         static const struct { bsk_err_t why; const char *want; } REFUSALS[] = {
-            {E_NOCAP, "er nocap custom"}, {E_BUSY, "er busy"}, {E_FORBIDDEN, "er refused"}, {E_DESYNC, "er link desync"}};
+            {E_NOCAP, "er nocap custom"}, {E_BUSY, "er busy"}, {E_FORBIDDEN, "er refused"}, {E_DESYNC, "er link desync"},
+            {E_BUS, "er link bus"}, {E_BUS_WRITTEN, "er link bus"}};
         for (size_t i = 0; i < sizeof REFUSALS / sizeof REFUSALS[0]; i++) {
             ready135();
             RULE = REFUSALS[i].why;
@@ -1379,39 +1607,40 @@ static void t_custom(void)
             state(STATES[i].st);
             n0 = n_cmds;
             ASK("CUSTOM WRITE 21", STATES[i].want);
-            CHECK(n_cmds == n0, "%s : rien déposé", bsk_state_name(STATES[i].st));
+            CHECK(n_cmds == n0, "%s: nothing deposited", bsk_state_name(STATES[i].st));
         }
     }
 }
 
-/* Le seq que HOTE alloue reboucle après 2^32 − 1 commandes : posé juste sous le rebouclage (host_seq_set, sim/test/host_seq.c),
- * la commande suivante porte 0xFFFFFFFF, puis la suivante 1, jamais 0, BSK_SEQ_BOARD (bsk_contract.h), le seq du goto du
- * bouton du fût. Une commande de l'hôte sous 0 serait prise pour lui : son ACK_ACCEPTED ne la suivrait plus comme la
- * sienne, et `CUSTOM READ` rendrait `ok` tout de suite au lieu d'attendre son accusé final (t_custom). */
+/* The seq HOST allocates wraps after 2^32 − 1 commands: set just below the wrap (host_seq_set, sim/test/host_seq.c),
+ * the next command carries 0xFFFFFFFF, then the next one 1, never 0, BSK_SEQ_BOARD (bsk_contract.h), the seq of the
+ * barrel button's goto. A host command under 0 would be taken for it: HOST would not track its ACK_ACCEPTED as
+ * its own, and `CUSTOM READ` would return `ok` at once instead of waiting for its final ack (t_custom). */
 void host_seq_set(uint32_t seq);
 static void t_seq_wrap(void)
 {
-    printf("le seq de l'hôte reboucle de 0xFFFFFFFF à 1, jamais 0 (le bouton du fût) : CUSTOM READ attend toujours son "
-           "accusé final\n");
+    printf("the host seq wraps from 0xFFFFFFFF to 1, never 0 (the barrel button): CUSTOM READ still waits for its "
+           "final ack\n");
     ready135();
     memset(CDATA, 0, sizeof CDATA);
     host_seq_set(0xFFFFFFFEu);
-    CHECK(later("CUSTOM READ") && last_cmd()->seq == 0xFFFFFFFFu, "0xFFFFFFFE posé : CUSTOM READ déposée sous 0xFFFFFFFF, "
-          "différée (%08lX)", (unsigned long)last_cmd()->seq);
+    CHECK(later("CUSTOM READ") && last_cmd()->seq == 0xFFFFFFFFu, "0xFFFFFFFE set: CUSTOM READ deposited under 0xFFFFFFFF, "
+          "deferred (%08lX)", (unsigned long)last_cmd()->seq);
     push(0xFFFFFFFFu, ACK_COMPLETED, E_OK);
-    CHECK(later_is("ok 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), "son accusé final : ok (« %s »)", R);
-    CHECK(later("CUSTOM READ"), "la suivante : différée");
-    CHECK(last_cmd()->seq == 1u, "... déposée sous 1, pas sous 0 (%08lX)", (unsigned long)last_cmd()->seq);
-    CHECK(later_is(NULL), "sans accusé final : toujours différée");
+    CHECK(later_is("ok 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), "its final ack: ok ('%s')", R);
+    CHECK(later("CUSTOM READ"), "the next one: deferred");
+    CHECK(last_cmd()->seq == 1u, "... deposited under 1, not under 0 (%08lX)", (unsigned long)last_cmd()->seq);
+    CHECK(later_is(NULL), "without final ack: still deferred");
     push(last_cmd()->seq, ACK_COMPLETED, E_OK);
-    CHECK(later_is("ok 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), "son accusé final : ok, la commande suivie comme "
-          "celle de l'hôte (« %s »)", R);
+    CHECK(later_is("ok 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), "its final ack: ok, the command tracked like "
+          "the host's ('%s')", R);
 }
 
-/* ─────────────────────────── Moonlite (§ 4.5.4) ─────────────────────────── */
+/* ─────────────────────────── Moonlite (PROTOCOL.md § 4) ─────────────────────────── */
 
-/* Ce que le transport écrit pour une ligne (deliver, dans host_usb.c) : la réponse, puis ce que HOTE dit d'écrire après elle ;
- * "" quand HOTE ne rend rien à écrire (NULL). Une ligne Moonlite arrive comme le transport la cadre : `:` … sans `#`. */
+/* What the transport writes for a line (deliver, in host_usb.c): the reply, then what HOST says to write after it;
+ * "" when HOST returns nothing to write (NULL). A Moonlite line arrives as the transport frames it: `:` … without
+ * `#`. */
 static char W[BSK_HOST_REPLY_MAX + 2];
 static bool silent;
 
@@ -1423,17 +1652,17 @@ static const char *wire(const char *line)
     return W;
 }
 
-/* Les octets exacts sur le fil, terminateur compris ; "" : aucune réponse, HOTE ne rend rien à écrire. */
+/* The exact bytes on the wire, terminator included; "": no reply, HOST returns nothing to write. */
 #define WIRE(line, want)                                                                                                    \
-    CHECK(!strcmp(wire(line), want) && silent == !*(want), "« %s » -> « %s »%s, attendu « %s »", line, W,                  \
-          silent ? " (rien)" : "", want)
+    CHECK(!strcmp(wire(line), want) && silent == !*(want), "'%s' -> '%s'%s, expected '%s'", line, W,                  \
+          silent ? " (nothing)" : "", want)
 
-/* La session publie un nouvel instantané, que HOTE lit après le pas (app_main : bsk_host_observe). */
+/* The session publishes a new snapshot, which HOST reads after the step (app_main: bsk_host_observe). */
 static void step(void) { bsk_host_observe(); }
 
-/* `js`, `jx` : `ok` une fois l'écriture rangée, son accusé final rendu pendant le dépôt (le magasin des tests) ou plus
- * tard (la carte) : la réponse l'attend, l'accusé final d'une autre commande ne la finit pas ; l'écriture ratée, ou pas
- * rendue à son échéance (E_STORE) : `er store` (PROTOCOL.md § 2, ligne `j`) ; la ligne suivante est servie. */
+/* `js`, `jx`: `ok` once the write is stored, its final ack returned during the deposit (the tests' store) or later
+ * (the board): the reply waits for it, the final ack of another command does not finish it; the write failed, or
+ * not returned by its deadline (E_STORE): `er store` (PROTOCOL.md § 2, line `j`); the next line is served. */
 static void t_mark_later(void)
 {
     static const struct { const char *line; bsk_cmd_op_t op; int32_t arg; } L[] = {
@@ -1441,38 +1670,42 @@ static void t_mark_later(void)
     static const char *const LINES[] = {"js", "jx"};
     uint32_t seq;
     size_t n0;
-    printf("js, jx : ok une fois rangée, la réponse différée jusqu'à l'écriture ; er store\n");
+    printf("js, jx: ok once stored, the reply deferred until the write; er store\n");
     for (size_t i = 0; i < 2; i++) {
         ready135();
         MARK_END = E_STORE;
         n0 = n_cmds;
         ASK(LINES[i], "er store");
-        CHECK(deposited(n0, L[i].op, L[i].arg), "« %s » : la commande déposée", LINES[i]);
+        CHECK(deposited(n0, L[i].op, L[i].arg), "'%s': the command deposited", LINES[i]);
         MARK_HOLD = true;
-        CHECK(later(LINES[i]), "« %s », l'écriture en attente : différée", LINES[i]);
+        CHECK(later(LINES[i]), "'%s', the write pending: deferred", LINES[i]);
         seq = last_cmd() ? last_cmd()->seq : 0;
-        CHECK(later_is(NULL), "« %s » sans accusé final : toujours différée", LINES[i]);
+        CHECK(later_is(NULL), "'%s' without final ack: still deferred", LINES[i]);
         push(BSK_SEQ_BOARD, ACK_COMPLETED, E_OK);
         push(seq + 1, ACK_FAILED, E_STORE);
-        CHECK(later_is(NULL), "« %s » : l'accusé final d'une autre commande, toujours différée", LINES[i]);
+        CHECK(later_is(NULL), "'%s': the final ack of another command, still deferred", LINES[i]);
         push(seq, ACK_COMPLETED, E_OK);
-        CHECK(later_is("ok"), "« %s » rangée : ok (« %s »)", LINES[i], R);
+        CHECK(later_is("ok"), "'%s' stored: ok ('%s')", LINES[i], R);
         ASK("v", V);
         MARK_HOLD = true;
-        CHECK(later(LINES[i]), "« %s » : différée", LINES[i]);
+        CHECK(later(LINES[i]), "'%s': deferred", LINES[i]);
         push(last_cmd() ? last_cmd()->seq : 0, ACK_FAILED, E_STORE);
-        CHECK(later_is("er store"), "« %s » pas rangée : er store (« %s »)", LINES[i], R);
+        CHECK(later_is("er store"), "'%s' not stored: er store ('%s')", LINES[i], R);
         ASK("j", "-");
     }
 }
 
+/* Moonlite is the fallback, read as its driver reads it: exact bytes without line ending, silent, no error form (a
+ * refused `:FG#` or `:FQ#` replies nothing); `:GP#` the valid position, else the last one kept, forgotten on removal or
+ * when another lens identifies, `0000#` without one; the `:SN` target lives as long as the board; `:GI#` is `e`; a
+ * Moonlite reply never changes the next line's (PROTOCOL.md § 1 rules 1 and 2, § 4). */
 static void t_moonlite(void)
 {
     size_t n0;
-    printf("Moonlite : chaque commande, octets exacts sans fin de ligne ; :GP# hors READY, comme l'ancien firmware ; :SN, :GN#, :FG#, :FQ#, :GI#\n");
+    printf("Moonlite: each command, exact bytes without line ending; :GP# outside READY, like the old firmware; :SN, :GN#, :FG#, :FQ#, :GI#\n");
     ready135();
     n0 = n_cmds;
-    WIRE(":GV", "10");                              /* 2 chiffres, sans '#' */
+    WIRE(":GV", "10");                              /* 2 digits, without '#' */
     WIRE(":GT", "0000#");
     WIRE(":GC", "00#");
     WIRE(":GD", "02#");
@@ -1481,17 +1714,17 @@ static void t_moonlite(void)
                                                       ":", ":gp", ":GPX", NULL};
          *m; m++)
         WIRE(*m, "");
-    CHECK(n_cmds == n0, "les constantes et les commandes muettes : rien déposé (%zu)", n_cmds - n0);
+    CHECK(n_cmds == n0, "the constants and the silent commands: nothing deposited (%zu)", n_cmds - n0);
 
-    printf("  :GP# : focus_position en READY, la dernière position valide hors READY, oubliée en OFF, 0000# sans elle\n");
+    printf("  :GP#: focus_position in READY, the last valid position outside READY, forgotten in OFF, 0000# without it\n");
     WIRE(":GP", "4E20#");                           /* 20000 */
     ST.focus_position = 43981;
-    WIRE(":GP", "ABCD#");                           /* 4 chiffres hexa, en majuscules */
+    WIRE(":GP", "ABCD#");                           /* 4 hex digits, upper case */
     ST.focus_position = 10;
     WIRE(":GP", "000A#");
     ST.focus_position = 20000;
     step();
-    state(SESSION_POWERING);                        /* `b` : une session qui redémarre ; rien de publié */
+    state(SESSION_POWERING);                        /* `b`: a session that restarts; nothing published */
     ST.position_valid = false;
     ST.focus_position = 0;
     ST.lens_id_product = 0;
@@ -1499,18 +1732,18 @@ static void t_moonlite(void)
     step();
     WIRE(":GP", "4E20#");
     state(SESSION_IDENTIFYING);
-    ST.lens_id_product = 8;                         /* le 0x07 avant le nom (0x3F) : pas un changement d'identité */
+    ST.lens_id_product = 8;                         /* the 0x07 before the name (0x3F): not an identity change */
     step();
     WIRE(":GP", "4E20#");
     snprintf(ST.lens_name, sizeof ST.lens_name, "SAMYANG AF 135mm F1.8");
     state(SESSION_RESTORING);
-    ST.focus_position = 15000;                      /* publiée, mais pas valide hors READY */
+    ST.focus_position = 15000;                      /* published, but not valid outside READY */
     step();
     WIRE(":GP", "4E20#");
     state(SESSION_FAULT);
     step();
     WIRE(":GP", "4E20#");
-    state(SESSION_OFF);                             /* oubliée en OFF */
+    state(SESSION_OFF);                             /* forgotten in OFF */
     ST.lens_id_product = 0;
     ST.lens_name[0] = 0;
     step();
@@ -1521,52 +1754,52 @@ static void t_moonlite(void)
     fresh();
     state(SESSION_HOMING);
     step();
-    WIRE(":GP", "0000#");                           /* jamais de position : 0000# */
+    WIRE(":GP", "0000#");                           /* never a position: 0000# */
     ready135();
-    ST.position_valid = false;                      /* READY sans 0x06 : comme hors READY, la position gardée (t_no_position) */
+    ST.position_valid = false;                      /* READY, no 0x06: as outside READY, the kept position (t_no_position) */
     ST.focus_position = 0;
     WIRE(":GP", "4E20#");
 
-    printf("  :GP# : la position oubliée quand l'identité change (le code modèle, puis le nom)\n");
+    printf("  :GP#: the position forgotten when the identity changes (the model code, then the name)\n");
     ready135();
     state(SESSION_IDENTIFYING);
     ST.position_valid = false;
-    ST.lens_id_product = 0x2061;                    /* un autre code modèle, le nom pas encore lu */
+    ST.lens_id_product = 0x2061;                    /* another model code, the name not read yet */
     ST.lens_name[0] = 0;
     step();
     WIRE(":GP", "0000#");
     ready135();
     state(SESSION_IDENTIFYING);
     ST.position_valid = false;
-    snprintf(ST.lens_name, sizeof ST.lens_name, "SAMYANG AF 24mm F1.8");   /* un autre nom, le même code modèle */
+    snprintf(ST.lens_name, sizeof ST.lens_name, "SAMYANG AF 24mm F1.8");   /* another name, the same model code */
     step();
     WIRE(":GP", "0000#");
     ready135();
     state(SESSION_IDENTIFYING);
     ST.position_valid = false;
-    ST.lens_id_product = 0;                         /* l'identité pas encore publiée : pas un changement */
+    ST.lens_id_product = 0;                         /* the identity not published yet: not a change */
     ST.lens_name[0] = 0;
     step();
     WIRE(":GP", "4E20#");
     ready135();
     ST.focus_position = 21000;
     step();
-    state(SESSION_RECOVERING);                      /* la dernière position publiée valide, pas la première */
+    state(SESSION_RECOVERING);                      /* the last position published valid, not the first */
     ST.position_valid = false;
     step();
     WIRE(":GP", "5208#");
 
-    printf("  :SN, :GN# : sans :SN, la position (host_moonlite.c:36) ; la cible vit autant que la carte\n");
+    printf("  :SN, :GN#: without :SN, the position (host_moonlite.c:36); the target lives as long as the board\n");
     ready135();
     n0 = n_cmds;
     WIRE(":GN", "4E20#");
     state(SESSION_HOMING);
     ST.position_valid = false;
     step();
-    WIRE(":GN", "4E20#");                           /* hors READY : la position gardée */
+    WIRE(":GN", "4E20#");                           /* outside READY: the kept position */
     WIRE(":SN3E80", "");
     WIRE(":GN", "3E80#");
-    WIRE(":SN 1a2B", "");                           /* un blanc, l'hexadécimal sans casse */
+    WIRE(":SN 1a2B", "");                           /* a blank, case-insensitive hexadecimal */
     WIRE(":GN", "1A2B#");
     WIRE(":SNFFFF", "");
     WIRE(":GN", "FFFF#");
@@ -1575,61 +1808,61 @@ static void t_moonlite(void)
     WIRE(":SN4000", "");
     for (const char *const *m = (const char *const[]){":SN", ":SN ", ":SN10000", ":SNxyz", ":SN12 ", ":SN12G", NULL}; *m; m++) {
         WIRE(*m, "");
-        WIRE(":GN", "4000#");                       /* illisible ou au-delà de FFFF : ignorée, la cible reste */
+        WIRE(":GN", "4000#");                       /* unreadable or beyond FFFF: ignored, the target stays */
     }
-    state(SESSION_OFF);                             /* la cible survit à OFF et au changement d'identité */
+    state(SESSION_OFF);                             /* the target survives OFF and the identity change */
     ST.lens_id_product = 0x2061;
     step();
     WIRE(":GN", "4000#");
-    CHECK(n_cmds == n0, ":SN, :GN# : rien déposé (%zu)", n_cmds - n0);
+    CHECK(n_cmds == n0, ":SN, :GN#: nothing deposited (%zu)", n_cmds - n0);
 
-    printf("  :FG# : CMD_FOCUS_GOTO vers la cible, l'admission de la session ; sans réponse, refusé ou non\n");
+    printf("  :FG#: CMD_FOCUS_GOTO to the target, the session's admission; no reply, refused or not\n");
     ready135();
     n0 = n_cmds;
     WIRE(":FG", "");
-    CHECK(n_cmds == n0, ":FG# sans :SN : rien déposé (host_moonlite.c:51)");
+    CHECK(n_cmds == n0, ":FG# without :SN: nothing deposited (host_moonlite.c:51)");
     WIRE(":SN4000", "");
     n0 = n_cmds;
     WIRE(":FG", "");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0x4000), ":FG# : CMD_FOCUS_GOTO 16384");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0x4000), ":FG#: CMD_FOCUS_GOTO 16384");
     RULE = E_BUSY;
     n0 = n_cmds;
     WIRE(":FG", "");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0x4000), ":FG# refusé (E_BUSY) : déposé, aucune réponse");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0x4000), ":FG# refused (E_BUSY): deposited, no reply");
     RULE = E_LIMIT;
     WIRE(":FG", "");
     state(SESSION_OFF);
-    RULE = E_BUSY;                                  /* la session refuse hors READY */
+    RULE = E_BUSY;                                  /* the session refuses outside READY */
     n0 = n_cmds;
     WIRE(":FG", "");
-    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0x4000), ":FG# en OFF : la session juge, aucune réponse");
+    CHECK(deposited(n0, CMD_FOCUS_GOTO, 0x4000), ":FG# in OFF: the session judges, no reply");
 
-    printf("  :FQ# : CMD_FOCUS_STOP, comme q, sans réponse ; refusé pendant un homing, toujours sans réponse\n");
+    printf("  :FQ#: CMD_FOCUS_STOP, like q, without reply; refused during a homing, still without reply\n");
     ready135();
     n0 = n_cmds;
     WIRE(":FQ", "");
-    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), ":FQ# : CMD_FOCUS_STOP");
+    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), ":FQ#: CMD_FOCUS_STOP");
     state(SESSION_HOMING);
     RULE = E_BUSY;
     n0 = n_cmds;
     WIRE(":FQ", "");
-    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), ":FQ# pendant un homing : déposé, refusé, aucune réponse");
+    CHECK(deposited(n0, CMD_FOCUS_STOP, 0), ":FQ# during a homing: deposited, refused, no reply");
 
-    printf("  :GI# : comme e, 01# / 00#\n");
+    printf("  :GI#: like e, 01# / 00#\n");
     ready135();
     WIRE(":GI", "00#");
     ST.motion_state = MOTION_MOVING; ST.moving = true;
     WIRE(":GI", "01#");
     ST.motion_state = MOTION_ARRIVED; ST.moving = false;
     WIRE(":GI", "00#");
-    state(SESSION_HOMING);                          /* e : y dans les états de séquence */
+    state(SESSION_HOMING);                          /* e: y in the sequence states */
     WIRE(":GI", "01#");
     state(SESSION_FAULT);
     WIRE(":GI", "00#");
     state(SESSION_OFF);
     WIRE(":GI", "00#");
 
-    printf("  une ligne Moonlite ne change pas la suivante : la lettre garde son \\n\n");
+    printf("  a Moonlite line does not change the next one: the letter keeps its \\n\n");
     ready135();
     WIRE(":GP", "4E20#");
     WIRE("v", V "\n");
@@ -1637,19 +1870,19 @@ static void t_moonlite(void)
     WIRE("f", "20000\n");
     WIRE(":GV", "10");
     WIRE("LOG OFF", "ok log=0 all=0\n");
-    WIRE("  :GP", "4E20#");                         /* les blancs de tête sautés, comme une lettre */
+    WIRE("  :GP", "4E20#");                         /* leading blanks skipped, as for a letter */
 }
 
-/* READY sans position valide (L03-03) : la session y entre sans aucun 0x06 (l'échéance de la lecture de la marque), ou y
- * reste quand le flux du 0x06 s'arrête (L03-02) ; elle publie alors position_valid faux et focus_position 0. `f`, lettre
- * figée Pinefeat : `er link pos` (11 caractères ; pas `nc`, `er busy boot`, `er fault`, faux en READY). `:GP#` et `:GN#`
- * sans `:SN`, le repli Moonlite figé sans forme d'erreur : exactement comme hors READY, la dernière position gardée
- * (publiée valide), sinon `0000#` (arbitrage de l'architecte, [D26]). */
+/* READY without a valid position: the session enters it without any 0x06 (the deadline of the mark read), or stays
+ * in it when the 0x06 stream stops; it then publishes position_valid false and focus_position 0. `f`, a frozen
+ * Pinefeat letter: `er link pos` (11 characters; not `nc`, `er busy boot`, `er fault`, false in READY). `:GP#` and
+ * `:GN#` without `:SN`, the frozen Moonlite fallback with no error form: exactly as outside READY, the last kept
+ * position (published valid), otherwise `0000#` (PROTOCOL.md § 2, line `f`; § 4). */
 static void t_no_position(void)
 {
     size_t n0;
-    printf("READY sans position valide : f -> er link pos ; :GP# et :GN# sans :SN, la position gardée, sinon 0000#\n");
-    ready135();                                     /* 20000 publiée valide, gardée */
+    printf("READY without a valid position: f -> er link pos; :GP# and :GN# without :SN, the position kept, otherwise 0000#\n");
+    ready135();                                     /* 20000 published valid, kept */
     ST.position_valid = false;
     ST.focus_position = 0;
     step();
@@ -1657,27 +1890,27 @@ static void t_no_position(void)
     ASK("f", "er link pos");
     WIRE(":GP", "4E20#");
     WIRE(":GN", "4E20#");
-    fresh();                                        /* aucune position gardée */
+    fresh();                                        /* no position kept */
     state(SESSION_READY);
     step();
     ASK("f", "er link pos");
     WIRE(":GP", "0000#");
     WIRE(":GN", "0000#");
-    CHECK(n_cmds == n0, "rien déposé (%zu)", n_cmds - n0);
-    ST.position_valid = true;                       /* le 0x06 revenu */
+    CHECK(n_cmds == n0, "nothing deposited (%zu)", n_cmds - n0);
+    ST.position_valid = true;                       /* the 0x06 back */
     ST.focus_position = 16384;
     step();
     ASK("f", "16384");
     WIRE(":GP", "4000#");
 }
 
-/* ─────────────────────────── le capteur de la carte : `z`, `:GT#`, `* sht40` ─────────────────────────── */
+/* ─────────────────────────── the board sensor: `z`, `:GT#`, `* sht40` ─────────────────────────── */
 
-/* L'horloge du journal pendant t_sensor (bsk_journal_init) : l'instant des lignes `* sht40`. */
+/* The journal's clock during t_sensor (bsk_journal_init): the instant of the `* sht40` lines. */
 static uint64_t NOW_US;
 static uint64_t now_clock(void) { return NOW_US; }
 
-/* La ligne suivante du journal, sans fin de ligne ; "" s'il n'y en a plus. */
+/* The next journal line, without its line ending; "" if there are no more. */
 static const char *jnext(void)
 {
     static char b[640];
@@ -1687,73 +1920,74 @@ static const char *jnext(void)
     return b;
 }
 
-#define JNEXT(want) do { const char *l_ = jnext(); CHECK(!strcmp(l_, want), "journal : « %s », attendu « %s »", l_, want); } while (0)
+#define JNEXT(want) do { const char *l_ = jnext(); CHECK(!strcmp(l_, want), "log: '%s', expected '%s'", l_, want); } while (0)
 
-/* PROTOCOL.md § 2 (`z`), § 4 (`:GT#`), § 3 (`* sht40`) ; [D120] : une mesure inconnue n'est jamais un nombre, sauf le
- * 0000# de `:GT#`, que Moonlite impose (décision de l'humain). Les demi-degrés de `:GT#` sont ceux du driver moonlite de
- * libindi (int16_t lu en hexadécimal, divisé par 2), arrondis au plus proche, calculés à la main.
- * Le seuil de condensation de `z` (ticket #641 : le point de rosée, positif ou nul, ou de givre, négatif ; `-` non
- * défini) : les attendus sont calculés à part, sans le code testé, d'après les formules du guide CIMO de l'OMM
- * (WMO-No. 8, partie I, chapitre 4, annexe 4.B), L = ln(U/100) + 17,62 t/(243,12 + t), t_d = 243,12 L/(17,62 - L),
- * t_f = 272,62 L/(22,46 - L), arrondis au centième ; la valeur avant l'arrondi est notée quand elle décide. */
+/* PROTOCOL.md § 2 (`z`), § 4 (`:GT#`), § 3 (`* sht40`): an unknown measurement is never a number, except the 0000# of
+ * `:GT#`, which Moonlite imposes, having no form for unknown. The half-degrees of `:GT#` are those of libindi's
+ * moonlite driver (int16_t read in hexadecimal, divided by 2), rounded to nearest, computed by hand. The
+ * condensation threshold of `z` (the dew point, positive or zero, or the frost point, negative; `-` undefined): the
+ * expected values are computed separately, without the tested code, from the formulas of the WMO
+ * CIMO guide (WMO-No. 8, part I, chapter 4, annex 4.B), L = ln(U/100) + 17.62 t/(243.12 + t),
+ * t_d = 243.12 L/(17.62 - L), t_f = 272.62 L/(22.46 - L), rounded to the hundredth; the value before rounding is
+ * noted when it decides. */
 static void t_sensor(void)
 {
     static const bsk_sensor_st_t UNKNOWN[] = {BSK_SENSOR_NONE, BSK_SENSOR_NACK, BSK_SENSOR_CRC, BSK_SENSOR_BUS, BSK_SENSOR_STALE};
     static const uint8_t STATES[] = {SESSION_OFF, SESSION_POWERING, SESSION_RECOVERING, SESSION_FAULT};
     char t_none[BSK_HOST_REPLY_MAX];
     size_t n0;
-    printf("le capteur : z (°C %%RH seuil, ou -), :GT# (demi-degrés, 0000# inconnue), dans tout état ; * sht40 ; t inchangé\n");
+    printf("the sensor: z (°C %%RH threshold, or -), :GT# (half degrees, 0000# unknown), in any state; * sht40; t unchanged\n");
     ready135();
     n0 = n_cmds;
-    ASK("z", "-");                                  /* aucune lecture encore */
+    ASK("z", "-");                                  /* no reading yet */
     WIRE(":GT", "0000#");
     snprintf(t_none, sizeof t_none, "%s", ask("t"));
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 2137, 4802};
-    ASK("z", "21.37 48.02 9.91");                   /* rosée : 9,90997, arrondi, pas tronqué */
-    WIRE(":GT", "002B#");                           /* 21,37 °C : 42,74 demi-degrés -> 43 */
-    CHECK(!strcmp(ask("t"), t_none), "t ne dit rien du capteur : « %s »", R);
+    ASK("z", "21.37 48.02 9.91");                   /* dew: 9.90997, rounded, not truncated */
+    WIRE(":GT", "002B#");                           /* 21.37 °C: 42.74 half-degrees -> 43 */
+    CHECK(!strcmp(ask("t"), t_none), "t says nothing about the sensor: '%s'", R);
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -2312, 381};
-    ASK("z", "-23.12 3.81 -50.60");                /* givre */
-    WIRE(":GT", "FFD2#");                           /* -23,12 °C : -46,24 -> -46, 0xFFD2 ; le driver lit -23,0 */
+    ASK("z", "-23.12 3.81 -50.60");                /* frost */
+    WIRE(":GT", "FFD2#");                           /* -23.12 °C: -46.24 -> -46, 0xFFD2; the driver reads -23.0 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -50, 0};
-    ASK("z", "-0.50 0.00 -");                      /* U = 0 : ln 0, aucun seuil */
-    WIRE(":GT", "FFFF#");                           /* -0,50 °C : -1 */
+    ASK("z", "-0.50 0.00 -");                      /* U = 0: ln 0, no threshold */
+    WIRE(":GT", "FFFF#");                           /* -0.50 °C: -1 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 25, 10000};
-    ASK("z", "0.25 100.00 0.25");                  /* saturé au-dessus de 0 °C : t_d = t */
-    WIRE(":GT", "0001#");                           /* 0,25 °C : 0,5 -> 1 */
+    ASK("z", "0.25 100.00 0.25");                  /* saturated above 0 °C: t_d = t */
+    WIRE(":GT", "0001#");                           /* 0.25 °C: 0.5 -> 1 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 24, 1};
-    ASK("z", "0.24 0.01 -");                       /* t_f -79,18, sous -65 °C : hors du domaine de e_i */
-    WIRE(":GT", "0000#");                           /* 0,24 °C : 0,48 -> 0, que Moonlite ne distingue pas de l'inconnue */
+    ASK("z", "0.24 0.01 -");                       /* t_f -79.18, below -65 °C: outside the domain of e_i */
+    WIRE(":GT", "0000#");                           /* 0.24 °C: 0.48 -> 0, which Moonlite cannot tell from unknown */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -25, 999};
     ASK("z", "-0.25 9.99 -25.54");
-    WIRE(":GT", "FFFF#");                           /* -0,25 °C : -0,5 -> -1 */
+    WIRE(":GT", "FFFF#");                           /* -0.25 °C: -0.5 -> -1 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -24, 1000};
     ASK("z", "-0.24 10.00 -25.52");
-    WIRE(":GT", "0000#");                           /* -0,24 °C : -0,48 -> 0 */
+    WIRE(":GT", "0000#");                           /* -0.24 °C: -0.48 -> 0 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 13000, 5000};
-    ASK("z", "130.00 50.00 -");                    /* au-dessus de 60 °C : hors du domaine de e_w */
-    WIRE(":GT", "0104#");                           /* 130 °C, le haut de l'échelle (DS § 4.5) : 260 */
+    ASK("z", "130.00 50.00 -");                    /* above 60 °C: outside the domain of e_w */
+    WIRE(":GT", "0104#");                           /* 130 °C, top of scale (SHT4x datasheet § 4.5): 260 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -4500, 5000};
-    WIRE(":GT", "FFA6#");                           /* -45 °C, le bas : -90, 0xFFA6 */
+    WIRE(":GT", "FFA6#");                           /* -45 °C, the bottom: -90, 0xFFA6 */
     ASK("z", "-45.00 50.00 -47.14");
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -305, 8750};
-    ASK("z", "-3.05 87.50 -4.27");                  /* givre */
+    ASK("z", "-3.05 87.50 -4.27");                  /* frost */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -1000, 10000};
-    ASK("z", "-10.00 100.00 -8.88");                /* saturé sur l'eau sous 0 °C : le givre se forme au-dessus de t */
+    ASK("z", "-10.00 100.00 -8.88");                /* saturated over water below 0 °C: frost forms above t */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 1000, 4990};
-    ASK("z", "10.00 49.90 0.01");                   /* de part et d'autre de 0 °C : rosée 0,0133 */
+    ASK("z", "10.00 49.90 0.01");                   /* on either side of 0 °C: dew 0.0133 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 1000, 4980};
-    ASK("z", "10.00 49.80 -0.01");                  /* givre -0,0127 */
+    ASK("z", "10.00 49.80 -0.01");                  /* frost -0.0127 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 6000, 5000};
-    ASK("z", "60.00 50.00 45.83");                  /* le haut du domaine de e_w, compris */
+    ASK("z", "60.00 50.00 45.83");                  /* the top of the domain of e_w, included */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 6001, 5000};
     ASK("z", "60.01 50.00 -");
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -4000, 284};
-    ASK("z", "-40.00 2.84 -65.00");                 /* t_f -64,997 : dans le domaine de e_i, arrondi à -65,00 */
+    ASK("z", "-40.00 2.84 -65.00");                 /* t_f -64.997: within the domain of e_i, rounded to -65.00 */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, -4000, 283};
-    ASK("z", "-40.00 2.83 -");                      /* t_f -65,022 : hors du domaine, jugé avant l'arrondi */
+    ASK("z", "-40.00 2.83 -");                      /* t_f -65.022: outside the domain, judged before rounding */
     for (size_t i = 0; i < sizeof UNKNOWN / sizeof UNKNOWN[0]; i++) {
-        SENSOR = (bsk_sensor_t){UNKNOWN[i], 2137, 4802};   /* des nombres que la couche HOTE ne doit pas lire */
+        SENSOR = (bsk_sensor_t){UNKNOWN[i], 2137, 4802};   /* numbers the HOST layer must not read */
         ASK("z", "-");
         WIRE(":GT", "0000#");
     }
@@ -1761,31 +1995,31 @@ static void t_sensor(void)
         fresh();
         state(STATES[i]);
         SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 2137, 4802};
-        CHECK(is("z", "21.37 48.02 9.91"), "z en %s : « %s »", bsk_state_name(STATES[i]), R);
-        CHECK(!strcmp(wire(":GT"), "002B#"), ":GT# en %s : « %s »", bsk_state_name(STATES[i]), W);
+        CHECK(is("z", "21.37 48.02 9.91"), "z in %s: '%s'", bsk_state_name(STATES[i]), R);
+        CHECK(!strcmp(wire(":GT"), "002B#"), ":GT# in %s: '%s'", bsk_state_name(STATES[i]), W);
     }
     for (const char *const *l = (const char *const[]){"zz", "z1", "z ", "zx", NULL}; *l; l++) ASK(*l, "er nocap");
-    CHECK(n_cmds == n0, "z et :GT# : rien déposé (%zu)", n_cmds - n0);
+    CHECK(n_cmds == n0, "z and :GT#: nothing deposited (%zu)", n_cmds - n0);
 
-    printf("  * sht40 : à chaque changement, connue ou non, avec la raison ; rien sans changement, ni avant une lecture réussie\n");
+    printf("  * sht40: at each change, known or not, with the reason; nothing without a change, nor before a successful read\n");
     bsk_journal_init(now_clock);
     fresh();
     NOW_US = 123456789;
     ASK("LOG ON", "ok log=1 all=0");
     while (*jnext()) {}
     step();
-    JNEXT("");                                      /* inconnue depuis le démarrage : pas un changement */
+    JNEXT("");                                      /* unknown since startup: not a change */
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 2137, 4802};
     step();
     JNEXT("* sht40 123456 ok");
     step();
-    SENSOR.t_c = 2140;                              /* une autre valeur, toujours connue */
+    SENSOR.t_c = 2140;                              /* another value, still known */
     step();
     JNEXT("");
     SENSOR = (bsk_sensor_t){BSK_SENSOR_NACK, 0, 0};
     step();
     JNEXT("* sht40 123456 lost why=nack");
-    SENSOR.st = BSK_SENSOR_CRC;                     /* toujours inconnue, pour une autre raison */
+    SENSOR.st = BSK_SENSOR_CRC;                     /* still unknown, for another reason */
     step();
     JNEXT("");
     SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 2137, 4802};
@@ -1811,20 +2045,163 @@ static void t_sensor(void)
     bsk_journal_init(NULL);
 }
 
-/* ─────────────────────────── la page (expectFor de la page de banc) ─────────────────────────── */
+/* ─────────────────────────── CAPTURE (PROTOCOL.md § 3) ─────────────────────────── */
+
+/* The board's reader, a slow one: a pipe of PIPE bytes between the board and it. At each write the board attempts,
+ * it first reads at most PACE bytes from the pipe (less than a line); one time in three, the write takes nothing
+ * (its deadline); otherwise it takes what fits in the pipe, part of what it is given if there is not room enough.
+ * What it has read, in `got`. */
+#define PIPE 48u
+#define PACE 7u
+typedef struct {
+    char     pipe[PIPE];
+    size_t   pend;
+    char     got[4096];
+    size_t   n_got;
+    unsigned calls, none, partial;
+} reader_t;
+
+static void reader_take(reader_t *r, size_t k)
+{
+    if (k > r->pend) k = r->pend;
+    if (r->n_got + k <= sizeof r->got) memcpy(r->got + r->n_got, r->pipe, k);
+    r->n_got += k;
+    memmove(r->pipe, r->pipe + k, r->pend - k);
+    r->pend -= k;
+}
+
+static size_t slow_write(const char *b, size_t n, void *ctx)
+{
+    reader_t *r = ctx;
+    reader_take(r, PACE);
+    if (++r->calls % 3 == 0 || r->pend == PIPE) {
+        r->none++;
+        return 0;
+    }
+    if (n > PIPE - r->pend) {
+        n = PIPE - r->pend;
+        r->partial++;
+    }
+    memcpy(r->pipe + r->pend, b, n);
+    r->pend += n;
+    return n;
+}
+
+/* The dump of the reply `head` to a slow reader, read to the end; true if it read exactly `want`. */
+static bool dumped(bool nl, const char *head, const char *want, reader_t *r)
+{
+    memset(r, 0, sizeof *r);
+    bsk_host_dump(nl, head, slow_write, r);
+    reader_take(r, PIPE);
+    if (r->n_got != strlen(want) || r->n_got > sizeof r->got || memcmp(r->got, want, r->n_got)) {
+        printf("    read (%zu bytes): '%.*s'\n", r->n_got, (int)(r->n_got < sizeof r->got ? r->n_got : sizeof r->got), r->got);
+        return false;
+    }
+    return true;
+}
+
+/* `CAPTURE DUMP`: BSK_HOST_DUMP and its header line. */
+static bool dump_head(const char *want)
+{
+    const char *tail = bsk_host_line("CAPTURE DUMP", R, sizeof R);
+    return tail == BSK_HOST_DUMP && !strcmp(R, want);
+}
+
+/* CAPTURE: the replies and the refusals written by hand (PROTOCOL.md § 3), in every state, without depositing
+ * anything or turning the journal on; the whole dump, byte for byte, for a slow reader; its start and its end
+ * recognizable: the header line, then as many `* ` lines as it announces, then the end line. The `* sht40` lines
+ * are the ones HOST writes (bsk_host_observe); `* resend 5000 msg=07 n=2 why=timeout` is 36 characters and, with its
+ * line ending, 37 bytes: six fit exactly in 222. */
+static void t_capture(void)
+{
+    static char buf[222];
+    static const char want2[] = "ok capture lines=2 bytes=42 full=0\n* sht40 5000 ok\n* sht40 5000 lost why=crc\n"
+                                "capture end lines=2\n";
+    reader_t rd;
+    size_t n0, k = 0, lines = 0;
+    uint32_t g;
+    char jb[400];
+    printf("CAPTURE START|STOP|DUMP: the replies, the refusals, in any state, nothing deposited; the whole dump for a "
+           "slow reader\n");
+    ready135();
+    NOW_US = 5000 * 1000;
+    bsk_journal_init(now_clock);
+    bsk_journal_capture_init(buf, sizeof buf);
+    n0 = n_cmds;
+    ASK("CAPTURE DUMP", "er range empty");           /* nothing recorded since the board started */
+    ASK("CAPTURE STOP", "er range empty");
+    ASK("CAPTURE", "er range CAPTURE START|STOP|DUMP");
+    ASK("CAPTURE GO", "er range CAPTURE START|STOP|DUMP");
+    ASK("CAPTURE START NOW", "er range CAPTURE START|STOP|DUMP");
+    ASK("CAPTUREX", "er nocap");
+    ASK("CAPTURE start", "ok size=222");             /* the word case-insensitive; the buffer capacity, in bytes */
+    ASK("CAPTURE START", "er busy capture");
+    ASK("CAPTURE DUMP", "er busy capture");
+    SENSOR = (bsk_sensor_t){BSK_SENSOR_OK, 2137, 4802};
+    bsk_host_observe();
+    SENSOR = (bsk_sensor_t){.st = BSK_SENSOR_CRC};
+    bsk_host_observe();
+    ASK("CAPTURE  STOP ", "ok lines=2 bytes=42");
+    ASK("CAPTURE STOP", "er range stopped");
+    CHECK(!bsk_journal_on() && bsk_journal_take(jb, sizeof jb, &g) == 0, "the log stays off: nothing for the USB");
+    CHECK(dump_head("ok capture lines=2 bytes=42 full=0"), "CAPTURE DUMP: BSK_HOST_DUMP, '%s'", R);
+    CHECK(dumped(false, R, want2, &rd) && rd.none > 0 && rd.partial > 0,
+          "the whole dump, at the pace of a slow reader (%u writes, %u with nothing taken, %u partly)", rd.calls,
+          rd.none, rd.partial);
+    CHECK(dump_head("ok capture lines=2 bytes=42 full=0") && dumped(true, R, "\n" "ok capture lines=2 bytes=42 full=0\n"
+                                                                              "* sht40 5000 ok\n* sht40 5000 lost why=crc\n"
+                                                                              "capture end lines=2\n", &rd),
+          "dumped again, the line cut before finished first");
+
+    ASK("CAPTURE START", "ok size=222");             /* the previous recording forgotten */
+    for (int i = 0; i < 7; i++) bsk_journal_resend(0x07, 2, E_TIMEOUT);
+    ASK("CAPTURE STOP", "er range full");            /* the seventh did not fit: stopped by itself */
+    CHECK(dump_head("ok capture lines=6 bytes=222 full=1"), "full: '%s'", R);
+    {
+        static char want6[400];
+        snprintf(want6, sizeof want6, "ok capture lines=6 bytes=222 full=1\n%s%s%s%s%s%scapture end lines=6\n",
+                 "* resend 5000 msg=07 n=2 why=timeout\n", "* resend 5000 msg=07 n=2 why=timeout\n",
+                 "* resend 5000 msg=07 n=2 why=timeout\n", "* resend 5000 msg=07 n=2 why=timeout\n",
+                 "* resend 5000 msg=07 n=2 why=timeout\n", "* resend 5000 msg=07 n=2 why=timeout\n");
+        CHECK(dumped(false, R, want6, &rd), "the six lines, and the end that restates their count");
+    }
+    /* the serial stream: the header line, the announced lines, all `* `, the end line */
+    for (size_t i = 0, b = 0; i < rd.n_got && i < sizeof rd.got; i++) {
+        if (rd.got[i] != '\n') continue;
+        if (k == 0) CHECK(!strncmp(rd.got, "ok capture lines=6 ", 19), "the head first");
+        else if (k <= 6) lines += !strncmp(rd.got + b, "* ", 2);
+        else CHECK(i - b == 19 && !strncmp(rd.got + b, "capture end lines=6", 19), "then the end");
+        k++;
+        b = i + 1;
+    }
+    CHECK(k == 8 && lines == 6, "eight lines: the head, six `* ` lines, the end (%zu, %zu)", k, lines);
+
+    state(SESSION_OFF);                              /* without a lens, nor in FAULT: served likewise */
+    ASK("CAPTURE START", "ok size=222");
+    state(SESSION_FAULT);
+    ASK("CAPTURE STOP", "ok lines=0 bytes=0");
+    CHECK(dump_head("ok capture lines=0 bytes=0 full=0") && dumped(false, R, "ok capture lines=0 bytes=0 full=0\n"
+                                                                             "capture end lines=0\n", &rd),
+          "an empty recording: the head and the end");
+    CHECK(n_cmds == n0, "CAPTURE: nothing deposited (%zu)", n_cmds - n0);
+    CHECK(!bsk_journal_on(), "the log stays off");
+    bsk_journal_init(NULL);
+}
+
+/* ─────────────────────────── the page (expectFor of the bench page) ─────────────────────────── */
 
 typedef struct { char key[8]; char re[160]; } pat_t;
 static pat_t PAT[32];
 static size_t n_pat;
 static char PAT_UPPER[160], PAT_MULTI[160];
 
-/* Le motif JavaScript `/…/` de la ligne, en expression POSIX étendue : \d -> [0-9], ou 0-9 dans un ensemble `[…]`
- * (`[\d.]` du motif de `a` et de `o`), \/ -> / ; \b et le reste sont compris par regcomp (glibc). */
+/* The line's JavaScript pattern `/…/`, as a POSIX extended expression: \d -> [0-9], or 0-9 inside a set `[…]`
+ * (`[\d.]` of the patterns of `a` and `o`), \/ -> /; \b and the rest are understood by regcomp (glibc). */
 static bool js_re(const char *line, char *out, size_t cap)
 {
     const char *p = strstr(line, "return /"), *e = p ? strstr(p + 8, "/;") : NULL;
     size_t k = 0;
-    bool set = false;                                /* dans un ensemble […] */
+    bool set = false;                                /* inside a set […] */
     if (!e) return false;
     for (p += 8; p < e && k + 6 < cap; p++) {
         if (p[0] == '\\' && p[1] == 'd') { k += (size_t)snprintf(out + k, cap - k, set ? "0-9" : "[0-9]"); p++; }
@@ -1863,7 +2240,7 @@ static bool load_page(const char *path)
     return n_pat > 0 && PAT_UPPER[0] && PAT_MULTI[0];
 }
 
-/* Le motif que la page applique à la réponse de `cmd` (expectFor) ; NULL : tout lui va. */
+/* The pattern the page applies to the reply to `cmd` (expectFor); NULL: anything goes. */
 static const char *expect_for(const char *cmd)
 {
     if (cmd[0] == ':') return NULL;
@@ -1886,43 +2263,190 @@ static bool matches(const char *re, const char *s)
     return ok;
 }
 
-/* Les lignes que la page envoie (ses `ask(…)`) ; `f20000` pour `'f'+t`, `a5.6` pour `'a'+f`. */
-static const char *const PAGE[] = {"v", "DEBUG", "t", "i", "n", "j", "f", "e", "r", "a", "o", "l", "d", "w", "z", "f20000", "f+10", "f-10", "f+100", "f-100",
-                                   "c", "h", "q", "b", "p0", "p1", "jg", "js", "a5.6", "LOG ON",
-                                   "LOG ALL", "LOG OFF", "DUMP", "DUMP 05", "SDRIVE", "SDRIVE SCAN", "SDRIVE STOP", "SNIFF ON",
-                                   "SNIFF OFF"};
+/* The whole page, which t_page reads once: what it sends is searched for across lines. */
+static char PAGE_TEXT[1 << 18];
 
-static void page_state(const char *name)
+static bool read_page(const char *path)
 {
-    for (size_t i = 0; i < sizeof PAGE / sizeof PAGE[0]; i++) {
-        const char *re = expect_for(PAGE[i]);
-        bsk_status_t keep = ST;
-        ask(PAGE[i]);
-        CHECK(replied && (!re || matches(re, R)), "%s : « %s » -> « %s », motif de la page %s", name, PAGE[i], R, re ? re : "(aucun)");
-        ST = keep;                                   /* une commande de la page ne change pas l'état scripté */
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(PAGE_TEXT, 1, sizeof PAGE_TEXT - 1, f) : 0;
+    if (f) fclose(f);
+    PAGE_TEXT[n] = 0;
+    return n > 0 && n < sizeof PAGE_TEXT - 1;
+}
+
+/* The lines the page sends, each once, in the order of the page. */
+static char SENDS[48][24];
+static size_t n_sends;
+
+static void add_send(const char *line)
+{
+    for (size_t i = 0; i < n_sends; i++)
+        if (!strcmp(SENDS[i], line)) return;
+    CHECK(n_sends < sizeof SENDS / sizeof SENDS[0], "the page sends more lines than the test holds");
+    if (n_sends < sizeof SENDS / sizeof SENDS[0]) snprintf(SENDS[n_sends++], sizeof SENDS[0], "%s", line);
+}
+
+/* The string that opens a call to ask, move or send is a line the page sends. `'f'+t` and `'a'+f` end in a value known
+ * at run time, which the test gives: `f20000`, `a5.6`; a concatenation it has no value for fails here. Any other
+ * argument fails too, or a line written in a form the extraction does not read would go unplayed and the test stay
+ * green; the exceptions open no line: the three functions passing on `cmd`, and `ask(c)`, the page's command line,
+ * which sends what the user types. */
+static void load_sends(void)
+{
+    static const char *const CALL[] = {"ask(", "move(", "send("};
+    static const char *const FORWARD[] = {"cmd,", "cmd)", "job.cmd,", "c)"};
+    for (const char *p = PAGE_TEXT; *p; p++) {
+        for (size_t c = 0; c < sizeof CALL / sizeof CALL[0]; c++) {
+            size_t n = strlen(CALL[c]);
+            const char *q = p + n, *e;
+            char line[sizeof SENDS[0]];
+            bool forward = false;
+            if (strncmp(p, CALL[c], n)) continue;
+            if (p > PAGE_TEXT && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')) continue;
+            if (*q != '\'') {
+                for (size_t k = 0; k < sizeof FORWARD / sizeof FORWARD[0]; k++)
+                    forward = forward || !strncmp(q, FORWARD[k], strlen(FORWARD[k]));
+                CHECK(forward, "the page calls %s%.20s: an argument the test does not read", CALL[c], q);
+                continue;
+            }
+            q++;
+            e = strchr(q, '\'');
+            if (!e || (size_t)(e - q) >= sizeof line) {
+                CHECK(false, "the page sends '%.20s': a line the test does not hold", q);
+                continue;
+            }
+            memcpy(line, q, (size_t)(e - q));
+            line[e - q] = 0;
+            if (e[1] != '+') add_send(line);
+            else if (!strcmp(line, "f")) add_send("f20000");
+            else if (!strcmp(line, "a")) add_send("a5.6");
+            else CHECK(false, "the page sends '%s' followed by a value the test does not know", line);
+        }
     }
 }
 
+/* A line of the page. The reply to `CAPTURE DUMP` is the head of the dump, which bsk_host_dump follows instead of `\n`
+ * (t_capture); the head is what the page applies its pattern to. */
+static void page_ask(const char *line)
+{
+    if (!strcmp(line, "CAPTURE DUMP")) replied = bsk_host_line(line, R, sizeof R) != NULL;
+    else ask(line);
+}
+
+static void page_state(const char *name)
+{
+    for (size_t i = 0; i < n_sends; i++) {
+        const char *re = expect_for(SENDS[i]);
+        bsk_status_t keep = ST;
+        page_ask(SENDS[i]);
+        CHECK(replied && (!re || matches(re, R)), "%s: '%s' -> '%s', pattern of the page %s", name, SENDS[i], R, re ? re : "(none)");
+        ST = keep;                                   /* a command of the page does not change the scripted state */
+    }
+}
+
+/* `g`, in one of its replies, satisfies the pattern of the page. */
+static void page_g(const char *want)
+{
+    const char *re = expect_for("g");
+    ASK("g", want);
+    CHECK(re && matches(re, R), "g: '%s', pattern of the page %s", R, re ? re : "(none)");
+}
+
+/* FSTOPS of the page, the stops of its slider, against the name column of SESSION's scale, f/ x10. Both are read: a stop
+ * changed in the firmware or in the page alone fails here. t_thirds of test_session_script holds that column against
+ * a hand-written list. */
+#define STOP_X10(code, fnum) fnum,
+static void page_stops(void)
+{
+    static const uint16_t want[] = {BSK_APERTURE_THIRDS(STOP_X10)};
+    const size_t n = sizeof want / sizeof want[0];
+    const char *p = strstr(PAGE_TEXT, "const FSTOPS=[");
+    size_t k = 0;
+    bool same = p != NULL;
+    CHECK(p != NULL, "FSTOPS found in the page");
+    if (!p) return;
+    for (p += strlen("const FSTOPS=["); *p && *p != ']'; k++) {
+        char *e;
+        double f = strtod(p, &e);
+        if (e == p) break;
+        same = same && k < n && (uint16_t)(f * 10 + 0.5) == want[k];
+        p = *e == ',' ? e + 1 : e;
+    }
+    CHECK(same && k == n && *p == ']', "FSTOPS: %zu stops read, %zu in BSK_APERTURE_THIRDS, the same, in the same order", k, n);
+}
+
+/* LENS_NAMES of the page against T[] of lens_names.c, read through lens_name_lookup: gen_lens_names.py writes both, and
+ * an edit or an interrupted generation changes one alone. The page's strings carry the escapes of the generator,
+ * \\ and \". Each entry of the page is the firmware's; the count over every code gives the other direction. */
+static void page_names(void)
+{
+    const char *p = strstr(PAGE_TEXT, "const LENS_NAMES={");
+    size_t n = 0, known = 0;
+    CHECK(p != NULL, "LENS_NAMES found in the page");
+    if (!p) return;
+    for (p += strlen("const LENS_NAMES={"); *p && *p != '}'; n++) {
+        char name[128], *e;
+        size_t k = 0;
+        unsigned long code = strtoul(p, &e, 10);
+        const char *fw;
+        if (e == p || e[0] != ':' || e[1] != '"') {
+            CHECK(false, "LENS_NAMES unreadable at '%.20s'", p);
+            return;
+        }
+        for (p = e + 2; *p && *p != '"'; p++) {
+            if (*p == '\\' && p[1]) p++;
+            if (k + 1 < sizeof name) name[k++] = *p;
+        }
+        name[k] = 0;
+        fw = code <= 0xFFFF ? lens_name_lookup((uint16_t)code) : NULL;
+        CHECK(fw && !strcmp(fw, name), "LENS_NAMES %lu: page '%s', firmware '%s'", code, name, fw ? fw : "(none)");
+        if (*p == '"') p++;
+        if (*p == ',') p++;
+    }
+    for (uint32_t c = 0; c <= 0xFFFF; c++) known += lens_name_lookup((uint16_t)c) != NULL;
+    CHECK(n > 0 && n == known, "LENS_NAMES: %zu entries, %zu codes named by the firmware", n, known);
+}
+
+/* The bench page takes a reply that fails the pattern of its expectFor for a late one and drops it
+ * (5_App/emount-bench.html, expectFor): every reply to a line it sends must match, in every state. The patterns are
+ * read from the page, so a format changed on one side only fails here. */
 static void t_page(const char *page)
 {
-    printf("la page : chaque réponse aux lignes qu'elle envoie satisfait le motif qu'elle lui applique, dans chaque état\n");
-    CHECK(load_page(page), "expectFor lu dans %s (%zu motifs d'une lettre)", page, n_pat);
+    /* One line of each form the page writes (ask, move, send; a whole string, a value added at run time), and the lines
+     * that end a move and a recording: an extraction that stops finding them plays nothing and stays green. */
+    static const char *const MUST[] = {"v", "DEBUG", "LOG ON", "f+10", "f20000", "a5.6", "g", "CAPTURE START", "CAPTURE STOP",
+                                       "CAPTURE DUMP"};
+    static char capture_buf[222];
+    printf("the page: each reply to the lines it sends satisfies the pattern it applies to it, in each state\n");
+    CHECK(load_page(page), "expectFor read in %s (%zu one-letter patterns)", page, n_pat);
+    CHECK(read_page(page), "%s read whole", page);
+    load_sends();
+    page_stops();
+    page_names();
+    for (size_t k = 0; k < sizeof MUST / sizeof MUST[0]; k++) {
+        bool found = false;
+        for (size_t i = 0; i < n_sends; i++) found = found || !strcmp(SENDS[i], MUST[k]);
+        CHECK(found, "the page sends '%s' (%zu lines read)", MUST[k], n_sends);
+    }
+    bsk_journal_init(now_clock);
+    bsk_journal_capture_init(capture_buf, sizeof capture_buf);
     CHECK(expect_for("v") && matches(expect_for("v"), V) && matches(expect_for("v"), "1.0") && !matches(expect_for("v"), V "b")
               && !matches(expect_for("v"), "1.0.0b"),
-          "v : le motif de la page admet " V " et 1.0, refuse " V "b et 1.0.0b");
-    CHECK(expect_for("t") && !matches(expect_for("t"), "fw=2.0.0-dev present=1"), "t : le motif de la page refuse l'ancien t (fw=)");
+          "v: the page pattern accepts " V " and 1.0, refuses " V "b and 1.0.0b");
+    CHECK(expect_for("t") && !matches(expect_for("t"), "fw=2.0.0-dev present=1"), "t: the page pattern refuses the old t (fw=)");
     CHECK(expect_for("f") && matches(expect_for("f"), "er busy boot") && !matches(expect_for("f"), "ok"),
-          "le motif de f admet « er busy boot » et refuse « ok » : il est bien appliqué");
+          "the pattern of f accepts 'er busy boot' and refuses 'ok': it is indeed applied");
     CHECK(expect_for("a") && matches(expect_for("a"), "1.8-22") && !matches(expect_for("a"), "1.8"),
-          "le motif de a, [\\d.]+-[\\d.]+, admet « 1.8-22 » et refuse « 1.8 » : \\d traduit dans un ensemble");
-    CHECK(expect_for("z") && !matches(expect_for("z"), "21.37 48.02"), "z : le motif de la page refuse l'ancien z, sans seuil");
-    {   /* la rosée, le givre, le seuil non défini, la mesure inconnue */
+          "the pattern of a, [\\d.]+-[\\d.]+, accepts '1.8-22' and refuses '1.8': \\d translated into a set");
+    CHECK(expect_for("z") && !matches(expect_for("z"), "21.37 48.02"), "z: the page pattern refuses the old z, without threshold");
+    {   /* the dew point, the frost point, the undefined threshold, the unknown measurement */
         static const bsk_sensor_t Z[] = {{BSK_SENSOR_OK, 2137, 4802}, {BSK_SENSOR_OK, -2312, 381}, {BSK_SENSOR_OK, -50, 0},
                                          {BSK_SENSOR_NACK, 0, 0}};
         for (size_t i = 0; i < sizeof Z / sizeof Z[0]; i++) {
             SENSOR = Z[i];
             ask("z");
-            CHECK(expect_for("z") && matches(expect_for("z"), R), "z : « %s » satisfait le motif de la page", R);
+            CHECK(expect_for("z") && matches(expect_for("z"), R), "z: '%s' satisfies the page pattern", R);
         }
     }
     ready135();
@@ -1931,13 +2455,20 @@ static void t_page(const char *page)
     ready135();
     ST.position_valid = false;
     ST.motion_state = MOTION_MOVING; ST.moving = true;
-    page_state("ready, sans 0x06, en mouvement");
+    page_state("ready, without 0x06, in motion");
     ready135();
     RULE = E_BUSY;
-    page_state("ready, une commande refusée");
+    page_state("ready, a refused command");
     ready135();
     aperture135();
-    page_state("ready, l'ouverture connue");
+    page_state("ready, the aperture known");
+    /* A line the firmware does not know gets `er nocap`, which the pattern of the upper-case lines accepts. */
+    for (size_t i = 0; i < n_sends; i++) {
+        bsk_status_t keep = ST;
+        page_ask(SENDS[i]);
+        CHECK(strcmp(R, "er nocap"), "'%s': the page sends a line HOST does not know", SENDS[i]);
+        ST = keep;
+    }
     fresh();
     page_state("off");
     for (size_t i = 0; i < sizeof SEQ_STATES; i++) {
@@ -1949,23 +2480,42 @@ static void t_page(const char *page)
     state(SESSION_FAULT);
     ST.last_error = E_LOST;
     page_state("fault");
+    /* The five replies of `g` (PROTOCOL.md § 2): a pattern that refuses one drops the real reply as a late one. */
+    ready135();
+    page_g("-");
+    ASK("f20000", "ok");
+    push(seq_of_last(), ACK_COMPLETED, E_OK); bsk_host_observe();
+    page_g("ok");
+    ASK("f+100", "ok");
+    push(seq_of_last(), ACK_FAILED, E_STALL); bsk_host_observe();
+    page_g("stall");
+    ASK("f20000", "ok");
+    EXTRA[0] = (bsk_ack_t){seq_of_last(), ACK_FAILED, E_ABORTED};
+    n_extra = 1;
+    ASK("q", "ok");
+    page_g("aborted");
+    ST.stop_unconfirmed = 1; bsk_host_observe();
+    page_g("unconfirmed");
+    bsk_journal_init(NULL);
 }
 
 int main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage : test_host <page de banc> <CMakeLists.txt du firmware>\n");
+        fprintf(stderr, "usage: test_host <bench page> <firmware CMakeLists.txt>\n");
         return 2;
     }
-    signal(SIGALRM, too_long);
-    alarm(GARDE_S);
-    CHECK(load_version(argv[2]), "PROJECT_VER lu dans %s", argv[2]);
-    printf("v : la version de la carte, PROJECT_VER (« %s »)\n", VERSION);
+    duration_guard_arm();
+    CHECK(load_version(argv[2]), "PROJECT_VER read in %s", argv[2]);
+    printf("v: the board version, PROJECT_VER ('%s')\n", VERSION);
     t_ready_reads();
     t_ready_commands();
     t_text();
     t_refusals();
+    t_unserved();
     t_aperture();
+    t_aperture_names();
+    t_aperture_codes();
     t_aperture_text();
     t_aperture_unknown();
     t_states();
@@ -1985,7 +2535,8 @@ int main(int argc, char **argv)
     t_moonlite();
     t_no_position();
     t_sensor();
+    t_capture();
     t_page(argv[1]);
-    printf("couche HOTE, session scriptée : %d vérifications, %d échec(s)\n", checks, fails);
+    printf("HOST layer, scripted session: %d checks, %d failure(s)\n", checks, fails);
     return fails ? 1 : 0;
 }

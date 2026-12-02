@@ -1,12 +1,9 @@
-/* SOURCE: Sensirion SHT4x datasheet v2 (0_Datasheets/Sensirion_SHT4x.pdf), § 3.2 et § 4 ; NXP UM10204 — le faux SHT40
- *         (voir sht40_sim.h)
- * AUTHOR: engineer
- * DATE: 2026-10-11
- * STATUS: actif — compilé par 4_Firmware/run.sh dans test_sht40 (sim/test/programmes.sh)
+/* The fake SHT40 (contract, sources and what the model fixes: sht40_sim.h; "DS" is the Sensirion SHT4x datasheet v2,
+ * 0_Datasheets/Sensirion_SHT4x.pdf). Compiled by 4_Firmware/run.sh into test_sht40 (sim/test/programs.sh).
  *
- * Les lignes de components/sensor/sht40.h au-dessus d'un capteur vu bit par bit. Le bus : SDA est basse dès qu'un des
- * trois la tire (le maître, le capteur, un court-circuit) ; SCL est celle du maître (pas d'étirement). Le capteur ne
- * change SDA que SCL basse ; il ne réagit qu'aux changements du maître. */
+ * The lines of components/sensor/sht40.h over a sensor seen bit by bit. The bus: SDA is low as soon as one of the
+ * three pulls it (the master, the sensor, a short); SCL is the master's (no stretching). The sensor changes SDA only
+ * while SCL is low; it reacts only to the master's changes. */
 #include "sht40_sim.h"
 
 #include <string.h>
@@ -14,29 +11,29 @@
 #include "sht40.h"
 
 #define ADDR      0x44u
-#define MEAS_US   8200u     /* DS table 4, le maximum en haute répétabilité */
+#define MEAS_US   8200u     /* DS table 4, the maximum at high repeatability */
 #define RESET_US  1000u     /* DS table 4 */
 
-typedef enum { M_IDLE, M_RX, M_TX } smode_t;   /* M_IDLE : attend START (ou STOP) */
+typedef enum { M_IDLE, M_RX, M_TX } smode_t;   /* M_IDLE: waits for START (or STOP) */
 
 static struct {
     uint64_t now;
-    bool     m_scl, m_sda;     /* ce que tient le maître : true relâchée */
-    bool     s_sda;            /* ce que tient le capteur */
+    bool     m_scl, m_sda;     /* what the master holds: true released */
+    bool     s_sda;            /* what the sensor holds */
     bool     shorted;
     bool     present;
     smode_t  mode;
-    int      bit;              /* M_RX : les bits reçus de l'octet (0 à 8), 9 dans l'acquittement */
+    int      bit;              /* M_RX: the byte's bits received (0 to 8), 9 in the acknowledge */
     uint8_t  shift;
-    unsigned rx;               /* M_RX : les octets reçus depuis START */
-    bool     write;            /* l'en-tête reçu est une écriture */
-    bool     to_tx;            /* l'en-tête de lecture acquitté : l'émission commence à la fin de l'acquittement */
-    bool     ack;              /* M_RX : ce que le capteur rend au neuvième coup */
-    int      tx_bit;           /* M_TX : le bit émis (7 à 0), -1 l'acquittement du maître */
-    bool     m_ack;            /* M_TX : le maître a acquitté */
-    uint8_t  tx[7];            /* les six octets d'une mesure, puis des zéros (sht40_sim.h) */
+    unsigned rx;               /* M_RX: the bytes received since START */
+    bool     write;            /* the header received is a write */
+    bool     to_tx;            /* read header acknowledged: sending starts at the end of the acknowledge */
+    bool     ack;              /* M_RX: what the sensor returns on the ninth clock */
+    int      tx_bit;           /* M_TX: the bit sent (7 to 0), -1 the master's acknowledge */
+    bool     m_ack;            /* M_TX: the master acknowledged */
+    uint8_t  tx[7];            /* a measurement's six bytes, then zeros (sht40_sim.h) */
     unsigned tx_i;
-    bool     meas;             /* une mesure lancée, pas encore lue */
+    bool     meas;             /* a measurement started, not yet read */
     uint64_t meas_end, reset_end;
     uint16_t st, srh;
     unsigned bad, bad_word;
@@ -45,8 +42,8 @@ static struct {
     unsigned starts;
 } g;
 
-/* Le CRC de la DS (§ 4.3), écrit autrement que sht_crc : le reste de la division du mot, sa départ 0xFF ajouté à son
- * premier octet, par x^8 + x^5 + x^4 + 1 (0x131). */
+/* The DS CRC (§ 4.3), written differently from sht_crc: the remainder of the word, its initial 0xFF added to its first
+ * byte, divided by x^8 + x^5 + x^4 + 1 (0x131). */
 static uint8_t crc(uint16_t w)
 {
     uint32_t r = (uint32_t)(w ^ 0xFF00u) << 8;
@@ -59,14 +56,15 @@ static bool bus_sda(void) { return g.m_sda && g.s_sda && !g.shorted; }
 
 static void drive_bit(void) { g.s_sda = ((g.tx[g.tx_i] >> g.tx_bit) & 1u) != 0; }
 
-/* L'octet reçu, au front descendant qui suit son huitième bit : ce que le capteur en fait, et s'il l'acquitte. */
+/* The byte received, on the falling edge after its eighth bit: what the sensor does with it, and whether it
+ * acknowledges. */
 static bool take(uint8_t b)
 {
-    if (g.rx++ == 0) {                                  /* l'en-tête */
+    if (g.rx++ == 0) {                                  /* the header */
         if ((b >> 1) != ADDR || g.now < g.reset_end) return false;
         g.write = (b & 1u) == 0;
         if (g.write) return true;
-        if (!g.meas || g.now < g.meas_end) return false; /* occupé, ou rien à lire */
+        if (!g.meas || g.now < g.meas_end) return false; /* busy, or nothing to read */
         g.tx[0] = (uint8_t)(g.st >> 8);
         g.tx[1] = (uint8_t)g.st;
         g.tx[2] = crc(g.st);
@@ -78,11 +76,11 @@ static bool take(uint8_t b)
             g.tx[g.bad_word ? 5 : 2] = (uint8_t)~g.tx[g.bad_word ? 5 : 2];
             g.bad--;
         }
-        g.meas = false;                                 /* lue une fois (DS § 4.1) */
+        g.meas = false;                                 /* read once (DS § 4.1) */
         g.to_tx = true;
         return true;
     }
-    if (!g.write || g.rx != 2) return false;            /* une commande, un octet */
+    if (!g.write || g.rx != 2) return false;            /* one command, one byte */
     if (g.n_cmds < sizeof g.cmds) g.cmds[g.n_cmds] = b;
     g.n_cmds++;
     if (b == 0xFD) {
@@ -125,11 +123,11 @@ static void on_rise(bool sda)
 
 static void on_fall(void)
 {
-    if (g.mode == M_RX && g.bit == 8) {                 /* l'octet entier : l'acquittement */
+    if (g.mode == M_RX && g.bit == 8) {                 /* the whole byte: the acknowledge */
         g.ack = take(g.shift);
         g.s_sda = !g.ack;
         g.bit = 9;
-    } else if (g.mode == M_RX && g.bit == 9) {          /* la fin de l'acquittement */
+    } else if (g.mode == M_RX && g.bit == 9) {          /* the end of the acknowledge */
         g.s_sda = true;
         if (!g.ack) {
             g.mode = M_IDLE;
@@ -145,10 +143,10 @@ static void on_fall(void)
     } else if (g.mode == M_TX && g.tx_bit > 0) {
         g.tx_bit--;
         drive_bit();
-    } else if (g.mode == M_TX && g.tx_bit == 0) {       /* l'acquittement du maître */
+    } else if (g.mode == M_TX && g.tx_bit == 0) {       /* the master's acknowledge */
         g.tx_bit = -1;
         g.s_sda = true;
-    } else if (g.mode == M_TX) {                        /* après lui : l'octet suivant, ou la fin */
+    } else if (g.mode == M_TX) {                        /* after it: the next byte, or the end */
         if (g.m_ack) {
             if (g.tx_i + 1 < sizeof g.tx) g.tx_i++;
             g.tx_bit = 7;
@@ -160,7 +158,7 @@ static void on_fall(void)
     }
 }
 
-/* Le maître change une ligne : START et STOP d'abord (SDA change, SCL haute), puis les fronts de SCL. */
+/* The master changes a line: START and STOP first (SDA changes, SCL high), then the SCL edges. */
 static void master(bool scl, bool sda)
 {
     bool o_scl = g.m_scl, o_sda = bus_sda(), n_sda;
@@ -177,14 +175,14 @@ static void master(bool scl, bool sda)
     else if (o_scl && !scl) on_fall();
 }
 
-/* ─────────────────────────── les lignes de sht40.h ─────────────────────────── */
+/* ─────────────────────────── the lines of sht40.h ─────────────────────────── */
 
 void sht_scl(bool high) { master(high, g.m_sda); }
 void sht_sda(bool high) { master(g.m_scl, high); }
 bool sht_sda_in(void) { return bus_sda(); }
 void sht_wait_ms(uint32_t ms) { g.now += (uint64_t)ms * 1000u; }
 
-/* ─────────────────────────── le banc ─────────────────────────── */
+/* ─────────────────────────── the bench ─────────────────────────── */
 
 void sht40_sim_reset(void)
 {

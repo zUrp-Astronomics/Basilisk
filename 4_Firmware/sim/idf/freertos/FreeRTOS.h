@@ -1,5 +1,5 @@
-/* L'ESP-IDF simulé de test_store (sim/test/test_store.c) : les types et constantes de FreeRTOS que
- * components/store/store.c lit. */
+/* The simulated ESP-IDF of test_store (sim/test/test_store.c): the FreeRTOS types and constants that
+ * components/store/store.c reads. */
 #ifndef SIM_IDF_FREERTOS_H
 #define SIM_IDF_FREERTOS_H
 

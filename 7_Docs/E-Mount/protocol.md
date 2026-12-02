@@ -1,5 +1,6 @@
 # The Sony E-mount protocol — common reference
 
+[Français](protocol.fr.md)
 
 ## 0. What this reference is
 
@@ -786,7 +787,7 @@ Sony FE 24-105 G (`traces/sony-2.txt`, every `0x05`) and the Sony 28-70 (`https:
 | 22 | flags: bit 7 = focus motor in service, bit 6 = lens in motion | Sony FE 24-105 G: `80` at rest, `C0` in the frame after a `0x1D` (`traces/emount-bench-2026-09-29T18-12-13-937Z.txt` lines 409 and 414); Tamron F051 (static analysis, not observed); weiziqian: bit 6 CERTAIN; not read by our board (§ 11) |
 | 23 | coarse focus distance, 255 at infinity | Sony FE 24-105 G: 255 at infinity, 108 at close focus (same lines 125 and 583); Samyang AF 135: `FF` (`4_Firmware/traces/sy135-2026-09-20-dump05.txt` line 5); weiziqian: about −32 × dioptres |
 | 24-25 | focal length, 0.1 mm, first value | Sony FE 24-105 G: 243 at 24 mm, 1006 at 105 mm (`traces/195_sony_boutons.txt` line 38; `traces/emount-bench-2026-09-29T18-12-13-937Z.txt` line 125); Samyang AF 135: 1350 (`4_Firmware/traces/sy135-2026-09-20-dump05.txt` line 5) |
-| 26-27 | focal length, 0.1 mm, second value | Sony FE 24-105 G: 240 and 1050 (same lines), round values at both ends of its zoom; Samyang AF 135: 1350; read by our board as the nominal focal length (`lens_rx.c`, `focal_nom`) |
+| 26-27 | focal length, 0.1 mm, second value | Sony FE 24-105 G: 240 and 1050 (same lines), round values at both ends of its zoom; Samyang AF 135: 1350; read by our board as the nominal focal length (`lens_rx.c`, `focal_nominal`) |
 | 30-31 | a function of offsets 0-1 | weiziqian: `pl[0..1] − pl[30..31]` constant on a Voigtländer; disagreement below |
 | 32-59 | optical correction rows and a second aperture encoding | weiziqian `docs/msg_0x05.md`, `docs/optical_data.md`; not read by our board |
 | 60 | signed ring / movement byte | **contested**, below and § 11; read by our board (`lens_rx.c`, `move`) |
@@ -907,9 +908,10 @@ Our board reads a `0x06` only if it has at least 12 bytes (offsets 0-10), after 
   frame, a fourth among `1D`, `1F`, `22`, `2E` is lost; several ends of the same kind before one
   `0x06` give one acknowledgement (static analysis, not observed).
 - **Our board** looks for `1D` and `1C` (any value) from offset 39 on, two bytes at a time
-  (`lens_rx.c`, `LEN06`, the loop over `f->msg` in `lens_rx_frame()`). Contested, § 11: `22`, `2E` and
-  `3C` acknowledgements are not two bytes long. It reads a frame by its first message, so a frame
-  that starts with `1D 00` is not read as a `0x06` (§ 11).
+  (`lens_rx.c`, the loop over `f->msg` in `lens_rx_frame()`, from `BSK_FLOW_LEN06`,
+  `include/bsk_flow.h`). Contested, § 11: `22`, `2E` and `3C` acknowledgements are not two bytes
+  long. It reads a frame by its first message, so a frame that starts with `1D 00` is not read as a
+  `0x06` (§ 11).
 - weiziqian (`docs/msg_0x06.md`): the appendix is one event `[code][parameter]`, and the codes are
   not shared between vendors (TECHART and Yongnuo disagree on `0x1F`).
 

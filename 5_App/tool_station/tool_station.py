@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-# SOURCE: PROTOCOL.md § 3.1 (la commande de labo `CUSTOM`)
-# AUTHOR: engineer
-# DATE: 2026-10-03
-# STATUS: actif — outil de l'utilisateur, hors du firmware ; testé par test_tool_station.py (run.sh, job `test`)
-# Lire et écrire la configuration du commutateur Custom du Samyang AF 135, par la carte.
-#
-# Seule la carte tient le bus E-mount : l'outil ne parle qu'à elle, par sa ligne USB, et ne connaît du protocole de
-# l'objectif que ce que sa page de manuel en dit. pyserial (requirements.txt) n'est importé que pour ouvrir un vrai port :
-# main() accepte un port déjà ouvert (les tests lui en donnent un faux).
-"""Configuration du commutateur Custom du Samyang AF 135, par la carte emount-bench."""
+"""Read and write the configuration of the Custom switch of the Samyang AF 135, through the emount-bench board.
+
+A user's tool, outside the firmware, built on the lab command `CUSTOM` (PROTOCOL.md § 3.1). Only the board holds the
+E-mount bus: the tool talks to the board alone, over its USB line, and knows of the lens's protocol only what its
+manual page says. pyserial (requirements.txt) is imported only to open a real port: main() accepts a port already
+open (the tests give it a fake one). Tested by test_tool_station.py (run.sh, the `test` job of the CI).
+"""
 
 import argparse
+import os
 import re
 import sys
 import time
 
-MANUEL = """\
+MANUAL_FR = """\
 NOM
     tool_station.py - lire et écrire la configuration du commutateur Custom (M1, M2) du Samyang AF 135 F1.8 FE
 
@@ -89,11 +87,13 @@ PROCÉDURE MANUELLE (sans cet outil, à la console série de la carte)
     « er fault » (carte pas prête), « er busy » (une commande en cours), « er link timeout » (l'objectif n'a pas
     répondu en 1 s : sa réponse peut encore arriver, et la carte refuse ensuite CUSTOM ; débrancher puis
     rebrancher l'objectif avant de recommencer), « er link desync » (CUSTOM refusé, rien n'est envoyé à
-    l'objectif, depuis un « er link timeout » ou un « er link aborted » de l'objectif resté branché :
-    débrancher puis rebrancher l'objectif, puis recommencer), « er link framing » (une réponse trop courte :
-    recommencer), « er link aborted » (l'objectif a été retiré, ou la carte a perdu sa télémétrie : sa réponse
-    peut encore arriver, et la carte refuse ensuite CUSTOM ; s'il n'a pas été retiré, débrancher puis
-    rebrancher l'objectif avant de recommencer), « er range … » (ligne mal écrite).
+    l'objectif, depuis un « er link timeout », un « er link bus » ou un « er link aborted » de l'objectif resté
+    branché : débrancher puis rebrancher l'objectif, puis recommencer), « er link framing » (une réponse trop
+    courte : recommencer), « er link aborted » (l'objectif a été retiré, ou la carte a perdu sa télémétrie : sa
+    réponse peut encore arriver, et la carte refuse ensuite CUSTOM ; s'il n'a pas été retiré, débrancher puis
+    rebrancher l'objectif avant de recommencer), « er link bus » (l'envoi à l'objectif a échoué : rien n'est
+    parti, ou la commande a pu partir, et une écriture être faite ; dans ce cas la carte refuse ensuite CUSTOM,
+    « er link desync » : débrancher puis rebrancher l'objectif, puis relire), « er range … » (ligne mal écrite).
 
 EFFETS
     L'écriture change la configuration en flash : elle survit à la mise hors tension. La lecture laisse des
@@ -114,84 +114,217 @@ DÉPENDANCE
     pyserial (pip install -r requirements.txt), pour ouvrir le port série.
 """
 
+MANUAL_EN = """\
+NAME
+    tool_station.py - read and write the Custom switch configuration (M1, M2) of the Samyang AF 135 F1.8 FE
+
+SYNOPSIS
+    python tool_station.py --read [--port PORT]
+    python tool_station.py [--M1 AF|MF|AP] [--M2 AF|MF|AP] [--yes] [--port PORT]
+    python tool_station.py --man
+
+DESCRIPTION
+    The Samyang AF 135 F1.8 FE has a two-position switch, M1 (top) and M2 (bottom). What each position does
+    is a configuration stored in the lens's flash memory:
+        AF  autofocus;
+        MF  manual focus with the ring;
+        AP  the ring sets the aperture (APERTURE).
+    Samyang's tool (Lens Station) sets it; this one does it through the emount-bench board, connected over USB,
+    with the lens mounted on it.
+
+    --read            reads the configuration and displays it. Nothing is written.
+    --M1, --M2        the position to write. Only one given: the other is read back from the lens and kept.
+                      Before writing, the tool displays the configuration read and the one it will write, then
+                      asks for confirmation. After writing, it reads the configuration back to check it.
+                      If it already is the requested one, nothing is written.
+    --yes             writes without asking for confirmation.
+    --port PORT       the board's serial port (default: /dev/ttyACM0; on Windows, COM3 for example).
+    --man, --help     this page.
+
+    After a read or a write: UNPLUG THEN REPLUG THE LENS (see EFFECTS).
+
+CONDITIONS
+    - The lens is a Samyang AF 135 F1.8 FE. The board recognizes it (Samyang, LensType2 code 8) and refuses
+      any other lens (reply "er nocap custom"), other Samyangs included.
+    - The board is ready: the "t" line of its console says boot_state=ready. Otherwise it replies
+      "er nolens" (no lens), "er busy boot" (startup in progress) or "er fault".
+    - After the operation, the lens is unplugged then replugged.
+
+THE RISK
+    The format of these commands is established on the lens's firmware 1.06 (read in its code). On another
+    version it is not verified, and neither the tool nor the board reads the lens's version: the operation
+    is AT THE USER'S OWN RISK. Writing modifies the lens's flash memory.
+
+FACTORY STATE
+    From the factory, the configuration is 0x10: M1 = AF, M2 = APERTURE (AP). To return to it:
+        python tool_station.py --M1 AF --M2 AP
+
+THE TWO COMMANDS (the lens's 0x40 service channel; 19-byte message: 0x40, MainCmd, SubCmd,
+then 16 data bytes)
+    Each position is a nibble: 0 = APERTURE (AP), 1 = AF, 2 = MF. The configuration is one byte:
+        configuration = (M1 << 4) | M2          M1 in the high nibble, M2 in the low nibble
+    Read      : 0x40 'P' 0xFA, first data byte 0x00. The lens replies 0x40 'P' 0xFA and 16 data bytes;
+                the configuration is the 8th. Its effects stay in RAM, nothing is written to flash: the lens
+                enters "JIG" mode (switch flags set, the "MTF" flag reset to 0) and forgets them at power-up.
+                With 0x53 as first data byte ("MTF" mode), the read would change other replies of the lens:
+                the board refuses it.
+    Write     : 0x40 'P' 0x38, first data byte 0x30 + configuration (M1 = MF, M2 = AF: 0x30 + 0x21
+                = 0x51). The lens stores the configuration in flash, and also takes it in RAM. It replies with
+                the echo, 16 data bytes at zero, even if it refused the value: only a read-back tells what is
+                stored. A position above 2 is never sent: the board refuses it.
+    The board sends these two messages, and no other command of this kind, only to the Samyang AF 135.
+
+MANUAL PROCEDURE (without this tool, at the board's serial console)
+    Open the board's serial port (for example: screen /dev/ttyACM0 115200; the speed has no effect, it is a
+    USB port). Each line typed is a command; the board replies with one line.
+    1. t                     must contain boot_state=ready.
+    2. CUSTOM READ           replies "ok" then 16 bytes in hexadecimal; the 8th is the configuration:
+                             ok 00 00 00 00 00 00 00 10 00 00 00 00 00 00 00 00   -> 10: M1 = AF, M2 = AP
+    3. CUSTOM WRITE <h><b>   h = M1, b = M2, one digit each (0 AP, 1 AF, 2 MF);
+                             CUSTOM WRITE 12: M1 = AF, M2 = MF. Replies "ok" and 16 zero bytes.
+    4. CUSTOM READ           checks: the 8th byte must be 12.
+    5. Unplug then replug the lens.
+    Error replies: "er nocap custom" (not a Samyang AF 135), "er nolens", "er busy boot",
+    "er fault" (board not ready), "er busy" (a command in progress), "er link timeout" (the lens did not
+    reply within 1 s: its reply may still arrive, and the board then refuses CUSTOM; unplug then replug the
+    lens before trying again), "er link desync" (CUSTOM refused, nothing is sent to the lens, since an
+    "er link timeout", an "er link bus" or an "er link aborted" with the lens left plugged in: unplug then
+    replug the lens, then try again), "er link framing" (a reply too short: try again), "er link aborted"
+    (the lens was removed, or the board lost its telemetry: its reply may still arrive, and the board then
+    refuses CUSTOM; if it was not removed, unplug then replug the lens before trying again), "er link bus"
+    (sending to the lens failed: nothing went out, or the command may have gone out and a write been made;
+    in that case the board then refuses CUSTOM, "er link desync": unplug then replug the lens, then read
+    again), "er range …" (malformed line).
+
+EFFECTS
+    Writing changes the configuration in flash: it survives power-off. Reading leaves flags in RAM.
+    Unplugging then replugging the lens makes it start again from its flash, without them, and the board
+    redoes its initialization with it.
+
+CHECKING M1 AND M2 ON THE FIRST TRY
+    "M1 = high nibble" is read in the lens's code (its "UP" position) and in the board's traces, not yet
+    verified on a lens. On the first try: write for example --M1 MF --M2 AP, replug, set the switch to M1
+    (top) and turn the ring: it must focus. On M2, it must set the aperture. If it is the other way round,
+    M1 and M2 are swapped: report it, and return to the factory state (--M1 AF --M2 AP).
+
+EXIT STATUS
+    0: done (or nothing to write); 1: error, or write not confirmed; 2: invalid command line.
+
+DEPENDENCY
+    pyserial (pip install -r requirements.txt), to open the serial port.
+"""
+
+# Every text the tool displays, one key, its English and French versions (test_tool_station.py requires both). Not
+# translated: the board's lines and tokens (`CUSTOM READ`, `er nocap custom`…), protocol data, and argparse's own
+# messages. %s: the inserted values, the same in both versions.
+TEXTS = {
+    "manual": {"en": MANUAL_EN, "fr": MANUAL_FR},
+    "read": {"en": "configuration read     : %s\n", "fr": "configuration lue      : %s\n"},
+    "to_write": {"en": "configuration to write : %s\n", "fr": "configuration à écrire : %s\n"},
+    "read_back": {"en": "configuration read back: %s\n", "fr": "configuration relue    : %s\n"},
+    "nothing": {"en": "already configured: nothing to write.\n", "fr": "déjà configuré : rien à écrire.\n"},
+    "ask": {"en": "Write to the lens's flash? [y/N] ", "fr": "Écrire dans la flash de l'objectif ? [o/N] "},
+    "aborted": {"en": "aborted: nothing is written.\n", "fr": "abandonné : rien n'est écrit.\n"},
+    "replug": {"en": "Unplug then replug the lens.\n", "fr": "Débrancher puis rebrancher l'objectif.\n"},
+    "error": {"en": "error: %s\n", "fr": "erreur : %s\n"},
+    "no_reply": {"en": '"%s": no reply from the board', "fr": "« %s » : pas de réponse de la carte"},
+    "reply": {"en": '"%s": %s', "fr": "« %s » : %s"},
+    "unreadable": {"en": "the kept position is not readable (%s): give --M1 and --M2",
+                   "fr": "la position gardée n'est pas lisible (%s) : donner --M1 et --M2"},
+    "mismatch": {"en": "the configuration read back is not the one written",
+                 "fr": "la configuration relue n'est pas celle écrite"},
+    "position": {"en": 'AF, MF or AP, not "%s"', "fr": "AF, MF ou AP, pas « %s »"},
+    "usage": {"en": "--read, or --M1 and/or --M2 (not both); --man for the manual page",
+              "fr": "--read, ou --M1 et/ou --M2 (pas les deux) ; --man pour la page de manuel"},
+}
+
+# The answers that confirm a write, in the language of the question.
+YES = {"en": ("y", "yes"), "fr": ("o", "oui", "y", "yes")}
+
+
+def language(env):
+    """The first non-empty of LC_ALL, LC_MESSAGES, LANG (POSIX precedence): French if it starts with fr, else English."""
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        if env.get(name):
+            return "fr" if env[name].startswith("fr") else "en"
+    return "en"
+
+
 POSITIONS = {"AP": 0, "AF": 1, "MF": 2}
-NOMS = {0: "AP", 1: "AF", 2: "MF"}
-REBRANCHER = "Débrancher puis rebrancher l'objectif."
+NAMES = {0: "AP", 1: "AF", 2: "MF"}
 
 
-class Erreur(Exception):
-    """Une réponse de la carte qui arrête l'outil."""
+class Error(Exception):
+    """A reply of the board that stops the tool."""
+    # args: a TEXTS key, then its values; main() writes it in the user's language.
 
 
-# La forme d'une réponse à `CUSTOM` (PROTOCOL.md § 3.1 ; une majuscule rend `ok …` ou `er …`, § 3), la seule commande
-# de l'outil. Une autre ligne n'est jamais prise pour la réponse : une ligne du journal (`* …`, sous `LOG ON`), ou une ligne
-# de la ROM de l'ESP32-C3 que l'ouverture du port, qui peut redémarrer la carte, fait arriver après l'envoi (audit R5).
-REPONSE = re.compile(r"(ok|er)( |$)")
+# The form of a reply to `CUSTOM` (PROTOCOL.md § 3.1; an upper-case command answers `ok …` or `er …`, § 3), the tool's
+# only command. No other line is ever taken for the reply: neither a journal line (`* …`, under `LOG ON`) nor a line of
+# the ESP32-C3 ROM, which arrives after the send when opening the port restarts the board.
+REPLY = re.compile(r"(ok|er)( |$)")
 
-# Le temps qu'une demande attend sa réponse, lignes sautées comprises (audit R10 : une carte qui émet des lignes `*` sans
-# interruption ne laissait jamais `readline` rendre la main sur un silence). La carte répond à `CUSTOM` en 1 s au plus
-# (`er link timeout`, PROTOCOL.md § 3.1) ; 3 s, l'échéance de `readline` du port (ouvrir()) et celle de la page de banc.
-ECHEANCE = 3.0
+# How long a request waits for its reply, skipped lines included: a board that sends `*` lines without a pause never
+# lets `readline` return on a silence, so the deadline is counted on the clock, not on the port. The board answers
+# `CUSTOM` within 1 s (`er link timeout`, PROTOCOL.md § 3.1); 3 s is also the `readline` timeout of the port
+# (open_port()) and the deadline of the bench page.
+TIMEOUT = 3.0
 
 
-class Carte:
-    """La ligne USB de la carte : une ligne envoyée, une ligne de réponse (PROTOCOL.md § 1)."""
+class Board:
+    """The board's USB line: one line sent, one reply line (PROTOCOL.md § 1)."""
 
-    def __init__(self, port, horloge=time.monotonic):
+    def __init__(self, port, clock=time.monotonic):
         self.port = port
-        self.horloge = horloge
+        self.clock = clock
 
-    def demande(self, ligne):
-        vider = getattr(self.port, "reset_input_buffer", None)
-        if vider:
-            vider()
-        self.port.write((ligne + "\n").encode("ascii"))
-        fin = self.horloge() + ECHEANCE
-        while self.horloge() < fin:
+    def request(self, line):
+        self.port.reset_input_buffer()
+        self.port.write((line + "\n").encode("ascii"))
+        deadline = self.clock() + TIMEOUT
+        while self.clock() < deadline:
             r = self.port.readline()
             if not r:
                 break
             r = r.decode("ascii", "replace").strip()
-            if REPONSE.match(r):
+            if REPLY.match(r):
                 return r
-        raise Erreur("« %s » : pas de réponse de la carte" % ligne)
+        raise Error("no_reply", line)
 
 
-def donnees(ligne, reponse):
-    """Les 16 octets de « ok XX … XX » (PROTOCOL.md § 3.1)."""
-    mots = reponse.split()
-    if len(mots) != 17 or mots[0] != "ok":
-        raise Erreur("« %s » : %s" % (ligne, reponse))
+def payload(line, reply):
+    """The 16 bytes of "ok XX … XX" (PROTOCOL.md § 3.1)."""
+    words = reply.split()
+    if len(words) != 17 or words[0] != "ok":
+        raise Error("reply", line, reply)
     try:
-        return [int(m, 16) for m in mots[1:]]
+        return [int(m, 16) for m in words[1:]]
     except ValueError:
-        raise Erreur("« %s » : %s" % (ligne, reponse))
+        raise Error("reply", line, reply)
 
 
-def lire(carte):
-    return donnees("CUSTOM READ", carte.demande("CUSTOM READ"))[7]
+def read_config(board):
+    return payload("CUSTOM READ", board.request("CUSTOM READ"))[7]
 
 
-def ecrire(carte, cfg):
-    ligne = "CUSTOM WRITE %d%d" % (cfg >> 4, cfg & 0x0F)
-    donnees(ligne, carte.demande(ligne))
+def write_config(board, cfg):
+    line = "CUSTOM WRITE %d%d" % (cfg >> 4, cfg & 0x0F)
+    payload(line, board.request(line))
 
 
-def texte(cfg):
-    def pos(q):
-        return NOMS.get(q, "?%d" % q)
-    return "M1=%s M2=%s (0x%02X)" % (pos(cfg >> 4), pos(cfg & 0x0F), cfg)
+def describe(cfg):
+    def name(q):
+        return NAMES.get(q, "?%d" % q)
+    return "M1=%s M2=%s (0x%02X)" % (name(cfg >> 4), name(cfg & 0x0F), cfg)
 
 
-def position(v):
-    v = v.upper()
-    if v not in POSITIONS:
-        raise argparse.ArgumentTypeError("AF, MF ou AP, pas « %s »" % v)
-    return v
-
-
-def analyse(argv):
-    p = argparse.ArgumentParser(prog="tool_station.py", description=MANUEL,
+def parse_args(argv, lang):
+    def position(v):
+        v = v.upper()
+        if v not in POSITIONS:
+            raise argparse.ArgumentTypeError(TEXTS["position"][lang] % v)
+        return v
+    p = argparse.ArgumentParser(prog="tool_station.py", description=TEXTS["manual"][lang],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--M1", type=position, metavar="AF|MF|AP")
     p.add_argument("--M2", type=position, metavar="AF|MF|AP")
@@ -201,51 +334,57 @@ def analyse(argv):
     p.add_argument("--man", action="store_true")
     a = p.parse_args(argv)
     if not a.man and a.read == bool(a.M1 or a.M2):
-        p.error("--read, ou --M1 et/ou --M2 (pas les deux) ; --man pour la page de manuel")
+        p.error(TEXTS["usage"][lang])
     return a
 
 
-def ouvrir(nom):
-    import serial   # pyserial, seulement pour un vrai port
-    return serial.Serial(nom, 115200, timeout=3)
+def open_port(name):
+    import serial   # pyserial, needed only for a real port
+    return serial.Serial(name, 115200, timeout=3)
 
 
-def main(argv=None, port=None, demander=input, sortie=sys.stdout):
-    a = analyse(sys.argv[1:] if argv is None else argv)
+def main(argv=None, port=None, ask=input, out=sys.stdout, env=None):
+    lang = language(os.environ if env is None else env)
+
+    def say(key, *values):
+        out.write(TEXTS[key][lang] % values)
+    a = parse_args(sys.argv[1:] if argv is None else argv, lang)
     if a.man:
-        sortie.write(MANUEL)
+        say("manual")
         return 0
-    carte = Carte(port if port is not None else ouvrir(a.port))
-    lu = None
+    board = Board(port if port is not None else open_port(a.port))
+    current = None
     try:
-        lu = lire(carte)
-        sortie.write("configuration lue      : %s\n" % texte(lu))
+        current = read_config(board)
+        say("read", describe(current))
         if a.read:
-            sortie.write(REBRANCHER + "\n")
+            say("replug")
             return 0
-        m1 = POSITIONS[a.M1] if a.M1 else lu >> 4
-        m2 = POSITIONS[a.M2] if a.M2 else lu & 0x0F
+        m1 = POSITIONS[a.M1] if a.M1 else current >> 4
+        m2 = POSITIONS[a.M2] if a.M2 else current & 0x0F
         if m1 > 2 or m2 > 2:
-            raise Erreur("la position gardée n'est pas lisible (%s) : donner --M1 et --M2" % texte(lu))
+            raise Error("unreadable", describe(current))
         cfg = m1 << 4 | m2
-        if cfg == lu:
-            sortie.write("déjà configuré : rien à écrire.\n" + REBRANCHER + "\n")
+        if cfg == current:
+            say("nothing")
+            say("replug")
             return 0
-        sortie.write("configuration à écrire : %s\n" % texte(cfg))
-        if not a.yes and demander("Écrire dans la flash de l'objectif ? [o/N] ").strip().lower() not in ("o", "oui", "y", "yes"):
-            sortie.write("abandonné : rien n'est écrit.\n" + REBRANCHER + "\n")
+        say("to_write", describe(cfg))
+        if not a.yes and ask(TEXTS["ask"][lang]).strip().lower() not in YES[lang]:
+            say("aborted")
+            say("replug")
             return 1
-        ecrire(carte, cfg)
-        relu = lire(carte)
-        sortie.write("configuration relue    : %s\n" % texte(relu))
-        if relu != cfg:
-            raise Erreur("la configuration relue n'est pas celle écrite")
-        sortie.write(REBRANCHER + "\n")
+        write_config(board, cfg)
+        readback = read_config(board)
+        say("read_back", describe(readback))
+        if readback != cfg:
+            raise Error("mismatch")
+        say("replug")
         return 0
-    except Erreur as e:
-        sortie.write("erreur : %s\n" % e)
-        if lu is not None:              # l'objectif a reçu au moins la lecture
-            sortie.write(REBRANCHER + "\n")
+    except Error as e:
+        say("error", TEXTS[e.args[0]][lang] % e.args[1:])
+        if current is not None:         # the lens has received at least the read
+            say("replug")
         return 1
 
 

@@ -1,15 +1,10 @@
-/* SOURCE: PROTOCOL.md § 2 (`k`) — la LED de statut
- * AUTHOR: engineer
- * DATE: 2026-10-03
- * STATUS: actif — déclarations seulement ; le calcul : components/led/led.c (C pur) ; le PWM : components/led/led_board.c
- *
- * La LED est un observateur pur : son intensité est une fonction de l'instantané courant, de l'instantané précédent, de
- * son horloge et du plafond, évaluée à cadence fixe (BSK_LED_TICK_US). Elle n'écrit rien dans la SESSION et personne ne
- * lit sa mémoire (l'instantané précédent, les débuts de motif) : ce n'est pas un état du système. */
+/* LED pattern observer: led.c computes intensity from the current snapshot, fields kept from the
+ * previous one, time and the brightness limit; led_board.c drives PWM. It does not modify SESSION
+ * and nothing reads its memory: it is not system state. Evaluate at BSK_LED_TICK_US through the
+ * board service; transitions between samples can be missed. */
 
-/* Le plafond : un pourcentage du rapport cyclique plein, de 0 à 100, 100 au démarrage, réglé par `k` ; il n'est pas
- * rangé : INDI le renvoie à la connexion. Tout motif est mis à l'échelle : un niveau de 100 % est le plafond courant. Les
- * niveaux sont des rapports cycliques, sans correction gamma. */
+/* Brightness limit set by k, from 0 to 100 percent; defaults to 100 and is not persisted. Scale
+ * every pattern to this ceiling. Levels are PWM duty cycles without gamma correction. */
 #ifndef BSK_LED_H
 #define BSK_LED_H
 
@@ -18,23 +13,32 @@
 
 #include "bsk_contract.h"
 
-#define BSK_LED_FULL    10000u    /* le rapport cyclique plein, en dix-millièmes : la sortie de bsk_led_eval */
-#define BSK_LED_TICK_US 10000u    /* la cadence d'évaluation : 10 ms */
+/* Full duty cycle in ten-thousandths, the output scale of bsk_led_eval; the evaluation period,
+ * in microseconds. */
+#define BSK_LED_FULL    10000u
+#define BSK_LED_TICK_US 10000u
 
-/* Le démarrage de la carte (ou d'un test) : le plafond à 100 %, aucun instantané vu, le fixe « ON » à partir de `now_us`. */
-void bsk_led_init(uint64_t now_us);
+/* Whether a USB host is sending SOF frames: a link exists as soon as a host does, with or without
+ * software holding the port open. Called from bsk_led_eval, on its task; must not block. */
+typedef bool (*bsk_led_link_t)(void);
 
-/* L'intensité à `now_us`, de 0 à BSK_LED_FULL, d'après l'instantané `st` et le précédent passé ici. À appeler toutes les
- * BSK_LED_TICK_US, instants croissants : deux changements entre deux appels n'en font qu'un. */
+/* Reset the brightness limit to 100 percent and start the steady ON pattern at now_us, before
+ * any snapshot is observed. link is not NULL. Without a link 2 s after now_us, bsk_led_eval plays
+ * the no-link warning once, in front of every other pattern; link is read at each evaluation
+ * during the warning's window only, and no more once it returns true or the window ends. */
+void bsk_led_init(uint64_t now_us, bsk_led_link_t link);
+
+/* Return intensity in 0..BSK_LED_FULL. Call at BSK_LED_TICK_US intervals with increasing
+ * timestamps; intermediate snapshot transitions cannot be reconstructed. */
 uint16_t bsk_led_eval(const bsk_status_t *st, uint64_t now_us);
 
-/* Le plafond, en pour cent ; au-delà de 100, rien n'est changé et false est rendu. */
+/* Set the ceiling in percent; a value above 100 returns false without changing it. Read it back
+ * with bsk_led_ceiling. */
 bool    bsk_led_ceiling_set(unsigned pct);
 uint8_t bsk_led_ceiling(void);
 
-/* La carte seulement (components/led/led_board.c), appelées par app_main sur la tâche de la SESSION : le canal LEDC de la
- * LED (components/phy/pins.h) et le fixe « ON » ; puis, à chaque tour de la boucle, une évaluation si BSK_LED_TICK_US est
- * passé depuis la précédente. */
+/* Board entry points on the session task: initialize LEDC and steady ON, then evaluate when at
+ * least BSK_LED_TICK_US has elapsed since the last evaluation. */
 void bsk_led_board_init(void);
 void bsk_led_board_service(uint64_t now_us);
 

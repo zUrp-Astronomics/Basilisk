@@ -1,21 +1,17 @@
-/* SOURCE: Sensirion SHT4x datasheet v2 (0_Datasheets/Sensirion_SHT4x.pdf), § 4 ; NXP UM10204 (le bus I2C, auquel la DS
- *         renvoie, § 4.1) ; plans/sht40.md § 4 de l'atelier — le SHT40 (sht40.h)
- * AUTHOR: engineer
- * DATE: 2026-10-11
- * STATUS: actif — C pur, sans ESP-IDF : compilé pour la carte et par la suite (sim/test/test_sht40.c, contre le faux
- *         capteur sim/sht40_sim.c)
- *
- * Le bus mené à la main (sht40.h dit pourquoi) : une écriture de ligne par pas, le niveau de SDA lu SCL haute. SDA ne
- * change que SCL basse, sauf pour START et STOP. */
+/* Bit-banged SHT40 protocol. Sources: Sensirion SHT4x datasheet v2, section 4
+ * (0_Datasheets/Sensirion_SHT4x.pdf), and NXP UM10204. Change SDA only while SCL is low, except
+ * START/STOP; sample SDA while SCL is high. */
 #include "sht40.h"
 
-#define ADDR        0x44u   /* SHT40-AD1F (DS table 9) */
-#define CMD_MEASURE 0xFDu   /* T et RH, haute répétabilité (DS table 7) */
-#define CMD_RESET   0x94u   /* remise à zéro (DS table 7, § 4.7) */
-#define MEASURE_MS  9u      /* la mesure : 8,2 ms au plus (DS table 4, à -40 °C et 1,08 V) ; sht_wait_ms attend au moins */
-#define RESET_MS    1u      /* la remise à zéro : 1 ms au plus (DS table 4) */
+#define ADDR        0x44u   /* SHT40-AD1F address (datasheet table 9). */
+/* High-repeatability temperature/humidity measurement (datasheet table 7). */
+#define CMD_MEASURE 0xFDu
+#define CMD_RESET   0x94u   /* Soft reset (datasheet table 7 and section 4.7). */
+/* Exceeds the 8.2 ms maximum conversion time; sht_wait_ms guarantees a minimum wait (datasheet
+ * table 4). */
+#define MEASURE_MS  9u
+#define RESET_MS    1u      /* Maximum soft-reset time (datasheet table 4). */
 
-/* Une condition START, SDA puis SCL relâchées d'abord : faux, sans rien émettre, si SDA reste basse (le bus bloqué). */
 static bool start(void)
 {
     sht_sda(true);
@@ -26,7 +22,6 @@ static bool start(void)
     return true;
 }
 
-/* Une condition STOP : SDA monte, SCL haute. */
 static void stop(void)
 {
     sht_sda(false);
@@ -34,7 +29,7 @@ static void stop(void)
     sht_sda(true);
 }
 
-/* Un octet émis, bit de poids fort d'abord ; vrai s'il est acquitté (SDA tirée à 0 par le capteur au neuvième coup). */
+/* Return true only when the slave pulls SDA low for the ninth-clock ACK. */
 static bool put_byte(uint8_t b)
 {
     bool ack;
@@ -50,7 +45,8 @@ static bool put_byte(uint8_t b)
     return ack;
 }
 
-/* Un octet reçu ; `ack` : l'acquitter (un autre suit), sinon le non-acquittement qui finit la lecture (DS § 4.1). */
+/* ACK requests another byte; NACK terminates the slave transfer after the final byte (datasheet
+ * section 4.1). */
 static uint8_t get_byte(bool ack)
 {
     uint8_t b = 0;
@@ -98,9 +94,9 @@ void sht_recover(void)
     sht_wait_ms(RESET_MS);
 }
 
-/* La conversion (DS § 4.5) en centièmes, arrondie au plus proche : T = -45 + 175 S/65535 °C, RH = -6 + 125 S/65535 %RH ;
- * les produits tiennent sur 32 bits (17500 × 65535 < 2^31). L'humidité est bornée à 0..100 %RH, comme la DS le
- * conseille. */
+/* Datasheet section 4.5: T = -45 + 175*S/65535, RH = -6 + 125*S/65535. Round to hundredths with
+ * integer arithmetic; the largest product fits in 32 bits. Clamp humidity to 0..100% as
+ * specified. */
 static int32_t centi(uint32_t span, uint16_t s) { return (int32_t)((span * s + 32767u) / 65535u); }
 
 bsk_sensor_st_t sht_measure(int32_t *t_c, int32_t *rh_c)
@@ -114,7 +110,7 @@ bsk_sensor_st_t sht_measure(int32_t *t_c, int32_t *rh_c)
     if (!ack) return BSK_SENSOR_NACK;
     sht_wait_ms(MEASURE_MS);
     if (!start()) return BSK_SENSOR_BUS;
-    if (!put_byte(ADDR << 1 | 1u)) {                /* le capteur occupé ou absent (DS § 4.1) */
+    if (!put_byte(ADDR << 1 | 1u)) {
         stop();
         return BSK_SENSOR_NACK;
     }
@@ -148,7 +144,7 @@ void sht_judge(const sht_state_t *s, uint64_t now_us, bsk_sensor_t *v)
     v->st = s->st;
     v->t_c = v->rh_c = 0;
     if (s->st != BSK_SENSOR_OK) return;
-    if (now_us > s->at_us && now_us - s->at_us > BSK_SENSOR_STALE_US) {
+    if (now_us - s->at_us > BSK_SENSOR_STALE_US) {
         v->st = BSK_SENSOR_STALE;
         return;
     }

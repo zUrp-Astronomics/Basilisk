@@ -1,29 +1,31 @@
-# Doctrine
+# Design doctrine
 
-[English](DOCTRINE.en.md)
+[Français](DOCTRINE.fr.md)
 
-Le critère : à trois heures du matin dans un champ, le firmware doit tenir son rôle sans réclamer son auteur. L'effort porte sur ce qui rend le comportement prévisible, jusque dans la perte de liaison, l'échec de stockage et l'arrêt d'un mouvement.
+The criterion is a device doing its job at three in the morning in a field, without its author on call. Engineering effort goes into predictable behavior, including lost communication, failed storage and interrupted motion.
 
-## Écrire ce qui doit rester vrai
+## State the invariant
 
-Avant de modifier le code, énoncer l'invariant, son propriétaire et les événements qui peuvent le rendre caduc. Une valeur dérivée doit avoir une source identifiée et une durée de validité explicite. Une frontière doit établir ce qu'elle garantit à ses consommateurs ; empiler les mêmes contrôles ne remplace pas ce contrat.
+Before changing code, identify the invariant, its owner and the events that can invalidate it. Derived data needs an identified source and an explicit lifetime. Each boundary must establish what its consumers may rely on; repeating the same validation does not establish that contract. A value is validated once: at the boundary where it enters, by the component that is its single source. Past that boundary it is deemed safe: no consumer checks it again. A check absent downstream of a boundary that validates is not a defect; external input validated again downstream is one.
 
-Les représentations doivent empêcher les combinaisons d'états contradictoires autant que le langage le permet. Une donnée absente ou périmée n'est pas une mesure plausible. Une émission incertaine n'est pas un refus certain. L'admission d'un mouvement n'est pas son arrivée.
+Representations should prevent contradictory states as far as the language permits. Missing or stale data is not a plausible measurement. An uncertain transmission is not a definite rejection. Admitting a move is not reaching its target.
 
-## Payer la simplicité
+## Pay for simplicity
 
-Supprimer, puis simplifier, puis raccourcir. Une abstraction attend son deuxième cas concret ; une dépendance doit justifier le code qu'elle fait entrer. Le firmware dépend d'ESP-IDF ; les outils de développement ont leurs propres dépendances.
+Remove, then simplify, then shorten. An abstraction waits for its second concrete use; a dependency must justify the code it brings. The firmware depends on ESP-IDF; development tools have their own dependencies.
 
-Une garde défend un cas nommé et démontrable. Des tests qui passent après sa suppression ne suffisent pas à prouver qu'elle ne sert à rien : ils peuvent manquer le cas. Une complexité née d'un incident réel porte une connaissance à conserver avant de la refondre.
+A guard defends a named, demonstrable case. Passing tests after its removal do not prove it unnecessary: the tests may miss that case. Complexity paid for by a real incident carries knowledge that must survive a redesign.
 
-## Tenir les frontières
+A guard downstream of a validated value is removed when three conditions hold: the value has a single identified producer; that producer really establishes what the guard checks, otherwise the guard points at a hole in the boundary and the validation moves there; nothing invalidates the value afterwards, so it neither changes meaning nor goes stale between the boundary and the guard. These conditions decide, not passing tests. Only the third can save a downstream guard: a lens position validated on reception can be stale after the lens is removed. The guard then does not revalidate the value, it tests whether the data is still alive; it stays, as a test of state, not as a validation.
 
-Le contrat USB est [PROTOCOL.md](PROTOCOL.md). La liste blanche d'émission de `bench_core` est la dernière barrière avant l'objectif ; elle ne devient pas une option de diagnostic. L'exception Custom du Samyang AF 135 est explicite, bornée et documentée. Un canal de lecture ne doit pas promettre l'absence universelle d'effets persistants d'un firmware propriétaire.
+## Keep the boundaries honest
 
-Les contrats internes vivent près du code : durée de vie, appels permis, origine des valeurs, contexte matériel. Les commentaires expliquent les décisions que les instructions seules ne donnent pas. Ils ne racontent pas la session de l'agent.
+The USB contract is [PROTOCOL.md](PROTOCOL.md). The `bench_core` transmit allowlist is the last barrier before the lens; it is not an optional diagnostic setting. The Samyang AF 135 Custom exception is explicit, bounded and documented. A read path must not claim that a proprietary firmware can never cause persistent effects.
 
-## Vérifier sans gonfler la preuve
+Internal contracts live near the code: lifetime, allowed calls, value origins and hardware context. Comments explain decisions the statements alone cannot express. They do not narrate the agent's session.
 
-Une transformation cohérente, des vérifications adaptées, des résultats lisibles. Les suites, simulations et mutations cherchent les défauts et les angles morts ; elles ne remplacent pas une mesure matérielle. Une analyse statique privée ne devient pas une observation parce qu'un simulateur la reproduit.
+## Verify without inflating the evidence
 
-Un défaut connu reste nommé jusqu'à son traitement. Les rapports disent sur quelle révision ils portent. L'exigence d'ingénierie se lit dans ces contrats et leurs vérifications ; elle n'a besoin ni de comparaison héroïque ni de label inventé.
+Make one coherent change, run relevant checks and record readable results. Suites, simulations and mutation checks seek faults and blind spots; they do not replace hardware measurements. Private static analysis does not become an observation because a simulator reproduces it.
+
+A known defect stays named until addressed. Reports identify the revision they assess. Engineering discipline is visible in those contracts and checks; it needs neither heroic comparisons nor an invented certification.

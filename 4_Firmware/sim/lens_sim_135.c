@@ -1,12 +1,9 @@
-/* SOURCE: l'interface commune « faux objectif » (sim/lens_sim.h)
- * AUTHOR: engineer
- * DATE: 2026-09-29
- * STATUS: actif — lié avec sim/lens135.c par les programmes de la suite de 4_Firmware/
- * L'adaptateur du faux 135 à l'interface commune : il appelle sim/lens135.c et ne fait que convertir le type de sortie
- * et l'état « resté alimenté ».
+/* The adapter of the fake 135 to the common "fake lens" interface (sim/lens_sim.h): it calls sim/lens135.c and only
+ * converts the output type and the "left powered" state. Linked with sim/lens135.c by the programs of the
+ * 4_Firmware/ suite.
  *
- * Resté alimenté : le 135 porte `service` (l135_start_powered). Une mise en page (`grant`) n'est pas une donnée
- * du faux 135, dont le flux suit le masque des traces : elle est refusée, rien n'est démarré. */
+ * Left powered: the 135 carries `service` (l135_start_powered). A layout (`grant`) is not a datum of the fake 135,
+ * whose flow follows the traces' mask: it is refused, nothing is started. */
 #include "lens_sim_135.h"
 
 static void power(void *l, uint64_t t, bool on) { l135_power(l, t, on); }
@@ -40,7 +37,7 @@ static uint32_t unmodelled(const void *l, uint8_t type) { return l135_unmodelled
 static int32_t position(const void *l) { return l135_position(l); }
 
 static const lens_sim_ops_t OPS = {
-    "faux Samyang AF 135", power, start_powered, body_cs, byte, vd, advance, next_event, out,
+    "fake Samyang AF 135", power, start_powered, body_cs, byte, vd, advance, next_event, out,
     byte_us, lens_cs_tail_us, blocked, out_of_model, unmodelled, position,
 };
 

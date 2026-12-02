@@ -1,9 +1,5 @@
-/* SOURCE: spec de l'atelier § 3.3 — TRANSACTION (voir include/bsk_txn.h)
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — C pur, sans ESP-IDF : compilé aussi par les tests hôte
- *
- * La boucle 0x03/0x04 et les requêtes, émises par bench_core. */
+/* TRANSACTION, the bus scheduler: the periodic 0x03/0x04 pairs and one-shot requests. Every frame
+ * passes through bench_core; response-correlation and held-send contracts are in bsk_txn.h. */
 #include "bsk_txn.h"
 
 #include <string.h>
@@ -11,75 +7,52 @@
 #include "bsk_bench_core.h"
 #include "bsk_journal.h"
 
-/* Un seul appelant, sur une seule tâche : ni verrou, ni quarantaine des réponses tardives (aucune borne ne limite leur
- * retard). Une trame ne termine la requête que si elle en est la réponse (answers) : la réponse en retard à une autre
- * requête du même type n'est écartée que là où son contenu la distingue. Aucune attente que LENS_CS retombe avant
- * d'émettre.
- *
- * La paire est une unité (bsk_txn.h) : ce qui est émis entre son 0x03 et son 0x04 est retenu (held) et part derrière le
- * 0x04, dans l'ordre, avant le compte rendu ; derrière la place du 0x04 aussi quand il est jeté, hors de sa fenêtre ; la
- * boucle arrêtée n'en émet rien. L'ordre d'émission est celui du dépôt : un message accroché alors qu'une émission
- * attend déjà le 0x04 (att_late) ne part pas dans ce 0x04, devant elle, mais avec la paire suivante, derrière elle ;
- * sinon un goto déposé après un q partait avant son 0x1C, et l'arrêt l'interrompait (ticket #680). La boucle ne
- * s'arrête qu'à l'oubli de la session et à la mise au repos des lignes (session.c) : ce qui était retenu, une écriture
- * CUSTOM comprise, ne part pas vers un objectif qu'on abandonne.
- *
- * Les réponses du 135 et du Tamron partent seules dans leur trame (classe 2) : le pavage des messages de l'objectif,
- * dont les tailles dépendent de la mise en page du flux (0x05, 0x06), n'est pas nécessaire pour les reconnaître. */
+/* Transmission never waits for LENS_CS. SESSION serializes all access; caller contracts are in
+ * bsk_txn.h. */
 
-/* La phase de la paire, celle du NEX-7 : médianes mesurées sur le boîtier, 0x03 à VD + 8,58 ms et 0x04 à VD + 10,10 ms.
- * Ici et nulle part ailleurs. */
+/* Pair phases derived from NEX-7 measurements: 0x03 measured at VD + 8.58 ms, configured as 8.6
+ * ms; 0x04 at VD + 10.1 ms. */
 #define PAIR03_US 8600u
 #define PAIR04_US 10100u
-/* La fenêtre d'une trame de la paire : elle n'est émise que si le pas qui la sert a commencé au plus 2 ms après son
- * échéance (décision de l'humain du 2026-10-07 : pas de rattrapage). Deux tours de la boucle de la carte, qui rend la main
- * un tick (1 ms) entre deux pas (main.c) : un pas qui commence jusqu'à environ 1 ms après l'échéance est la marche
- * ordinaire ; au-delà de 2 ms, le pas a été retenu ailleurs (une écriture en flash, la file de la PHY en retard), et la
- * trame partirait hors phase, en rafale avec celles d'autres fronts. La fenêtre se juge au début du pas (on_time), pas à
- * l'émission : le temps passé dans le pas avant la trame (jusqu'à STEP_EVENTS événements, session.c ; l'attente de fin
- * d'émission de chaque trame émise avant elle, phy.c) n'est pas compté, et aucune borne de l'instant d'émission n'en
- * découle. Ce qui en découle : d'un front daté avant le début du pas et plus ancien qu'un autre front ainsi daté, la
- * paire est toujours hors de sa fenêtre (16,7 ms entre deux fronts à 60 Hz, plus que 10,1 + 2 ms) ; de ces fronts, seul
- * le plus récent est servi. */
+/* A pair that misses its window is skipped, never replayed in a burst: there is no catch-up. This
+ * window is measured at step entry, not at UART emission; on_time() must use the real clock reference even during
+ * deadline catch-up. */
 #define PAIR_WINDOW_US 2000u
 
-/* Au démarrage : IDLE, boucle arrêtée, séquence 0, le 0x03 de repos, rien d'accroché, aucun observateur. Les champs à
- * zéro de la paire sont posés au-dessus : offsets 3-6 du 0x03 (la consigne d'ouverture) par SESSION, offset 12 (le bit
- * AF) par MOUVEMENT ; le bit 1 de l'offset 3 du 0x04 (le mode AF du boîtier) par SESSION. Pas d'écho 0x2F derrière le
- * 0x03 : bench_core le refuse. */
 static struct {
     bsk_txn_state_t state;
-    uint8_t         q[BSK_MSG_MAX];            /* la requête en WAIT, telle que demandée : sa réponse s'y juge */
+    /* Original request payload retained for reply matching. */
+    uint8_t         q[BSK_MSG_MAX];
     uint16_t        q_len;
     uint64_t        deadline;
     bsk_err_t       err;
     bsk_frame_t     reply;
     bool            loop;
-    bsk_bench_lens_t lens;                     /* la déclaration de SESSION, transmise à bench_core */
+    bsk_bench_lens_t lens;
     uint8_t         seq;
-    uint8_t         m03[BSK_TXN_LOOP03_LEN];   /* le 0x03, avec les champs que l'étage du dessus y a posés */
-    uint8_t         m04[BSK_MSG_MAX];          /* le 0x04 (BSK_TXN_LOOP04_LEN), puis le message accroché */
-    uint16_t        att_len;                   /* 0 : rien d'accroché */
-    bool            att_late;                  /* accroché après une émission retenue : pas dans le 0x04 qu'elle attend */
-    bool            att_failed;                /* un 0x04 qui le portait tenté et raté (bsk_txn_attach_failed) */
+    uint8_t         m03[BSK_TXN_LOOP03_LEN];
+    uint8_t         m04[BSK_MSG_MAX];          /* Base 0x04 payload followed by the attachment. */
+    uint16_t        att_len;
+    bool            att_late;
+    bool            att_failed;
     bsk_txn_pair_fn observer;
-    uint64_t        at03, at04;                /* les échéances de la paire, UINT64_MAX sans paire */
-    uint32_t        n03;                       /* les 0x03 de la boucle échus, partis ou non (bsk_txn_n03) */
+    uint64_t        at03, at04;                /* UINT64_MAX means no scheduled frame. */
+    uint32_t        n03;
     struct {
-        uint8_t  cls;                          /* 1 : bsk_txn_send ; 2 : la requête, son échéance comptée au départ */
+        uint8_t  cls;
         uint16_t len;
         uint32_t timeout_ms;
         uint8_t  msg[BSK_MSG_MAX];
-        bsk_err_t out;                         /* classe 1 : l'issue de son émission, une fois relâchée (bsk_txn_held_end) */
-    } held[BSK_TXN_HELD_MAX];                  /* ce qui attend le 0x04, dans l'ordre */
+        bsk_err_t out;
+    /* Pending sends; class 1 results survive release until the slot is reused. */
+    } held[BSK_TXN_HELD_MAX];
     uint8_t         n_held;
-    uint8_t         last;                      /* la place du dernier bsk_txn_send retenu, BSK_TXN_SENT sinon */
-    bool            req_held;                  /* la requête en WAIT n'est pas encore partie */
-    uint64_t        now;                       /* le dernier instant reçu (tick, événement, requête) */
-    uint64_t        real;                      /* l'instant réel du pas de l'appelant (bsk_txn_real) */
-    bsk_txn_late_t  late;                      /* DEBUG : les paires jetées, hors de leur fenêtre sur `real` */
+    uint8_t         last;
+    bool            req_held;
+    uint64_t        real;
+    bsk_txn_late_t  late;
 } x = {.at03 = UINT64_MAX, .at04 = UINT64_MAX, .last = BSK_TXN_SENT,
-       .m03 = {   /* le 0x03 de repos, puis le 0x04 */
+       .m03 = {
                    0x03, 0xC2, 0x2E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1C, 0x00, 0x00,
                    0x06, 0x00, 0x00, 0x02, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00},
        .m04 = {0x04, 0x00, 0x00, 0x19, 0x81, 0x00, 0x00, 0x3D, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}};
@@ -92,14 +65,13 @@ static bsk_err_t emit(uint8_t cls, const uint8_t *msg, uint16_t len)
     bsk_err_t e;
     memcpy(f.msg, msg, len);
     e = bsk_bench_send(&f, x.lens);
-    if (e == E_OK) bsk_journal_tx(&f);   /* ce qui est parti sur le fil */
-    else if (e == E_FORBIDDEN) bsk_journal_refused(&f);   /* tout refus, retenu ou non (release n'en lit pas l'issue) */
+    if (e == E_OK) bsk_journal_tx(&f);
+    else if (e == E_FORBIDDEN) bsk_journal_refused(&f);
     return e;
 }
 
 void bsk_txn_samyang(bsk_bench_lens_t lens) { x.lens = lens; }
 
-/* La requête part : WAIT, l'échéance comptée depuis l'émission ; ou FAILED. */
 static void request_out(const uint8_t *msg, uint16_t len, uint32_t timeout_ms, uint64_t now_us)
 {
     bsk_err_t e = emit(2, msg, len);
@@ -114,10 +86,11 @@ static void request_out(const uint8_t *msg, uint16_t len, uint32_t timeout_ms, u
     x.state = TXN_WAIT;
 }
 
-/* Le 0x03 est parti et le 0x04 pas encore : rien ne passe entre eux. */
+/* at03 is cleared after its slot; at04 stays armed until pair_end. This is the interval in which
+ * unrelated sends must wait. */
 static bool between(void) { return x.at03 == UINT64_MAX && x.at04 != UINT64_MAX; }
 
-/* Retenue jusqu'au 0x04 ; une requête retenue remplace la précédente, retenue ou non (bsk_txn_request). Faux : file pleine. */
+/* Replacing a held class-2 request reuses its slot; it must not consume another queue entry. */
 static bool hold(uint8_t cls, const uint8_t *msg, uint16_t len, uint32_t timeout_ms)
 {
     uint8_t i = x.n_held;
@@ -133,8 +106,6 @@ static bool hold(uint8_t cls, const uint8_t *msg, uint16_t len, uint32_t timeout
     return true;
 }
 
-/* Ce qui attendait le 0x04 part, dans l'ordre. Une émission retenue ratée n'est pas reprise : celle d'un message seul est
- * gardée à sa place (bsk_txn_held_end) ; celle d'une requête la met en FAILED, à lire au pas suivant comme une échéance. */
 static void release(uint64_t now_us)
 {
     for (uint8_t k = 0; k < x.n_held; k++) {
@@ -148,17 +119,11 @@ static void release(uint64_t now_us)
     x.n_held = 0;
 }
 
-static void at(uint64_t now_us)
-{
-    if (now_us > x.now) x.now = now_us;
-}
-
 bsk_txn_state_t bsk_txn_request(const uint8_t *msg, uint16_t len, uint32_t timeout_ms, uint64_t now_us)
 {
-    at(now_us);
-    memcpy(x.q, msg, len);              /* retenue, elle part telle quelle (hold, release) */
+    memcpy(x.q, msg, len);
     x.q_len = len;
-    if (between()) {                    /* elle part derrière le 0x04 */
+    if (between()) {
         if (!hold(2, msg, len, timeout_ms)) {
             x.state = TXN_FAILED;
             x.err = E_BUSY;
@@ -176,7 +141,7 @@ bsk_err_t bsk_txn_send(const uint8_t *msg, uint16_t len)
 {
     bsk_err_t e;
     x.last = BSK_TXN_SENT;
-    if (between()) {                    /* il part derrière le 0x04, à la dernière place */
+    if (between()) {
         if (!hold(1, msg, len, 0)) return E_BUSY;
         x.last = (uint8_t)(x.n_held - 1);
         return E_OK;
@@ -198,17 +163,17 @@ void bsk_txn_loop04(uint8_t off, uint8_t mask, uint8_t bits)
 
 void bsk_txn_attach(const uint8_t *msg, uint16_t len)
 {
-    if (len) memcpy(x.m04 + BSK_TXN_LOOP04_LEN, msg, len);   /* len 0 : rien d'accroché, msg peut être NULL */
+    if (len) memcpy(x.m04 + BSK_TXN_LOOP04_LEN, msg, len);
     x.att_len = len;
     x.att_failed = false;
-    x.att_late = x.n_held > 0;   /* une émission attend déjà le 0x04 : rien n'est retenu hors de l'intervalle */
+    x.att_late = x.n_held > 0;   /* A new goto must not overtake an already queued stop. */
 }
 
 bool bsk_txn_attach_failed(void) { return x.att_failed; }
 
 uint8_t bsk_txn_held_place(void) { return x.last; }
 
-/* Une place relâchée ou abandonnée est au-delà de la file : n_held repart de zéro à chaque fin de paire. */
+/* Released or aborted slots are outside the active queue because n_held resets at pair end. */
 bool bsk_txn_held_end(uint8_t place, bsk_err_t *e)
 {
     if (place < x.n_held) return false;
@@ -218,9 +183,6 @@ bool bsk_txn_held_end(uint8_t place, bsk_err_t *e)
 
 void bsk_txn_loop_observer(bsk_txn_pair_fn fn) { x.observer = fn; }
 
-/* Boucle arrêtée : la paire en attente ne part pas, ni rien de ce qui attendait son 0x04 ; un message seul retenu finit
- * E_ABORTED à sa place (bsk_txn_held_end), une requête retenue en FAILED, E_ABORTED, sans avoir été émis. Le message
- * accroché reste à l'étage du dessus (drive_forget). */
 void bsk_txn_loop(bool on)
 {
     x.loop = on;
@@ -236,8 +198,7 @@ void bsk_txn_loop(bool on)
     }
 }
 
-/* La paire finie, partie ou non : ce qui attendait le 0x04 émis, puis le compte rendu si elle est partie. Un message
- * accroché après ce qui attendait le 0x04 (att_late) part avec la paire suivante, derrière lui. */
+/* Release held sends before the observer: its callback may submit the next target. */
 static void pair_end(bool sent, uint64_t now_us)
 {
     x.at03 = x.at04 = UINT64_MAX;
@@ -246,25 +207,22 @@ static void pair_end(bool sent, uint64_t now_us)
     if (sent && x.observer) x.observer();
 }
 
-/* La trame de la paire due à `due` est-elle dans sa fenêtre ? Jugée contre l'instant réel du pas, pas contre `now_us` de
- * bsk_txn_tick : la SESSION y pose l'échéance même qu'elle rattrape (session.c, run), et toute trame y paraît à l'heure. Un
- * instant réel avant l'échéance (un événement daté après le début du pas) : à l'heure. Hors de sa fenêtre, la paire est
- * jetée : comptée, son retard relevé. */
+/* SESSION catches up by ticking at historical deadlines; comparing against that tick would make
+ * every pair appear on time. */
 static bool on_time(uint64_t due)
 {
     uint64_t d = x.real > due ? x.real - due : 0;
     if (d <= PAIR_WINDOW_US) return true;
     x.late.n++;
-    if (d > x.late.max_us) x.late.max_us = (uint32_t)d;   /* tronqué au-delà de 2^32 µs, 71 minutes */
+    /* Truncated modulo 2^32 microseconds, about 71 minutes. */
+    if (d > x.late.max_us) x.late.max_us = (uint32_t)d;
     return false;
 }
 
-/* Les trames de la paire échues à `now_us`, sous un seul numéro. Le 0x03 hors de sa fenêtre ou raté : pas de 0x04. Le 0x04
- * hors de sa fenêtre : jeté, le 0x03 parti seul. Une émission ratée n'est pas reprise. Le message accroché n'est retiré que
- * par un 0x04 parti : sinon, la paire suivante le porte. Un 0x04 qui le portait, tenté et raté, a pu partir quand même
- * (E_BUS de PHY : l'attente de fin d'émission dépassée, phy.c ; toute émission ratée est tenue pour telle) : c'est noté
- * (bsk_txn_attach_failed) ; un 0x04 jeté hors de sa fenêtre, ou jamais tenté derrière un 0x03 raté, ne l'est pas. Un
- * message accroché derrière une émission retenue (att_late) n'est pas dans ce 0x04 : ni retiré, ni noté. */
+/* Keep attachments after failed sends: a failed 0x04 may still have been transmitted (E_BUS_WRITTEN,
+ * and conservatively any send failure), so mark possible duplicates for motion's acknowledgement
+ * handling. A skipped slot, or a 0x04 never attempted after a failed 0x03, is not an attempt. An
+ * attachment held behind a retained send (att_late) is not in this 0x04. */
 static void pair_due(uint64_t now_us)
 {
     if (x.at03 <= now_us) {
@@ -288,15 +246,9 @@ static void pair_due(uint64_t now_us)
 }
 bool bsk_txn_loop_on(void) { return x.loop; }
 
-/* La trame `f` est-elle la réponse à la requête en WAIT ? Son premier message est du type de la requête et, pour trois
- * types, son contenu est celui de la réponse à cette requête-là (bsk_txn.h), quel que soit l'objectif :
- *   - 0x40, le canal de service : la MainCmd et la sous-commande de la requête (samyang.md § 6.1, l'écho des deux) ;
- *     une notification ('W', 'H', 'L', § 6.4) ou la réponse à une autre sous-commande ne l'est pas ;
- *   - 0x0B : l'écho exact (0B 60 00 du Sony et du 135 ; chez Tamron, 0B, l'offset 0 de la requête, 00) ;
- *   - 0x0A : aucun bit hors de la requête, aucun octet au-delà : l'écho (le Sony, le 135), ou la requête masquée par
- *     les capacités de l'objectif (le Tamron, tamron.md § 1.2).
- * Les autres types : le type seul. Deux requêtes identiques ont la même réponse : rien ne distingue la réponse en
- * retard à la première (bsk_txn.h). */
+/* Some lenses reply with sequence zero, so match distinguishing payload instead. Service replies
+ * echo MainCmd/subcommand; 0x0B echoes the request; 0x0A may mask unsupported bits
+ * (7_Docs/E-Mount/samyang.md § 6.1, tamron.md § 1.2). Identical attempts remain indistinguishable. */
 static bool answers(const bsk_frame_t *f)
 {
     const uint8_t *r = f->msg;
@@ -319,9 +271,8 @@ uint32_t bsk_txn_n03(void) { return x.n03; }
 
 void bsk_txn_on_event(const bsk_phy_event_t *e)
 {
-    at(e->t_us);
     switch (e->kind) {
-    case BSK_PHY_VD:                    /* la paire de ce front (la précédente est finie : bsk_txn.h) */
+    case BSK_PHY_VD:
         if (x.loop) {
             x.at03 = e->t_us + PAIR03_US;
             x.at04 = e->t_us + PAIR04_US;
@@ -333,14 +284,13 @@ void bsk_txn_on_event(const bsk_phy_event_t *e)
             x.state = TXN_DONE;
         }
         break;
-    default:                            /* une erreur de réception ne coûte que la trame : la requête attend son échéance */
+    default:
         break;
     }
 }
 
 void bsk_txn_tick(uint64_t now_us)
 {
-    at(now_us);
     pair_due(now_us);
     if (x.state == TXN_WAIT && !x.req_held && now_us >= x.deadline) {
         x.err = E_TIMEOUT;

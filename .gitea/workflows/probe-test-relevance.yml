@@ -1,121 +1,105 @@
-# SOURCE: gabarit de la sonde (atelier, ready-room/probe-test-relevance.yml, commit 1dd893c)
-# AUTHOR: engineer
-# DATE: 2026-10-02
-# STATUS: actif — même image et même outillage (.gitea/setup_host.sh) que le job `test` de ci.yml
+# Test-relevance probe. It plays the suite of `## Test` (CLAUDE.md) on the head under test, then on the base code with
+# the harness of the head, and reports whether the suite notices the missing code. It is dispatched outside the CI on
+# a delivered change, whose dispatcher passes the harness paths and the test command as inputs. Same image and same
+# tooling (.gitea/setup_host.sh) as the `test` job of ci.yml.
 name: probe-test-relevance
 
-# LA SONDE DE PERTINENCE — posée par le scaffold, comme `ci.yml`, et servie par la même source unique
-# (`priv/catalogue/project_template/main/`).
+# The probe decides nothing. It answers one question, mechanically: if the code of a change returns to its base state
+# and its test suite stays, does the suite notice? A suite that stays green without the code it claims to cover does
+# not prove that code. A suite that turns red does.
 #
-# ELLE NE JUGE RIEN. Elle répond à UNE question, mécaniquement : « si on remet le code de cette
-# livraison à son état de base en gardant sa suite de tests, la suite s'en aperçoit-elle ? » Une
-# suite qui reste VERTE sans le code qu'elle prétend couvrir ne prouve pas ce code. Une suite qui
-# devient ROUGE l'a prouvé.
+# The result is a fact, not a decision: the probe measures it and writes it, and a reader decides. That is why the
+# probe always exits 0 (the reasons are at the end of the script).
 #
-# Le verdict est un FAIT, pas une décision : la sonde le mesure et l'écrit, un juge le lit et
-# tranche. C'est pour ça qu'elle SORT TOUJOURS EN 0 — voir plus bas, c'est la partie contre-intuitive.
+# The name is a guard.
 #
-# ═══ LE NOM EST UNE GARDE, PAS UNE DÉCORATION ═══
+# `probe-*`, never `CI*`. Gitea composes the context of a status as `<workflow> / <job> (<trigger>)`. This file
+# therefore yields `probe-test-relevance / relevance (workflow_dispatch)`, which does not match the `CI / *` glob
+# required by the protection of `main`. Renamed `CI-...`, this workflow would become a required status: its red would
+# block the merge, and an attempt to strengthen the CI would take the CI out of the loop.
 #
-# `probe-*`, JAMAIS `CI*`. Gitea compose le contexte d'un statut ainsi :
-# `<workflow> / <job> (<déclencheur>)`. Ce fichier produit donc
-# `probe-test-relevance / relevance (workflow_dispatch)`, qui NE MATCHE PAS le glob `CI / *` exigé
-# par la protection de `main`. Renommé `CI-…`, ce workflow deviendrait un statut REQUIS : son rouge
-# bloquerait le merge, et on aurait retiré le CI de la boucle en croyant l'augmenter.
+# What is established is that the name protects. It is not established that a `workflow_dispatch` creates no status
+# whatever its name. As long as nobody has dispatched a workflow named `CI / probe` on purpose to observe it, the name
+# counts as the only protection.
 #
-# ⚠ Ce qui est établi, c'est que LE NOM protège. Il n'est PAS établi qu'un `workflow_dispatch` ne
-# crée aucun statut, quel que soit son nom. Tant que personne n'a dispatché délibérément un workflow
-# nommé `CI / probe` pour regarder, traite le nom comme LA SEULE protection.
+# Same image and same interpreter as `ci.yml`: a change to one is a change to the other.
 #
-# ═══ MÊME IMAGE, MÊME INTERPRÈTE QUE `ci.yml` — TU CHANGES L'UN, TU CHANGES L'AUTRE ═══
+# This file replays the command of the suite, so it runs in the image of `ci.yml` (`container:`) and plays `## Test`
+# as a `run:` of the CI does: bash, `-eo pipefail`. Two different environments give two greens that do not predict
+# each other: on a bare `alpine` (the `shell` label of the runner, without bash), every suite written in bash is red
+# at the witness, and the probe reports `inapplicable` on a sound change. If the image of `ci.yml` changes, this file
+# takes the same one.
 #
-# Ce fichier REJOUE la commande de ta suite. Il tourne donc dans l'image de `ci.yml`
-# (`container:`), et il joue `## Test` comme un `run:` de la CI : bash, `-eo pipefail`. Deux
-# environnements différents font deux verts qui ne se prédisent pas : sur un `alpine` nu (le label
-# `shell` du déploiement de référence, sans bash), toute suite écrite en bash est rouge au témoin, et
-# la sonde rend `inapplicable` sur une livraison saine. Si ton projet change l'image de `ci.yml`,
-# **donne la même à celui-ci**.
+# Why two runs and not one.
 #
-# ═══ POURQUOI DEUX EXÉCUTIONS ET PAS UNE ═══
+# The witness first, the measure after. If the suite is already red on the head, its red on the base code proves
+# nothing: the probe would measure a breakage, not a coverage.
 #
-# Le témoin d'abord, la mesure ensuite. Si la suite est DÉJÀ rouge sur la tête livrée, son rouge sur
-# le code de base ne prouve rien du tout — on mesurerait une panne, pas une couverture. Alors :
+#   1. Witness: the suite on the head as it is. It has to be green, otherwise nothing can be concluded and the probe
+#      says so (`verdict=inapplicable reason=head-suite-red`).
+#   2. Measure: the base tree, plus the harness taken from the head. Red means `relevant`, green means `blind`.
 #
-#   1. TÉMOIN — la suite sur la tête telle quelle. Doit être VERTE, sinon rien n'est concluable et
-#      la sonde le dit (`verdict=inapplicable reason=head-suite-red`).
-#   2. MESURE — arbre de BASE, plus le harnais rapatrié de la tête. Rouge ⟹ `relevant`,
-#      vert ⟹ `blind`.
-#
-# Ça double le temps (≈ 3 s par exécution, mesuré) et c'est la différence entre une mesure et un
-# tirage au sort.
+# It doubles the time (the measurements are at `timeout-minutes` below), and it is the difference between a measure
+# and a coin toss.
 
 on:
   workflow_dispatch:
     inputs:
       base_sha:
-        description: "SHA de l'état de BASE — le code y retourne, la suite n'y retourne pas"
+        description: "SHA of the base state: the code returns to it, the suite does not"
         required: true
       head_sha:
-        description: "SHA de la tête livrée — d'où vient le harnais, et où tourne le témoin"
+        description: "SHA of the delivered head: where the harness comes from and where the witness runs"
         required: true
       harness:
-        description: "Chemins de PREUVE, séparés par des blancs (section `## Harness` du CLAUDE.md)"
+        description: "Proof paths, separated by spaces (section `## Harness` of CLAUDE.md)"
         required: false
         default: ""
       test_cmd:
-        description: "La commande EXACTE qui joue la suite — la même que `## Test` et que `ci.yml`"
+        description: "The exact command that plays the suite, the same as `## Test` and `ci.yml`"
         required: true
 
 jobs:
   relevance:
     runs-on: shell
     container: catthehacker/ubuntu:act-latest
-    # ⚠ LE PLAFOND PROTÈGE TON PROJET, PAS LA FLOTTE. La sonde joue TA suite, deux fois. Une suite
-    # qui ne termine jamais — boucle, attente réseau, prompt — ferait tourner ce job indéfiniment
-    # sur TON runner : le rail, lui, abandonne son attente au bout de vingt minutes et n'a aucun
-    # moyen d'arrêter ce qui tourne ici.
+    # The ceiling protects the project. The probe plays the suite twice. A suite that never ends (a loop, a network
+    # wait, a prompt) would keep this job running on the runner indefinitely: whoever waits for the result gives up
+    # after twenty minutes and has no way to stop what runs here.
     #
-    # 15 min couvre deux exécutions d'une suite ordinaire avec une marge large. Si ta suite en
-    # demande plus, monte ce chiffre dans le même geste que l'image du job.
+    # Two runs of an ordinary suite fit in fifteen minutes with a wide margin. This file sets twenty, the waiting
+    # limit beyond which a verdict is not read, and the figure does not go up: the budget is held by what the probe
+    # plays. `4_Firmware/run.sh` does not play its mutants (its step 6) under `LCARS_PROBE=1`, set by `run_suite`
+    # (7_Docs/SUITES.md, "What the relevance probe plays"): about 1550 mutants played twice, bound by the CPU, take
+    # the probe to the ceiling (two probes running at once: 19 min 45 s for one, the other killed at 20 min 02 s
+    # without a verdict).
     #
-    # ICI, 20 : la limite d'attente du rail, au-delà de laquelle un verdict n'est plus lu. On ne le
-    # monte pas : le budget se tient par ce que la sonde joue. `4_Firmware/run.sh` ne joue pas ses
-    # mutants (son étape 6) sous `LCARS_PROBE=1`, posé par `run_suite` (7_Docs/SUITES.md, « Ce que
-    # joue la sonde de pertinence ») : ~1550 mutants joués deux fois, bornés par le CPU, menaient la
-    # sonde au plafond (2026-10-24 : 19 min 45 s pour l'une, l'autre tuée à 20 min 02 s, sans verdict,
-    # deux sondes jouées en même temps).
+    # Measured on the runner, 12 cores seen, this probe playing two pairs in a matrix, the jobs overlapping for
+    # 5 min 22 s, on a suite that does not play its mutants under the probe:
+    #   - blind pair (everything plays twice): 9 min 27 s. Setup 1 min 23 s; witness 4 min 08 s; measure 3 min 52 s.
+    #     Per pass: `test_app.js` 2 min 23 s (waits of the page, not CPU), `4_Firmware/run.sh` about 1 min 28 s, of
+    #     which the ASan and UBSan step takes 1 min 04 s (15 programs in sequence, one core), the rest a few seconds;
+    #   - relevant pair (the measure stops at the first red): 7 min 01 s, overlapping the first.
+    # The time is not bound by the CPU: two probes at once barely take longer.
     #
-    # Mesuré le 2026-10-24 sur le runner, 12 cœurs vus (essai `trial-775-sonde`, run 2934 : cette sonde,
-    # deux couples en matrice, jobs superposés 5 min 22 s), sur la suite de `main` après #771 et #773 :
-    #   - couple aveugle (tout est joué deux fois) : 9 min 27 s. Préparation 1 min 23 s ; témoin
-    #     4 min 08 s ; mesure 3 min 52 s. Par passe : `test_app.js` 2 min 23 s (des attentes de la page,
-    #     pas du CPU), `4_Firmware/run.sh` environ 1 min 28 s, dont l'étape ASan et UBSan 1 min 04 s (15
-    #     programmes à la suite, un cœur), le reste quelques secondes ;
-    #   - couple pertinent (la mesure s'arrête au premier rouge) : 7 min 01 s, superposé au premier.
-    # Le temps n'est plus borné par le CPU : deux sondes à la fois ne s'allongent presque pas.
-    #
-    # Les deux couples sont des commits d'essai posés sur la suite qui porte ce changement : le harnais
-    # est pris dans la tête, et le couple réel du run 2840 (#773, la première version de PR #774, a246e74)
-    # porte l'ancien `run.sh`, qui rejoue les mutants ; la sonde y joue comme avant (2840 : verdict=blind).
-    #   - aveugle, le changement de #773 tel que fusionné (a964024 : les 6 mêmes fichiers, +381 -7),
-    #     retiré puis remis : base 0967f51dda344cecd15bffa2447f5e26706e3521, tête
-    #     129ccf464f143a46491de081ee151b165a90b8aa. Émis :
+    # Both pairs are test commits on top of a suite that skips the mutants. The harness comes from the head, so a pair
+    # whose head carries a `run.sh` that plays the mutants plays them under the probe, at the cost above.
+    #   - blind: a change of six files (+381 -7) taken out, then put back on the head. Emitted:
     #       LCARS-PROBE reverted_exit=0
     #       LCARS-PROBE verdict=blind harness=5_App/test/,5_App/run.sh,5_App/tool_station/test_tool_station.py,5_App/tool_station/run.sh,4_Firmware/traces/,4_Firmware/sim/test/,4_Firmware/run.sh
-    #   - pertinent, le code de #783 (E_DESYNC) retiré puis remis : base
-    #     3db78bc46068d1ca44fb711a35ab3a1d18f68720, tête aab9af10b17a044deeeebb5f90f9d54e85aafd8a ; sur la
-    #     base, `test_journal.c` ne compile plus (`'E_DESYNC' undeclared`). Émis :
+    #   - relevant: the code of `E_DESYNC` taken out, then put back on the head; on the base, `test_journal.c` does
+    #     not compile (`'E_DESYNC' undeclared`). Emitted:
     #       LCARS-PROBE reverted_exit=1
     #       LCARS-PROBE verdict=relevant harness=5_App/test/,5_App/run.sh,5_App/tool_station/test_tool_station.py,5_App/tool_station/run.sh,4_Firmware/traces/,4_Firmware/sim/test/,4_Firmware/run.sh
     timeout-minutes: 20
-    # Le script de la sonde est POSIX ; la commande de test, elle, est jouée en bash (`run_suite`).
+    # The probe script is POSIX; the test command itself plays under bash (`run_suite`).
     defaults:
       run:
         shell: sh
     steps:
-      # Pas d'`actions/checkout` : la sonde récupère DEUX états précis (base et tête) et retire le
-      # jeton avant de jouer la suite — un clone à la main, avec le `git` de l'image.
-      - name: Sonder
+      # No `actions/checkout`: the probe fetches two precise states (base and head) and drops the token before it
+      # plays the suite, which takes a clone by hand with the `git` of the image.
+      - name: Probe
         env:
           FORGE_TOKEN: ${{ github.token }}
           PROBE_HARNESS: ${{ inputs.harness }}
@@ -123,27 +107,24 @@ jobs:
           PROBE_HEAD: ${{ inputs.head_sha }}
           PROBE_TEST_CMD: ${{ inputs.test_cmd }}
         run: |
-          # ⚠ LES INPUTS ARRIVENT PAR L'ENVIRONNEMENT (PROBE_*), JAMAIS DANS LE TEXTE DE CE SCRIPT.
-          # ⚠ ET CE SCRIPT NE PORTE AUCUNE EXPRESSION D'ACTIONS, PAS MÊME EN COMMENTAIRE : le moteur
-          # les interpole dans tout le texte du `run:`, commentaires compris, et une expression
-          # qu'il ne sait pas lire tue le step avant sa première ligne (2026-10-02 : la sonde est
-          # morte ainsi sur chaque projet, sans un fait, du 2026-09-23 au 2026-10-02).
-          # Collés ici par une expression, ils étaient insérés AVANT que le shell lise le script : le
-          # texte d'un `CLAUDE.md` livré devenait du code (injection), et une apostrophe dans sa prose
-          # cassait la sonde à chaque run (`Syntax error: end of file unexpected`, 2026-09-23). Une
-          # variable d'environnement n'est jamais réinterprétée.
+          # The inputs arrive through the environment (PROBE_*), never in the text of this script, and this script
+          # carries no Actions expression, not even in a comment: the engine interpolates them across the whole text
+          # of the `run:`, comments included, and an expression it cannot read kills the step before its first line,
+          # with no fact emitted.
+          # Pasted here by an expression, an input is inserted before the shell reads the script: the text of a
+          # delivered `CLAUDE.md` becomes code (injection), and an apostrophe in its prose breaks the probe at every
+          # run (`Syntax error: end of file unexpected`). An environment variable is never reinterpreted.
           #
-          # PAS de `set -e` ici, et c'est délibéré : ce script FAIT ÉCHOUER des commandes exprès —
-          # l'échec de la suite EST la mesure. Un `set -e` avorterait au moment précis où le fait
-          # apparaît, et la sonde rendrait une panne à la place de son résultat.
-          # Or le runner joue ce `run:` en `sh -e {0}` : `set +e` lui retire ce `-e` imposé.
+          # No `set -e` here, on purpose: this script makes commands fail deliberately, and the failure of the suite
+          # is the measure. A `set -e` would abort at the exact moment the fact appears, and the probe would report a
+          # failure in place of its result. The runner plays this `run:` with `sh -e {0}`: `set +e` takes that `-e`
+          # back.
           set +e
           #
-          # ⚠ `set -f` : GLOB DÉSACTIVÉE POUR TOUT LE SCRIPT. `$harness` est délibérément NON quoté
-          # là où il est développé — c'est ainsi qu'on obtient plusieurs chemins — mais sans `-f`,
-          # le shell y applique AUSSI l'expansion de motifs : un projet déclarant `*.test` verrait
-          # la sonde travailler sur ce que le répertoire courant contient au moment du run, pas sur
-          # ce qu'il a déclaré. `-f` garde la découpe par espaces et supprime la devinette.
+          # `set -f` disables globbing for the whole script. `$harness` is deliberately unquoted where it expands,
+          # which is how it yields several paths, but without `-f` the shell also applies pathname expansion there: a
+          # project declaring `*.test` would see the probe work on what the current directory holds at run time, not
+          # on what it declared. `-f` keeps the split on spaces and removes the guess.
           set -f
 
           fact() { echo "LCARS-PROBE $*"; }
@@ -153,54 +134,48 @@ jobs:
 
           fact "probe=test-relevance base=${base} head=${head}"
 
-          # ── Cas inapplicables, DITS et non devinés (un vert par défaut serait le mensonge) ──
+          # Inapplicable cases are stated, not guessed: a default green would be a lie.
           if [ -z "$harness" ]; then
             fact "verdict=inapplicable reason=no-harness-declared"
-            echo "Ce projet ne déclare aucun chemin de preuve (section '## Harness' de son CLAUDE.md)."
-            echo "La sonde ne devine pas quels fichiers sont du code et lesquels sont de la preuve :"
-            echo "se tromper ici accuserait une livraison à tort."
+            echo "This project declares no proof path (section '## Harness' of its CLAUDE.md)."
+            echo "The probe does not guess which files are code and which are proof:"
+            echo "a wrong guess here would wrongly accuse a change."
             exit 0
           fi
 
-          # ⚠ UNE COMMANDE DE TEST VIDE FABRIQUERAIT UN `blind` DE TOUTES PIÈCES. `( )` est une
-          # sous-shell valide en POSIX et sort en 0 : le témoin passerait, la mesure passerait, et
-          # la sonde annoncerait « la suite reste verte sans le code livré » à un projet qui n'a
-          # aucune suite. C'est le seul mensonge que cette sonde pouvait produire.
+          # An empty test command would fabricate a `blind` out of nothing: the command file below is empty, bash
+          # exits 0 on it, the witness and the measure both pass, and the probe would report that the suite stays
+          # green without the delivered code to a project that has no suite. It is the one lie this probe could tell.
           if [ -z "$PROBE_TEST_CMD" ]; then
             fact "verdict=inapplicable reason=no-test-cmd"
-            echo "Ce projet ne déclare aucune commande de test (section '## Test' de son CLAUDE.md)."
+            echo "This project declares no test command (section '## Test' of its CLAUDE.md)."
             exit 0
           fi
 
-          # ── LA COMMANDE EST UN SCRIPT, ET ELLE S'EXÉCUTE COMME TEL ──
+          # The command is a script, and it runs as one.
           #
-          # Elle était substituée EN LIGNE dans `( … )`. Sur un `## Test` de plusieurs lignes, ça
-          # donnait deux commandes dans un sous-shell dont le code de retour est celui de la
-          # DERNIÈRE : `make build` pouvait échouer et le témoin rester vert. Mesuré le 2026-08-20.
+          # Substituted inline in `( ... )`, a `## Test` of several lines makes two commands in a subshell whose exit
+          # status is that of the last one: `make build` can fail and the witness stays green (measured).
           #
-          # Écrite dans un fichier et jouée par `bash --noprofile --norc -eo pipefail` — la
-          # sémantique d'un `run:` de la CI : première erreur, arrêt — et le contrat du template
-          # exige justement que `## Test` et `ci.yml` portent la MÊME commande. Jouée par `sh`, une
-          # commande valide en bash seulement serait verte en CI et rouge ici. `printf '%s'` écrit la variable octet pour octet : rien n'est
-          # ré-interprété, et aucune ligne de la commande ne peut arrêter la transcription.
+          # It is written to a file and played by `bash --noprofile --norc -eo pipefail`, the semantics of a CI `run:`
+          # (first error, stop), since `## Test` and `ci.yml` carry the same command. Played by `sh`, a command valid
+          # only in bash would be green in CI and red here. `printf '%s'` writes the variable byte for byte: nothing
+          # is reinterpreted, and no line of the command can stop the transcription.
           cmd_file="$(pwd)/.lcars-probe-cmd.sh"
           printf '%s\n' "$PROBE_TEST_CMD" > "$cmd_file"
 
-          # ── LA RÉCUPÉRATION VIT ICI, ET PLUS DANS UNE ÉTAPE À PART ──
+          # The fetch lives here, not in a step of its own.
           #
-          # Elle avait son propre step avec `set -e`. Un `fetch` en échec y avortait le step, Gitea
-          # SAUTAIT « Sonder », et le run entier rendait rouge SANS ÉMETTRE LE MOINDRE FAIT : le
-          # rail lisait des logs vides et le juge recevait un appel réussi sans verdict. Le
-          # commentaire de fin promettait « TOUJOURS 0 » alors que le JOB, lui, pouvait échouer.
+          # In a separate step under `set -e`, a failed `fetch` aborts that step, Gitea skips this one, and the run
+          # turns red without emitting a fact: the logs are empty and the caller gets a successful call with no
+          # verdict.
           #
-          # Le cas n'est pas théorique : `git fetch <sha>` exige que le serveur autorise
-          # `uploadpack.allowReachableSHA1InWant`, ce qui n'est pas le défaut partout. Une
-          # configuration de forge devenait un run rouge muet.
+          # The case is real: `git fetch <sha>` needs the server to allow `uploadpack.allowReachableSHA1InWant`, which
+          # is not the default everywhere. A forge configuration would become a silent red run.
           url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
 
-          # Le jeton ne s'injecte que dans une URL qui sait le porter. Un `file://` ou un `ssh://`
-          # recevant un `user:pass@` devient une URL invalide — et surtout, y coller un secret
-          # n'aurait aucun sens.
+          # The token goes only into a URL that can carry it. A `file://` or `ssh://` URL given a `user:pass@` becomes
+          # invalid, and a secret has no reason to be there.
           case "$url" in
             http://*|https://*)
               auth=$(printf '%s' "$url" | sed "s#://#://x-access-token:${FORGE_TOKEN}@#") ;;
@@ -212,71 +187,66 @@ jobs:
           cd repo
           git remote add origin "$auth"
 
-          # ⚠ `2>/dev/null` SUR LES DEUX : l'URL porte le jeton, et git le recrache dans ses
-          # messages d'erreur. Un `fetch` en échec écrirait le jeton dans les logs du job, que la
-          # forge sert à qui peut lire le dépôt.
+          # `2>/dev/null` on both: the URL carries the token, and git repeats it in its error messages. A failed
+          # `fetch` would write the token into the job logs, which the forge serves to anyone who can read the
+          # repository.
           if ! git fetch -q --depth=1 origin "$base" 2>/dev/null ||
              ! git fetch -q --depth=1 origin "$head" 2>/dev/null; then
             fact "verdict=inapplicable reason=fetch-failed"
-            echo "Impossible de récupérer les deux états depuis la forge. Cause la plus fréquente :"
-            echo "le serveur n'autorise pas de demander un SHA non annoncé"
-            echo "(git config uploadpack.allowReachableSHA1InWant=true côté forge)."
+            echo "Could not fetch the two states from the forge. Most common cause:"
+            echo "the server does not allow requesting an unadvertised SHA"
+            echo "(git config uploadpack.allowReachableSHA1InWant=true on the forge)."
             exit 0
           fi
 
-          # ═══ LE JETON SORT D'ICI, ET IL EN SORT AVANT QUE LE MOINDRE CODE DU LIVRABLE TOURNE ═══
+          # The token leaves here, before any code of the change runs.
           #
-          # Deux vecteurs, et le premier était le pire parce qu'il était sur DISQUE :
+          # Two vectors, and the first is on disk:
           #
-          #   1. `git remote add origin "$auth"` écrit l'URL — jeton compris, en clair — dans
-          #      `repo/.git/config`. Or la commande de test tourne dans CE répertoire, et elle vient
-          #      du `CLAUDE.md` de la TÊTE JUGÉE. Un `cat .git/config` suffisait ;
-          #   2. `FORGE_TOKEN` est dans l'environnement de ce shell, donc hérité par tout enfant.
+          #   1. `git remote add origin "$auth"` writes the URL, token included, in clear text into `repo/.git/config`.
+          #      The test command runs in this directory and comes from the `CLAUDE.md` of the head under test: a
+          #      `cat .git/config` is enough;
+          #   2. `FORGE_TOKEN` is in the environment of this shell, so every child inherits it.
           #
-          # ⚠ « PAS DE PRIVILÈGE NOUVEAU » N'EST PAS UNE RAISON DE LAISSER LE GESTE. Qui contrôle
-          # `tests/run.sh` exécute déjà du code arbitraire dans ce job — c'est vrai, et ça justifie
-          # de ne pas paniquer, pas de laisser un secret écrit à côté du code qu'on juge. Ça coûte
-          # deux lignes.
+          # "No new privilege" is no reason to leave the token in place. Whoever controls `tests/run.sh` already runs
+          # arbitrary code in this job: that is a reason not to panic, not a reason to leave a secret written next to
+          # the code under test. It costs two lines.
           #
-          # La sonde n'a plus besoin du réseau : tout ce qui suit est du `checkout` LOCAL. On coupe
-          # donc les deux vecteurs ici, à l'endroit exact où le besoin s'arrête.
+          # The probe needs no network after this point: everything that follows is a local `checkout`. Both vectors
+          # are cut here, at the exact point where the need ends.
           git remote remove origin || { fact "verdict=inapplicable reason=token-not-removed"; exit 0; }
           unset FORGE_TOKEN
 
-          # ── ET LA SUITE JUGÉE NE VOIT PLUS RIEN DU TOUT : LISTE BLANCHE, PAS LISTE NOIRE ──
+          # The suite sees nothing else either: an allowlist, not a denylist.
           #
-          # Le runner injecte ses propres secrets dans l'environnement du job — `ACTIONS_RUNTIME_TOKEN`
-          # pour le cache et les artefacts, et ce que l'opérateur y a mis. La commande de test vient
-          # du `CLAUDE.md` de la TÊTE JUGÉE : elle appartient au livrable qu'on évalue, et elle n'a
-          # besoin d'AUCUN d'eux pour jouer une suite.
+          # The runner injects its own secrets into the job environment: `ACTIONS_RUNTIME_TOKEN` for the cache and
+          # the artefacts, and what the operator put there. The test command comes from the `CLAUDE.md` of the head
+          # under test: it belongs to the change being measured, and it needs none of them to play a suite.
           #
-          # ⚠ CE FILTRE ÉTAIT UN MOTIF SUR LES NOMS, ET C'ÉTAIT LA MAUVAISE FORME. `…(TOKEN|SECRET|
-          # PASSWORD)$` laissait passer `AWS_SECRET_ACCESS_KEY` (finit par `_KEY`), `DEPLOY_KEY`,
-          # `SSH_PRIVATE_KEY`, `DATABASE_URL` (mot de passe dans l'URL), `KUBECONFIG`,
-          # `GCP_SERVICE_ACCOUNT_JSON`, `VAULT_ROLE_ID`. Mesuré le 2026-08-20. Élargir le motif
-          # n'aurait déplacé la frontière que jusqu'au prochain nom : une liste noire est fausse par
-          # construction, puisqu'elle doit connaître à l'avance ce qu'elle n'a jamais vu.
+          # A filter on names is the wrong form. `...(TOKEN|SECRET|PASSWORD)$` lets through `AWS_SECRET_ACCESS_KEY`
+          # (it ends in `_KEY`), `DEPLOY_KEY`, `SSH_PRIVATE_KEY`, `DATABASE_URL` (a password in the URL), `KUBECONFIG`,
+          # `GCP_SERVICE_ACCOUNT_JSON`, `VAULT_ROLE_ID` (measured). Widening the pattern only moves the boundary to
+          # the next name: a denylist is wrong by construction, since it has to know in advance what it has never
+          # seen.
           #
-          # `env -i` renverse la charge : la suite reçoit CE QU'ON LUI DONNE, et rien d'autre. La
-          # liste ci-dessous est complète par construction — ce qui n'y figure pas n'existe pas pour
-          # elle, aujourd'hui comme pour le secret ajouté demain.
+          # `env -i` reverses the burden: the suite receives what it is given, and nothing else. The list below is
+          # complete by construction: what is not on it does not exist for the suite, whether the secret is known
+          # today or appears tomorrow.
           #
-          # `HOME` pointe sur un répertoire VIERGE, et ce n'est pas un détail : le vrai `HOME` porte
-          # `.netrc`, `.git-credentials`, `.aws/credentials`, `.docker/config.json` — des secrets sur
-          # DISQUE, qu'aucun filtre d'environnement n'atteint jamais. Un `HOME` neuf les ferme tous
-          # d'un geste, et il reste inscriptible pour les outils qui y écrivent leur cache.
+          # `HOME` points at a blank directory, and that matters: a real `HOME` carries `.netrc`, `.git-credentials`,
+          # `.aws/credentials`, `.docker/config.json`, secrets on disk that no environment filter reaches. A fresh
+          # `HOME` closes them all at once, and it stays writable for the tools that keep a cache there.
           #
-          # ⚠ CE QUE ÇA COÛTE, ET POURQUOI ON LE PAIE : une suite qui a BESOIN d'un secret ou d'un
-          # cache dans `$HOME` devient rouge au TÉMOIN, et la sonde rend `inapplicable`. C'est le
-          # sens voulu. Une suite qui pousse vers un registre ou tape un service authentifié serait
-          # jouée DEUX FOIS par cette sonde, avec les effets de bord en double ; et sa mesure ne
-          # dirait de toute façon rien sur sa capacité à voir un code manquant. Refuser de la mesurer
-          # est le résultat juste — à condition de le DIRE, ce que fait le texte de `head-suite-red`.
+          # What it costs, and why it is paid: a suite that needs a secret or a cache in `$HOME` turns red at the
+          # witness, and the probe reports `inapplicable`. That is the intended direction. A suite that pushes to a
+          # registry or reaches an authenticated service would run twice under this probe, with its side effects
+          # doubled, and its measure would say nothing about whether it sees missing code. Refusing to measure it is
+          # the right result, provided it is said, which the message of `head-suite-red` does.
           probe_home="$(pwd)/.lcars-probe-home"
           rm -rf "$probe_home" && mkdir -p "$probe_home"
 
-          # Jouée deux fois, à l'identique. Une seule définition, sinon les deux exécutions dérivent
-          # et la comparaison ne compare plus rien.
+          # Played twice, identically. One definition, otherwise the two runs drift and the comparison compares
+          # nothing.
           run_suite() {
             env -i \
               PATH="$PATH" \
@@ -290,11 +260,10 @@ jobs:
               bash --noprofile --norc -eo pipefail "$cmd_file"
           }
 
-          # ⚠ CE QUI RESTE HORS DE CE FICHIER, et qu'un opérateur doit poser : l'EGRESS. Après ce
-          # point la sonde ne parle plus à rien ; un job sans réseau sortant fermerait la dernière
-          # porte, et il la fermerait aussi pour `tests/run.sh`. Ça se déclare sur le runner ou sur
-          # l'image, pas ici — et tant que ce n'est pas posé, un secret que l'opérateur a mis dans
-          # l'environnement du job reste lisible par tout ce que le job lance HORS de `run_suite`.
+          # What stays out of this file, and an operator has to set: the egress. After this point the probe talks to
+          # nothing; a job with no outbound network would close the last door, for `tests/run.sh` as well. That is
+          # declared on the runner or the image, not here, and until it is set, a secret the operator put into the
+          # job environment stays readable by anything the job launches outside `run_suite`.
 
           git checkout -q "$head" 2>/dev/null || {
             fact "verdict=inapplicable reason=head-unreachable"
@@ -307,46 +276,45 @@ jobs:
           done
           if [ -n "$missing" ]; then
             fact "verdict=inapplicable reason=harness-absent paths=$(echo $missing | tr ' ' ',')"
-            echo "Chemins déclarés absents de la tête livrée :$missing"
+            echo "Declared paths absent from the delivered head:$missing"
             exit 0
           fi
 
-          # ── OUTILLAGE — celui de ci.yml, joué sur la tête, HORS de run_suite ──
-          # Ce n'est pas la suite : c'est l'environnement qu'elle suppose (gcc si l'image n'en a pas,
-          # module playwright dans node_modules/, Chromium sous /opt/pw-browsers). Joué une fois,
-          # hors du `env -i` (il installe, il lui faut l'environnement du job). Tout est hors de
-          # $HOME ou ignoré par git, donc survit au `checkout base` de la mesure : les deux
-          # exécutions voient le même outillage. Le jeton est déjà retiré (plus haut).
+          # Tooling: that of ci.yml, played on the head, outside run_suite.
+          # This is not the suite: it is the environment the suite assumes (gcc if the image lacks it, the playwright
+          # module in node_modules/, Chromium under /opt/pw-browsers). Played once, outside the `env -i` (it installs,
+          # it needs the job environment). All of it sits outside $HOME or is ignored by git, so it survives the
+          # `checkout base` of the measure: both runs see the same tooling. The token is already gone (above).
           if [ -f .gitea/setup_host.sh ]; then
-            echo "===== OUTILLAGE : .gitea/setup_host.sh ====="
+            echo "===== TOOLING: .gitea/setup_host.sh ====="
             bash .gitea/setup_host.sh || {
               fact "verdict=inapplicable reason=setup-failed"
-              echo "L'outillage de ci.yml (.gitea/setup_host.sh) a échoué : la suite n'est pas jouable ici."
+              echo "The tooling of ci.yml (.gitea/setup_host.sh) failed: the suite cannot be played here."
               exit 0
             }
           fi
 
-          # ── 1. TÉMOIN — la suite doit être verte AVANT qu'on touche à quoi que ce soit ──
-          echo "===== TÉMOIN : la suite sur la tête livrée ====="
+          # 1. Witness: the suite has to be green before anything is touched.
+          echo "===== WITNESS: the suite on the delivered head ====="
           run_suite ; witness=$?
           fact "witness_exit=${witness} env=minimal"
 
           if [ "$witness" -ne 0 ]; then
             fact "verdict=inapplicable reason=head-suite-red"
-            echo "La suite est rouge sur la tête livrée. Son rouge sur le code de base ne"
-            echo "prouverait rien : on mesurerait une panne, pas une couverture."
+            echo "The suite is red on the delivered head. Its red on the base code would"
+            echo "prove nothing: it would measure a failure, not a coverage."
             echo
-            echo "⚠ LIRE CE ROUGE AVEC SA CONDITION : la sonde joue la suite dans un environnement"
-            echo "MINIMAL — aucun secret, aucune variable de l'opérateur, HOME vierge. Une suite qui"
-            echo "a besoin d'un jeton ou d'un cache est rouge ICI sans l'être dans la CI. Ce fait"
-            echo "porte sur la mesurabilité de la suite, PAS sur la livraison."
+            echo "Read this red with its condition: the probe plays the suite in a minimal"
+            echo "environment: no secret, no operator variable, blank HOME. A suite that"
+            echo "needs a token or a cache is red here without being red in CI. This fact"
+            echo "is about whether the suite can be measured, not about the change."
             exit 0
           fi
 
-          # ── 2. MESURE — arbre de BASE, puis le harnais rapatrié de la tête ──
-          # `checkout base` d'abord : l'arbre devient EXACTEMENT l'état de base, donc un fichier
-          # ajouté par la livraison hors du harnais DISPARAÎT. C'est le but — s'il restait, la suite
-          # le trouverait et le vert ne voudrait rien dire.
+          # 2. Measure: the base tree, then the harness taken back from the head.
+          # `checkout base` first: the tree becomes exactly the base state, so a file the change introduces outside
+          # the harness disappears. That is the goal: if it stayed, the suite would find it and the green would mean
+          # nothing.
           git checkout -q "$base" || {
             fact "verdict=inapplicable reason=base-unreachable"
             exit 0
@@ -356,39 +324,36 @@ jobs:
             exit 0
           }
 
-          echo "===== MESURE : code de base + harnais de la tête ====="
+          echo "===== MEASURE: base code + harness of the head ====="
           run_suite ; reverted=$?
           fact "reverted_exit=${reverted}"
 
           if [ "$reverted" -ne 0 ]; then
             fact "verdict=relevant harness=$(echo $harness | tr ' ' ',')"
-            echo "La suite S'APERÇOIT de l'absence du code livré. Elle le prouve."
+            echo "The suite notices that the delivered code is missing. It proves it."
           else
             fact "verdict=blind harness=$(echo $harness | tr ' ' ',')"
-            echo "La suite reste VERTE sans le code livré : elle ne le prouve pas."
-            echo "Ce n'est pas un verdict sur la livraison — c'est un fait sur la suite."
+            echo "The suite stays green without the delivered code: it does not prove it."
+            echo "This is not a verdict on the change: it is a fact about the suite."
           fi
 
-          # ⚠ TOUJOURS 0, ET C'EST LA PARTIE CONTRE-INTUITIVE.
+          # Always 0, and this is the counter-intuitive part.
           #
-          # Deux raisons, et la seconde est la vraie. (1) Un run rouge serait indiscernable d'un
-          # runner cassé, d'une image sans python, d'un réseau coupé — le fait le plus utile de cette
-          # sonde deviendrait le plus ambigu. (2) Sortir en échec quand la suite est aveugle serait
-          # DÉCIDER : la sonde rapporte, le juge tranche. Une sonde qui bloque a cessé d'être un
-          # gain pour devenir une précondition, et le jour où elle se trompe elle arrête la flotte.
+          # Two reasons, and the second is the real one. (1) A red run would be indistinguishable from a broken
+          # runner, an image without python, a cut network: the most useful fact of this probe would become the most
+          # ambiguous. (2) Exiting in failure when the suite is blind would be deciding: the probe reports, someone
+          # else decides. A probe that blocks is a precondition, not a gain, and the day it is wrong it stops every
+          # delivery.
           #
-          # ⚠ ET LA PROMESSE PORTE MAINTENANT SUR LE JOB, PAS SEULEMENT SUR CE STEP. Elle ne le
-          # faisait pas : la récupération vivait dans un step à part sous `set -e`, donc un `fetch`
-          # en échec avortait AVANT ce script, Gitea sautait ce step, et le run rendait rouge sans
-          # émettre le moindre fait. Un opérateur lisant ce paragraphe devant un run rouge en
-          # déduisait un bug de runner. La récupération est descendue ici, et son échec est
-          # maintenant un `verdict=inapplicable` comme les autres.
+          # The promise holds for the job, not only for this step: the fetch lives in this script, and its failure is
+          # an inapplicable verdict like the others. In a separate step under `set -e`, a failed `fetch` aborts before
+          # this script, Gitea skips this step, and the run turns red with no fact emitted: an operator reading this
+          # paragraph in front of a red run would conclude that the runner is broken.
           #
-          # ⚠ SAUF UN CAS, ET IL FAUT LE CONNAÎTRE : `timeout-minutes` TUE LE JOB. Le script
-          # n'atteint alors jamais cette ligne, le job rend rouge, et les logs portent le
-          # `probe=test-relevance` du début SANS `verdict=`. C'est le seul run rouge légitime de
-          # cette sonde, et il se reconnaît à ça — des faits ouverts, pas de verdict. Un rail qui
-          # verrait un run rouge sans verdict lit un DÉPASSEMENT DE PLAFOND, pas un runner cassé.
+          # One exception to know: `timeout-minutes` kills the job. The script never reaches this line, the job turns
+          # red, and the logs carry the opening fact of the probe with no verdict. That is the only legitimate red
+          # run of this probe and it is recognised that way: facts opened, no verdict. A red run with no verdict
+          # reads as a ceiling overrun, not as a broken runner.
           #
-          # Le fait vit dans les lignes `LCARS-PROBE`, que le rail lit dans les logs du JOB.
+          # The fact lives in the `LCARS-PROBE` lines, read in the logs of the job.
           exit 0

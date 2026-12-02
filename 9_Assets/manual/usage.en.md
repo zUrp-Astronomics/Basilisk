@@ -3,61 +3,62 @@ date: 2026-10-26
 status: publication candidate
 ---
 
-## Brancher, laisser démarrer
+## Plug in, let it start
 
-Monter l'objectif et brancher l'USB-C. Basilisk l'alimente, l'identifie, lui laisse faire son référencement puis revient à la marque enregistrée, s'il y en a une. Les commandes qui nécessitent l'objectif répondent occupé pendant le démarrage. Retirer l'objectif coupe son alimentation.
+Mount the lens and plug in the USB-C. Basilisk powers it, identifies it, lets it do its homing, then returns to the stored mark, if there is one. Commands that need the lens answer busy during start-up. Removing the lens cuts its power.
 
-Piloter le focus depuis le banc ou le logiciel astro. La plage autorisée vient de l'objectif, avec une marge de cinq pas à chaque extrémité. Il n'y a pas de calibration manuelle. Une consigne hors plage est refusée. Régler le diaphragme dans la plage annoncée ; la valeur affichée est relue sur l'objectif.
+Drive focus from the bench or the astro software. The allowed range comes from the lens, with a margin of five steps at each end. There is no manual calibration. An out-of-range target is refused. Set the aperture within the announced range; the displayed value is read back from the lens.
 
-## Garder une marque de focus
+## Keep a focus mark
 
-La marque appartient à **la carte**, associée à l'identité de l'objectif et à sa focale nominale arrondie au millimètre. Elle conserve une position et son sens d'approche. La poser à la position à retrouver ; y revenir depuis le banc ou le pilote INDI fourni. Un démarrage normal la rappelle automatiquement, avec le sens d'approche mémorisé pour reprendre le jeu mécanique.
+The mark belongs to **the board**, tied to the lens identity and to its nominal focal length rounded to the millimetre. It stores a position and its approach direction. Set it at the position you want to recover; return to it from the bench or the supplied INDI driver. A normal start-up recalls it automatically, with the stored approach direction to take up the mechanical play.
 
-Sur un objectif dont le bouton de fût est pris en charge, l'action est décidée au relâchement :
+On a lens whose barrel button is supported, the action is decided on release:
 
-| Durée de l'appui | Action |
+| Press duration | Action |
 |---|---|
-| Moins d'une seconde | Aller à la marque |
-| Au moins 1, moins de 4 secondes | Poser la marque ici |
-| 4 secondes ou plus | Aucune action |
+| Less than one second | Go to the mark |
+| At least 1, less than 4 seconds | Set the mark here |
+| 4 seconds or more | No action |
 
-Le bouton est utilisé uniquement à l'état prêt, sans mouvement en cours. La marque de la carte est distincte d'une éventuelle fonction de preset native de l'objectif.
+The button is used only in the ready state, with no move in progress. The board's mark is distinct from any native preset function of the lens.
 
-Lors d'une récupération après perte de l'objectif ou redémarrage à chaud de la carte, Basilisk tente de retrouver la cible du mouvement interrompu, sinon la dernière position connue, pour le même objectif à la même focale. Cette information reste en mémoire, sans écriture flash ; couper l'alimentation de la carte l'efface. La récupération peut déplacer et référencer à nouveau l'objectif. Elle ne garantit pas une continuité physique du focus.
+During a recovery after losing the lens or after a warm restart of the board, Basilisk tries to recover the target of the interrupted move, otherwise the last known position, for the same lens at the same focal length. This information stays in memory, with no flash write; cutting the board's power erases it. The recovery may move the lens and home it again. It does not guarantee physical continuity of focus.
 
-## Bague et diaphragme
+## Ring and aperture
 
-Quand l'objectif annonce que sa bague commande le diaphragme, Basilisk traduit sa rotation en tiers de diaphragme, au maximum trois par seconde. Sur le Samyang AF 135, ce rôle dépend de l'affectation M1/M2 ; voir [Installation](setup.fr.md).
+When the lens announces that its ring controls the aperture, Basilisk translates the ring's rotation into thirds of a stop, at most three per second. On the Samyang AF 135, this role depends on the M1/M2 assignment; see [Setup](setup.en.md).
 
-## Lire la LED
+## Read the LED
 
-| Motif | Signification |
+| Pattern | Meaning |
 |---|---|
-| Fixe pendant 1 s à la mise sous tension | Carte alimentée |
-| Gonflement doux toutes les 10 s | Pas d'objectif |
-| Un éclair long, puis clignotement lent et faible | Objectif détecté, démarrage |
-| Montée rapide, puis respiration lente | Prêt |
-| Scintillement rapide, puis fixe pendant 1 s | Retour à la marque, puis arrivée |
-| Impulsions courtes et rapides / longues et lentes | Position de focus croissante / décroissante |
-| Un éclair bref | Diaphragme modifié |
-| Trois éclairs / extinction progressive | Marque posée / effacée |
-| Double éclair toutes les 2 s | Nouvelle tentative après échec du démarrage ou perte de l'objectif |
-| Groupes répétés de 1 / 3 éclairs, séparés par une pause | Arrêt après perte de l'objectif / échec du référencement |
+| Steady for 1 s at power-up | Board powered |
+| Three bursts of four quick flashes, from 2 s after power-up | Board powered, but no USB link 2 s after power-up: USB-C cable the wrong way round on board v1.0, power supply only, or a PC port that does not respond. The lens stays controllable with its ring |
+| Gentle swell every 10 s | No lens |
+| One long flash, then slow, faint blinking | Lens detected, starting up |
+| Quick rise, then slow breathing | Ready |
+| Fast flicker, then steady for 1 s | Return to the mark, then arrival |
+| Short fast pulses / long slow pulses | Focus position increasing / decreasing |
+| One brief flash | Aperture changed |
+| Three flashes / gradual fade-out | Mark set / cleared |
+| Double flash every 2 s | New attempt after a failed start-up or loss of the lens |
+| Repeated groups of 1 / 3 flashes, separated by a pause | Stopped after loss of the lens / homing failure |
 
-La luminosité se règle de 0 à 100 % ; zéro éteint la LED. La carte repart à 100 % après mise sous tension. Le pilote INDI fourni peut conserver le réglage dans sa configuration et le renvoyer à la connexion.
+Brightness is set from 0 to 100 %; zero switches the LED off. The board starts again at 100 % after power-up. The supplied INDI driver can keep the setting in its configuration and send it back on connection.
 
-## Température et humidité
+## Temperature and humidity
 
-Le SHT40 rapporte la température locale et l'humidité relative une fois par seconde. La carte calcule aussi un point de rosée ou de givre. **Le couplage thermique du capteur à l'air, à l'objectif et à l'électronique n'est pas caractérisé** : ces valeurs ne mesurent pas la condensation sur les optiques.
+The SHT40 reports the local temperature and relative humidity once per second. The board also computes a dew or frost point. **The thermal coupling of the sensor to the air, the lens and the electronics is not characterised**: these values do not measure condensation on the optics.
 
-Une mesure absente, invalide ou vieille de plus de trois secondes est indisponible dans le banc et l'extension INDI Basilisk. Le seuil calculé est aussi indisponible à humidité nulle, au-dessus de 60 °C ou sous un point de givre de −65 °C. Moonlite a le repli distinct décrit dans [Installation](setup.fr.md).
+A missing or invalid measurement, or one older than three seconds, is unavailable in the bench and the Basilisk INDI extension. The computed threshold is also unavailable at zero humidity, above 60 °C or below a frost point of −65 °C. Moonlite has the separate fallback described in [Setup](setup.en.md).
 
-Le firmware rapporte ces valeurs ; il ne compense pas le focus et ne commande pas de chauffage. Ekos peut exploiter la propriété de température selon sa propre politique de refocalisation.
+The firmware reports these values; it does not compensate focus and does not control any heating. Ekos can use the temperature property according to its own refocusing policy.
 
-## Quand la session déraille
+## When the session goes off the rails
 
-Si aucun des deux flux d'état n'arrive pendant deux secondes, la carte tente de redémarrer l'objectif. Elle s'arrête après quatre tentatives consécutives en échec. Relancer l'objectif depuis le banc ou le pilote INDI fourni, ou le retirer puis le remonter.
+If neither of the two status streams arrives for two seconds, the board tries to restart the lens. It stops after four consecutive failed attempts. Restart the lens from the bench or the supplied INDI driver, or remove and remount it.
 
-Pour un signalement exploitable, ouvrir le journal du banc, activer `LOG ON` (`LOG ALL` pour toutes les trames), reproduire l'événement et exporter le texte. Joindre `DEBUG`, la version du firmware de la carte et l'identité de l'objectif. Un défaut d'alimentation est compté dans le diagnostic ; le seul silence de la carte n'en donne pas la cause. Elle n'émet les événements du journal qu'après activation.
+For a usable report, open the bench log, enable `LOG ON` (`LOG ALL` for every frame), reproduce the event and export the text. Attach `DEBUG`, the board's firmware version and the lens identity, and send it to the [repository's issues](https://github.com/zUrp-Astronomics/basilisk/issues). A lens not yet supported has its own form, [`new-lens.yml`](../../.github/ISSUE_TEMPLATE/new-lens.yml). A power fault is counted in the diagnostics; the board's silence alone does not tell its cause. The board emits log events only after they are enabled.
 
-Le [contrat USB](../../7_Docs/PROTOCOL.md) définit chaque commande, réponse et erreur. Le [manuel du dépôt](../../7_Docs/MANUEL.md) ajoute le fonctionnement hors ligne et les choix de conception.
+The [USB contract](../../7_Docs/PROTOCOL.md) defines every command, response and error. The [repository manual](../../7_Docs/MANUAL.md) adds offline operation and the design choices.

@@ -1,9 +1,10 @@
 # Pinefeat CEF: reply handling, refresh rate and Busy states fixes
 
+[Français](PULL_REQUEST.fr.md)
+
 **Date** : 2026-10-19
-**Dernière révision** : 2026-10-23 (ticket #672 : chaque réponse bornée par `CEF_TIMEOUT` en tout, un correctif de
-plus, le 7 ; la ligne en retard bornée de même) ; 2026-10-19 (ticket #645)
-**Statut** : prêt — description de la pull request de `patches/fixes/` pour indilib/indi, non soumise (l'humain
+**Dernière révision** : 2026-10-23
+**Statut** : prêt — description de la pull request de `patches/fixes/` pour indilib/indi, non soumise (l'auteur
 contactera Pinefeat d'abord) ; le titre ci-dessus est celui de la PR, son corps est tout ce qui suit le trait
 **Référencé par** : `6_Driver/indi/README.md`, `6_Driver/indi/UPSTREAM.md`
 

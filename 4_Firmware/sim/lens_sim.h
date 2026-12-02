@@ -1,21 +1,17 @@
-/* SOURCE: les deux faux objectifs, le faux 135 (sim/lens135.h) et le faux standard (sim/lens_std.h)
- * AUTHOR: engineer
- * DATE: 2026-09-29
- * STATUS: actif — lu par sim/phy_sim.c et sim/bench.c
- * L'interface commune « faux objectif » : ce que la PHY simulée et le banc voient d'un faux objectif, quel qu'il soit.
- * Chaque faux objectif s'y branche par un adaptateur (sim/lens_sim_135.c, sim/lens_sim_std.c), sans que son code change.
+/* The common "fake lens" interface: what the simulated PHY (sim/phy_sim.c) and the bench (sim/bench.c) see of a fake
+ * lens, whichever it is: the fake 135 (sim/lens135.h) or the standard fake (sim/lens_std.h). Each fake lens plugs in
+ * through an adapter (sim/lens_sim_135.c, sim/lens_sim_std.c), its own code unchanged.
  *
- * Un faux objectif reçoit ce qu'un boîtier enverrait (octets, fronts VD, BODY_CS, alimentation) et rend ce que
- * l'objectif rendrait (octets, LENS_CS), sur une horloge virtuelle en microsecondes. Les deux modèles ont la même
- * forme d'interface (lens_std.h : « même forme que lens135.h ») : les opérations ci-dessous en sont la liste, une
- * à une, et un adaptateur ne fait que les appeler et convertir leur type de sortie.
+ * A fake lens takes what a body would send (bytes, VD edges, BODY_CS, power) and gives back what the lens would
+ * (bytes, LENS_CS), on a virtual clock in microseconds. Both models have the same interface shape (lens_std.h:
+ * "same shape as lens135.h"): the operations below list it one by one, and an adapter only calls them and converts
+ * their output type.
  *
- * Une seule opération diffère de forme : l'objectif resté alimenté. Le faux 135 porte le mode service de sa
- * session d'avant (l135_start_powered, `service`), le faux standard la mise en page de son premier 0x0A
- * (lstd_start_powered, `grant`). lens_sim_powered_t porte les deux ; chaque
- * adaptateur REFUSE (rend false, sans rien démarrer) un état qu'il ne sait pas représenter, au lieu de le perdre :
- * le 135 refuse une mise en page (sa mise en page est celle des traces, pas une donnée), le standard refuse le mode
- * service (il n'a pas de canal 0x40), un flux sans mise en page et une mise en page sans flux. */
+ * One operation differs in shape: the lens left powered. The fake 135 carries the service mode of its previous
+ * session (l135_start_powered, `service`), the standard fake the layout of its first 0x0A (lstd_start_powered,
+ * `grant`). lens_sim_powered_t carries both; each adapter refuses (returns false, starts nothing) a state it cannot
+ * represent, instead of losing it: the 135 refuses a layout (its layout is the traces', not a datum), the standard
+ * refuses service mode (it has no 0x40 channel), a flow without a layout and a layout without a flow. */
 #ifndef LENS_SIM_H
 #define LENS_SIM_H
 
@@ -27,16 +23,16 @@ typedef enum { LENS_SIM_BYTE, LENS_SIM_LENS_CS } lens_sim_out_kind_t;
 typedef struct {
     uint64_t            t;
     lens_sim_out_kind_t kind;
-    uint8_t             v;        /* octet, ou niveau de LENS_CS (1 = haut) */
+    uint8_t             v;        /* byte, or LENS_CS level (1 = high) */
 } lens_sim_out_t;
 
-/* L'objectif resté alimenté (7_Docs/E-Mount/samyang.md § 2.7 ; § 4.1 de la référence du F051) : ce qu'il garde de
- * la session d'avant. */
+/* The lens left powered (7_Docs/E-Mount/samyang.md § 2.7, tamron.md § 8): what it keeps from the previous
+ * session. */
 typedef struct {
-    bool           flow;          /* en flux : le 135 avec le masque des traces, le standard en phase 1 */
-    bool           service;       /* faux 135 : le mode service (canal 0x40) ; refusé par le standard */
-    const uint8_t *grant;         /* faux standard : les octets 1 à 16 de la réponse au premier 0x0A, en flux
-                                   * seulement ; NULL sinon ; refusé (non NULL) par le 135 */
+    bool           flow;          /* in flow: the 135 with the traces' mask, the standard in phase 1 */
+    bool           service;       /* fake 135: service mode (0x40 channel); refused by the standard */
+    const uint8_t *grant;         /* standard fake: bytes 1 to 16 of the reply to the first 0x0A, in flow
+                                   * only; NULL otherwise; refused (non-NULL) by the 135 */
 } lens_sim_powered_t;
 
 typedef struct {
@@ -49,15 +45,15 @@ typedef struct {
     void     (*advance)(void *l, uint64_t t);
     uint64_t (*next_event)(const void *l);
     bool     (*out)(void *l, lens_sim_out_t *o);
-    uint64_t (*byte_us)(const void *l);          /* durée d'un octet sur la ligne, paramètre du modèle */
-    uint64_t (*lens_cs_tail_us)(const void *l);  /* LENS_CS tenue haute après le dernier octet, paramètre du modèle */
+    uint64_t (*byte_us)(const void *l);          /* duration of a byte on the line, model parameter */
+    uint64_t (*lens_cs_tail_us)(const void *l);  /* LENS_CS held high after the last byte, model parameter */
     bool     (*blocked)(const void *l);
     bool     (*out_of_model)(const void *l);
     uint32_t (*unmodelled)(const void *l, uint8_t type);
     int32_t  (*position)(const void *l);
 } lens_sim_ops_t;
 
-/* Un faux objectif : ses opérations et son état. Se copie par valeur. */
+/* A fake lens: its operations and its state. Copied by value. */
 typedef struct {
     const lens_sim_ops_t *ops;
     void                 *self;
@@ -81,8 +77,8 @@ static inline bool lens_sim_out_of_model(lens_sim_t l) { return l.ops->out_of_mo
 static inline uint32_t lens_sim_unmodelled(lens_sim_t l, uint8_t type) { return l.ops->unmodelled(l.self, type); }
 static inline int32_t lens_sim_position(lens_sim_t l) { return l.ops->position(l.self); }
 
-/* Les adaptateurs sont déclarés à côté de chaque modèle, pour qu'un programme n'inclue que celui qu'il lie :
- * lens_sim_135 (sim/lens_sim_135.h), lens_sim_std (sim/lens_sim_std.h). L'objet reste celui de l'appelant, qui
- * l'initialise (l135_init, lstd_init) et peut toujours lire ses champs. */
+/* The adapters are declared next to each model, so that a program includes only the one it links:
+ * lens_sim_135 (sim/lens_sim_135.h), lens_sim_std (sim/lens_sim_std.h). The object stays the caller's, which
+ * initialises it (l135_init, lstd_init) and can still read its fields. */
 
 #endif

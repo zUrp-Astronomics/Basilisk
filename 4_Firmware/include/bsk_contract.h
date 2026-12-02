@@ -1,11 +1,6 @@
-/* SOURCE: spec de l'atelier § 3.1, § 3.2, § 4.1-4.3, § 5 — le contrat hôte <-> objectif
- * AUTHOR: engineer
- * DATE: 2026-10-04
- * STATUS: actif — en-tête partagé, déclarations seulement
- *
- * Deux boîtes aux lettres, pas des appels de fonction : l'hôte dépose une commande (une seule en vol), l'objectif
- * rend un accusé par commande et publie un instantané d'état en continu. Le vocabulaire est celui de la physique de
- * l'objectif : aucun numéro de type de message n'y apparaît, jamais. */
+/* Shared command, acknowledgement and status vocabulary between HOST and SESSION. Commands are
+ * submitted synchronously on the session task; accepted operations may finish asynchronously.
+ * Wire decoding remains below this interface. */
 #ifndef BSK_CONTRACT_H
 #define BSK_CONTRACT_H
 
@@ -14,7 +9,7 @@
 
 #include "bsk_err.h"
 
-/* ── États des machines, publiés dans l'instantané (§ 3.1, § 3.2) ── */
+/* SESSION lifecycle states, published in bsk_status_t.session_state. */
 typedef enum {
     SESSION_OFF,
     SESSION_POWERING,
@@ -22,10 +17,11 @@ typedef enum {
     SESSION_HOMING,
     SESSION_RESTORING,
     SESSION_READY,
-    SESSION_RECOVERING,  /* une perte mene ici : pas d'etat LOST */
+    SESSION_RECOVERING,
     SESSION_FAULT,
 } bsk_session_state_t;
 
+/* MOTION states, published in bsk_status_t.motion_state. */
 typedef enum {
     MOTION_IDLE,
     MOTION_PLANNING,
@@ -37,137 +33,132 @@ typedef enum {
     MOTION_ABORTED,
 } bsk_motion_state_t;
 
-/* ── Capacités (§ 5), champ de bits de l'instantané ──
- * Les bits 2 et 4 sont vides exprès, les autres ne bougent pas. La spec demande deux drapeaux de plus
- * (« l'objectif peut refuser un message », « la fin de homing dit si elle a réussi ») sans les nommer : ils ne sont
- * pas déclarés. */
-#define CAP_APERTURE          (1u << 0)  /* l'objectif accepte une consigne de diaphragme */
-#define CAP_APERTURE_READBACK (1u << 1)  /* ... et la relit (sinon : commande en ecriture seule) */
-#define CAP_LIMITS_REPORTED   (1u << 3)  /* les butees sont annoncees, sinon mesurees au homing */
+/* Capability bit assignments are stable; bits 1, 2 and 4 are intentionally unused. */
+/* A valid aperture range has been decoded from 0x08; the current value may still be unknown. */
+#define CAP_APERTURE          (1u << 0)
+/* A sufficiently long 0x06 has been decoded and has not gone stale; tightened limits may still
+ * be invalid. */
+#define CAP_LIMITS_REPORTED   (1u << 3)
 
-/* ── 4.1 Commande (hôte -> objectif), une seule en vol ──
- * Les membres gardent leur valeur : un ajout va en fin d'énumération. */
+/* Append new commands to preserve existing enum values. */
 typedef enum {
-    CMD_ATTACH,          /* mise sous tension, identification, homing, restauration */
-                         /* commande manuelle (p1) : en usage normal, la session demarre seule */
-    CMD_DETACH,          /* arret propre, mise hors tension -- commande manuelle (p0) */
-    CMD_HOME,            /* jamais deposee : le homing n'a lieu qu'au demarrage ; gardee pour que les membres
-                            suivent la spec et gardent leur valeur */
-    CMD_FOCUS_GOTO,      /* position absolue, en pas objectif */
-    CMD_FOCUS_MOVE,      /* deplacement relatif, en pas objectif */
-    CMD_FOCUS_STOP,      /* passe toujours, meme avec une commande en vol -- n'arrete pas un homing, celui du pilote
-                            (HOMING) ni le 0x10 de l'init (IDENTIFYING) : E_BUSY (er busy home) ;
-                            arrete le retour automatique a la marque */
-    CMD_APERTURE_SET,    /* en unites objectif, cf. capacites */
+    /* Manual p1: power, identify, home and restore. Normal startup is automatic. */
+    CMD_ATTACH,
+    /* Manual p0: abandon the session and power down; does not wait for a confirmed stop. */
+    CMD_DETACH,
+    /* Reserved enum value; homing is part of startup, not a submitted command. */
+    CMD_HOME,
+    CMD_FOCUS_GOTO,      /* Absolute position in lens steps. */
+    CMD_FOCUS_MOVE,      /* Relative displacement in lens steps. */
+    /* May interrupt an operation or automatic mark restore, but not startup or driver homing;
+     * those return E_BUSY. */
+    CMD_FOCUS_STOP,
+    CMD_APERTURE_SET,    /* Sony aperture code; see BSK_AP_CODE_MIN/MAX and CAP_APERTURE. */
     CMD_CLEAR_FAULT,
-    CMD_CLEAR_MARK,      /* servie en READY */
-    CMD_SET_MARK,        /* pose la marque : a la position courante (js, le bouton du fut), ou a arg (aucune ligne de
-                            HOTE ne la depose) ; servie en READY, dans les bornes du 0x06 (E_LIMIT) */
-    CMD_RING_SET,        /* jamais deposee : le role de la bague suit le commutateur ; gardee pour que les membres
-                            gardent leur valeur */
-    CMD_LENS_CUSTOM,     /* la configuration du commutateur Custom du Samyang AF 135, rangee dans sa flash : exception
-                            decidee par l'humain a « jamais d'ecriture dans la flash d'un objectif » ;
-                            arg < 0 : la lire ; sinon l'ecrire, arg = haut << 4 | bas (M1, M2), chaque position 0
-                            (ouverture), 1 (AF) ou 2 (MF). Servie en READY au 135 seul (E_NOCAP a tout autre objectif) ;
-                            en vol de son ACK_ACCEPTED a la reponse de l'objectif ; ACK_COMPLETED : ce qu'il a
-                            repondu, bsk_session_custom_data */
+    CMD_CLEAR_MARK,      /* Available in READY. */
+    /* Store the current position or arg in lens steps. Requires READY and valid 0x06 bounds.
+     * HOST only submits the current-position form. */
+    CMD_SET_MARK,
+    CMD_RING_SET,        /* Reserved enum value; the lens switch determines the ring role. */
+    /* Samyang AF 135 Custom-switch flash configuration, a lens write admitted for this model only
+     * (bench_core.c). Negative arg reads; otherwise pack M1 in the upper nibble and M2 in the
+     * lower, each 0 (aperture), 1 (AF) or 2 (MF). Requires READY and the recognized 135;
+     * bsk_session_custom_data exposes the completed reply. */
+    CMD_LENS_CUSTOM,
 } bsk_cmd_op_t;
 
-/* CMD_SET_MARK : comment `arg` distingue la position courante d'une position donnée.
- *   arg == BSK_MARK_HERE : la marque est posée à la position courante de l'objectif (`js`, le bouton du fût) ;
- *   toute autre valeur   : la marque est posée à arg, en pas objectif (aucune ligne de HOTE ne la dépose).
- * Une position d'objectif est un entier de 16 bits sur le bus (le 0x06 du 135 la publie sur deux octets) :
- * INT32_MIN n'est la position d'aucun objectif, et une position donnée garde tout le domaine des positions. */
+/* CMD_SET_MARK sentinel for the current position. INT32_MIN leaves the entire unsigned 16-bit
+ * wire position domain available for explicit targets. */
 #define BSK_MARK_HERE INT32_MIN
 
-/* Le domaine des codes d'ouverture 256·(Av+16) que la carte convertit en f/ : de f/0,5 (Av -2, 0x0E00 ; la limite d'un
- * objectif dans l'air, et le plancher que la conversion f/ -> code avait jusqu'ici) à f/256 (Av 16, 0x2000 ; deux diaphragmes au-delà
- * du f/64 d'un objectif photographique, et f/ x10 = 2560 tient sur 16 bits), bornes comprises. Hors de lui, un code n'est
- * pas une ouverture et n'est jamais converti : une plage du 0x08 qui en contient un, ou dont le minimum dépasse le maximum,
- * n'est pas retenue (ni aperture_min, aperture_max, ni CAP_APERTURE), une ouverture relue hors de lui est inconnue
- * (aperture_current à 0, comme sans 0x05). La session ne publie que des codes du domaine, ou 0 : ses lecteurs ne
- * refont pas ce jugement. */
+/* Supported Sony aperture codes, 256 * (Av + 16), spanning f/0.5 through f/256 inclusive. Reject
+ * 0x08 ranges outside this domain or with reversed endpoints. An out-of-domain readback is
+ * unknown (zero). SESSION publishes validated codes or zero so consumers need not repeat
+ * validation. */
 #define BSK_AP_CODE_MIN 0x0E00u
 #define BSK_AP_CODE_MAX 0x2000u
 
-/* focus_min, focus_max de l'instantané : les bornes que l'objectif publie dans son 0x06, offsets 7-8 et 9-10
- * (petit-boutiste), relues à chaque 0x06 valide, jamais rangées. Chacune est resserrée de 5 pas à la lecture (borne
- * basse + 5, borne haute − 5), pour ne jamais atteindre la butée. Elles sont connues (limits_valid) quand un 0x06 est lu
- * (la même trame que la position) et que, resserrées, elles forment un intervalle non vide dans 0..65535 ; sinon
- * inconnues, à 0, comme sans 0x06, et la position reste publiée (position_valid) : elle n'est pas soumise aux
- * bornes. Sans bornes connues, toute cible est refusée avant émission, E_LIMIT, comme une cible hors de
- * [focus_min, focus_max]. Aucune marge sur l'ouverture. */
+/* Focus bounds are reported limits tightened inward by five steps. limits_valid requires a
+ * nonempty interval within 0..65535; invalid bounds publish zero. Position decoding is
+ * independent. Motion/mark targets require membership in valid bounds (E_LIMIT). Aperture limits
+ * have no added margin. */
 
-/* Le seq du goto que dépose le bouton du fût (appui court), par la même boîte que l'hôte : ses accusés suivent, et
- * l'hôte y lit la fin du déplacement (move_rc) comme pour les siens. L'hôte alloue ses seq à partir de 1, et repart de 1
- * après 2^32 − 1 : 0 n'en désigne aucun. */
+/* Reserved sequence for barrel-button goto commands; HOST observes their completion like its
+ * own. HOST sequences run from 1 through UINT32_MAX and wrap to 1, skipping zero. */
 #define BSK_SEQ_BOARD 0u
 
+/* A command submitted to bsk_session_command; arg depends on op (above). */
 typedef struct {
-    uint32_t     seq;    /* croissant, alloue par l'hote, rebouclé de 2^32 - 1 à 1 (BSK_SEQ_BOARD) */
+    uint32_t     seq;    /* Command correlation; BSK_SEQ_BOARD identifies barrel-button gotos. */
     bsk_cmd_op_t op;
     int32_t      arg;
 } bsk_cmd_t;
 
-/* ── 4.2 Accusé (objectif -> hôte), un par commande ──
- * ACCEPTED puis plus tard COMPLETED ou FAILED. REJECTED est immédiat et final. */
+/* A rejected command receives one final ACK_REJECTED. An accepted command receives ACK_ACCEPTED,
+ * then ACK_COMPLETED or ACK_FAILED. */
 typedef enum { ACK_ACCEPTED, ACK_REJECTED, ACK_COMPLETED, ACK_FAILED } bsk_ack_result_t;
 
+/* One acknowledgement, read with bsk_session_ack; reason is E_OK unless the result is a
+ * rejection or a failure. */
 typedef struct {
-    uint32_t         seq;     /* echo du seq commande */
+    uint32_t         seq;     /* Echo of the command sequence. */
     bsk_ack_result_t result;
-    bsk_err_t        reason;  /* enum unique, § 6 */
+    bsk_err_t        reason;
 } bsk_ack_t;
 
-/* Le rôle de la bague ; inconnu tant que l'objectif ne publie pas son commutateur (offset 62 du 0x05). */
+/* Ring role stays unknown until switch data is available. */
 typedef enum { RING_UNKNOWN, RING_FOCUS, RING_APERTURE } bsk_ring_t;
 
-/* Un fait que l'objectif publie, ou non : BSK_UNKNOWN (non publié), BSK_NO, BSK_YES. */
-typedef enum { BSK_UNKNOWN, BSK_NO, BSK_YES } bsk_tri_t;
+/* A switch or setting the lens may not have reported yet. */
+typedef enum { BSK_UNKNOWN, BSK_NO, BSK_YES } bsk_tristate_t;
 
-/* ── 4.3 Instantané d'état (objectif -> hôte), publié en continu ── */
+/* Lens-name capacity including NUL: the board reads at most 64 name bytes from the lens (0x3F;
+ * lens_rx.c derives NAME_MAX from it). Every copy of the name (lens_rx.h, HOST) sizes itself here. */
+#define BSK_LENS_NAME_SIZE 65
+
+/* Status snapshot copied by bsk_session_status. */
 typedef struct {
-    uint8_t  session_state;  /* bsk_session_state_t, § 3.1 */
-    uint8_t  motion_state;   /* bsk_motion_state_t, § 3.2 */
-    bool     moving;         /* un mouvement en cours, tel que MOUVEMENT le décide (motion_moving) ; la couche HOTE le lit
-                                pour `e` et ne refait pas la liste des états */
-    bool     held;           /* OFF tenu par CMD_DETACH jusqu'au prochain CMD_ATTACH, quel qu'en soit le demandeur : aucun
-                                démarrage sur D2 ; vrai en OFF seulement. Le maintien de `p0` n'a que cette représentation :
-                                la couche HOTE le lit pour `t` (power_off) et `b`, et n'en tient pas de copie */
+    uint8_t  session_state;  /* bsk_session_state_t. */
+    uint8_t  motion_state;   /* bsk_motion_state_t. */
+    /* Shared motion predicate for HOST e; may include an accepted goto still waiting for stop. */
+    bool     moving;
+    /* Manual OFF hold suppresses automatic D2 startup until CMD_ATTACH. Meaningful only in OFF. */
+    bool     held;
 
-    bool     position_valid; /* vrai uniquement en READY */
-    int32_t  focus_position; /* pas objectif, lu de l'objectif */
-    bool     limits_valid;   /* bornes connues (ci-dessus), dans tout état : un 0x06 lu, un intervalle valide */
-    int32_t  focus_min, focus_max;   /* les bornes du 0x06, avec limits_valid ; 0 sans elles */
+    bool     position_valid; /* READY with a current decoded 0x06 position. */
+    int32_t  focus_position; /* Position reported by the lens, in lens steps. */
+    bool     limits_valid;   /* Valid tightened 0x06 bounds; not restricted to READY. */
+    /* Tightened 0x06 bounds, or zero when limits_valid is false. */
+    int32_t  focus_min, focus_max;
 
-    uint16_t aperture_current;       /* unites objectif -- 16 bits : le code Sony, dans BSK_AP_CODE_MIN..MAX ; 0 inconnue */
-    uint16_t aperture_min, aperture_max;   /* dans BSK_AP_CODE_MIN..MAX avec CAP_APERTURE ; 0 sans plage */
+    /* Sony aperture code within BSK_AP_CODE_MIN/MAX, or zero if unknown. */
+    uint16_t aperture_current;
+    uint16_t aperture_min, aperture_max;   /* Validated range with CAP_APERTURE, otherwise zero. */
 
     uint32_t lens_id_product;
-    char     lens_name[65];          /* le nom que l'objectif donne lui-meme ; vide s'il n'en donne pas */
-    uint32_t capabilities;           /* champ de bits CAP_*, § 5 */
+    char     lens_name[BSK_LENS_NAME_SIZE];   /* Name supplied by the lens; empty when not supplied. */
+    uint32_t capabilities;           /* CAP_* bitfield. */
 
-    bool     mark_valid;             /* une marque est rangee pour cet objectif a cette focale (relue, ou rangee par un
-                                        geste ; jamais une ecriture en attente) */
-    int32_t  mark_position;          /* sa position, en pas objectif ; sans objet si !mark_valid */
+    /* A committed mark for the current lens and focal length; never a pending write. */
+    bool     mark_valid;
+    int32_t  mark_position;          /* Lens steps; meaningful only when mark_valid is true. */
 
     bsk_err_t last_error;
 
-    uint8_t  ring;                   /* bsk_ring_t, le role que le commutateur donne */
-    uint8_t  mf;                     /* bsk_tri_t, commutateur en position MF (offset 62, bits 0-1 : 03),
-                                        AF (01) ; inconnu sans offset 62 ou pour une autre valeur */
-    uint8_t  oss;                    /* bsk_tri_t, stabilisateur en marche (offset 64, bit 4) */
+    uint8_t  ring;                   /* bsk_ring_t, determined by the switch. */
+    /* bsk_tristate_t: MF/AF switch state, unknown without a recognized current value. */
+    uint8_t  mf;
+    /* bsk_tristate_t: stabilization enabled, unknown without current data. */
+    uint8_t  oss;
 
-    /* Les gestes de marque de l'utilisateur, modulo 2^16, que la LED joue : comptés par chaque CMD_SET_MARK et
-     * CMD_CLEAR_MARK (le bouton du fût compris) une fois son écriture rangée en NVS, à son résultat, jamais au
-     * dépôt, ni sur un zoom ni une relecture, que mark_valid et mark_position ne distinguent pas ; jamais oubliés avec
-     * la session. Ni `t` ni la couche HOTE ne les lisent. */
-    uint16_t mark_sets;              /* js, le bouton */
-    uint16_t mark_clears;            /* jx */
+    /* Committed user mark actions, modulo 2^16 across sessions. Reloads/key changes do not
+     * count. LED needs these counters to distinguish repeated actions from passive mark
+     * publication. */
+    uint16_t mark_sets;
+    uint16_t mark_clears;
 
-    /* Les arrets non confirmes d'un deplacement suivi (une commande de mouvement en vol, l'hote ou le bouton du fut),
-     * modulo 2^16 : le 0x1C qui a fini ce deplacement (q, STALLED) ni accuse ni suivi d'immobilite apres son troisieme
-     * envoi. Jamais oublies avec la session. La couche HOTE en lit le changement (`g`, unconfirmed). */
+    /* Unconfirmed tracked HOST/button stops, modulo 2^16 across sessions; HOST observes changes
+     * for g/unconfirmed. Restoration stops are excluded. */
     uint16_t stop_unconfirmed;
 } bsk_status_t;
 

@@ -4,6 +4,7 @@ slogan: Bend the glass to your will
 category: Adapter
 section: gadgets
 status: released
+kinds: [hardware, firmware]
 basedOn: Pinefeat
 description:
 - Dix-huit millimètres de la monture au capteur. Basilisk y case contacts, contrôleur et USB autour de
