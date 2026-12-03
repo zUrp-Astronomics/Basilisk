@@ -15,3 +15,11 @@ poster: basilisk.webp
 posterAlt: 'Affiche Basilisk sur plaque crème usée : un serpent mécanique aux épines vertes, crocs sortis
   devant la pleine lune et des plans techniques.'
 accent: '#05b40e'
+taglineEn: Focus and aperture of Sony E lenses on an astro camera. One USB-C cable.
+descriptionEn:
+- Eighteen millimetres from the mount to the sensor. Basilisk fits contacts, controller and USB into that space around
+  the astro camera, and drives focus and aperture from Ekos/INDI or ASCOM.
+- A custom board, a printed enclosure, a Meike barrel. Starting from Pinefeat, with the fabrication files, the
+  firmware and an E-mount reference in the repository.
+posterAltEn: 'Basilisk poster on a worn cream plate: a mechanical snake with green spines, fangs bared in front
+  of the full moon and technical drawings.'
