@@ -11,8 +11,9 @@
 #
 # Publication follows the org's norm (that of ESPHome, WLED, Tasmota). Its only trigger is the push of a v*.*.* tag,
 # pushed from a maintainer's account: a tag pushed with the GITHUB_TOKEN would trigger nothing. A branch push only
-# builds. The release is named like the tag (v1.0.1); its files carry the version, the tag without its "v" (1.0.1),
-# like the "version" of the manifest: the org's norm, <product>_<version>_<target>. The `release` job, on the tag:
+# builds. The release is named like the tag (v1.0.1); its software files carry the version, the tag without its "v"
+# (1.0.1), like the "version" of the manifest: the org's norm, <product>_<version>_<target>. The manufacturing zip
+# carries the board's version instead. The `release` job, on the tag:
 #   1. renames the artifact's merged image, basilisk_FW-v<PROJECT_VER>-esp32c3-full.bin, to
 #      basilisk_<version>_esp32c3.bin, and writes manifest.json beside it (4_Firmware/manifest.py, ESP Web Tools
 #      format; the site copies it with the image for the install button of the product page). manifest.json keeps
@@ -23,8 +24,12 @@
 #   3. copies as is the bench page of the tagged commit, 5_App/emount-bench.html, to basilisk_<version>_bench.html.
 #      The site recognises it by the exact suffix _bench.html, in the release it takes for the installation, the one
 #      that carries manifest.json; with two *_bench.html in a release it publishes none, so this one is the only one;
-#   4. creates the tag's release, under its name, with these four files and only them;
-#   5. wakes the org's site (dispatch zurp-catalog, org secret ZURP_SITE_DISPATCH): a release created with the
+#   4. puts into Basilisk-v<board version>_fab.zip, flat and as they are, the board's manufacturing files that the
+#      Files table of 1_Board/README.md names, from the tagged commit; the board version is the one the names of
+#      1_Board/ carry (Basilisk-v1.0_… gives Basilisk-v1.0_fab.zip). The org's guide names it so, and the site shows
+#      its content in the Assembly tab;
+#   5. creates the tag's release, under its name, with these five files and only them;
+#   6. wakes the org's site (dispatch zurp-catalog, org secret ZURP_SITE_DISPATCH): a release created with the
 #      GITHUB_TOKEN does not trigger zurp-site.yml. The site then copies manifest.json, the image and the bench of the
 #      release that carries manifest.json, and serves the install button and the bench on the product page.
 # The flash procedure, on these files, is in README.md § Flash.
@@ -119,6 +124,37 @@ jobs:
         run: |
           set -euo pipefail
           cp 5_App/emount-bench.html "release/basilisk_${VERSION}_bench.html"
+      # The org's guide names the manufacturing zip <Product>-v<version>_fab.zip and defines its content as the board's
+      # files that the table of 1_Board/ names; the site recognises it by that name. The list is the link targets of
+      # the Files section of 1_Board/README.md: a file put in the folder without a row in the table is not published.
+      # The version is the board's, read from the names of 1_Board/ (Basilisk-v1.0_… gives 1.0), never the tag's; no
+      # version, or two, stops the release. Each listed file is checked present before zipping: python3 -m zipfile
+      # skips a missing path without an error, so it would publish a partial zip. A link that leaves the folder, as
+      # the README's own link to the manual does in another section, is refused rather than zipped.
+      - name: The board's manufacturing zip
+        run: |
+          set -euo pipefail
+          versions=$(ls 1_Board | sed -nE 's/^Basilisk-v([0-9]+(\.[0-9]+)*)_.*/\1/p' | sort -u)
+          if [ "$(echo "$versions" | grep -c .)" -ne 1 ]; then
+            echo "::error::the names of 1_Board/ must carry one board version, Basilisk-v<version>_…; found: $(echo ${versions:-none})"
+            exit 1
+          fi
+          files=$(awk '/^## / { f = ($0 == "## Files") } f' 1_Board/README.md \
+            | { grep -oE '\]\([^)]+\)' || true; } | sed -E 's/^\]\((.*)\)$/\1/' | awk '!seen[$0]++')
+          if [ -z "$files" ]; then
+            echo "::error::the Files table of 1_Board/README.md names no file"
+            exit 1
+          fi
+          for f in $files; do
+            if [[ "$f" == */* ]] || [ ! -f "1_Board/$f" ]; then
+              echo "::error::$f, named by the Files table of 1_Board/README.md, is not a file of 1_Board/: no partial zip"
+              exit 1
+            fi
+          done
+          fab="Basilisk-v${versions}_fab.zip"
+          (cd 1_Board && python3 -m zipfile -c "../release/$fab" $files)
+          unzip -l "release/$fab"
+          echo "FAB_ZIP=$fab" >> "$GITHUB_ENV"
       - uses: softprops/action-gh-release@v3
         with:
           name: ${{ github.ref_name }}
@@ -127,6 +163,7 @@ jobs:
             release/manifest.json
             release/basilisk_${{ env.VERSION }}_esp32c3_flash.zip
             release/basilisk_${{ env.VERSION }}_bench.html
+            release/${{ env.FAB_ZIP }}
           fail_on_unmatched_files: true
       - name: The dispatch to the site
         env:

@@ -282,12 +282,14 @@ index and reading order in its `README.md`), `7_Docs/MANUAL.md`, `6_Driver/indi/
   `.github/workflows/firmware.yml`, its copy for GitHub (`espressif/idf:v5.3.2`, `4_Firmware/build.sh`, artefact
   `firmware-esp32c3`): change one, change the other. The GitHub workflow plays no test and runs only
   on GitHub. Publication follows the org's norm: on the push of a `v*.*.*` tag (set by Starfleet, under the
-  human's account; never by Basilisk), its `release` job creates the tag's release with four files,
+  human's account; never by Basilisk), its `release` job creates the tag's release with five files,
   `basilisk_<version>_esp32c3.bin` (the artefact's `-full.bin` image, renamed), `manifest.json` (ESP Web Tools,
   written by `4_Firmware/manifest.py`, played by `bash 4_Firmware/run.sh`: `sim/test/test_release.py`),
   `basilisk_<version>_esp32c3_flash.zip` (the artefact's files that flash without erasing the mark:
-  `flash_args`, its three `.bin`, `flash.sh`, `flash.cmd`) and
-  `basilisk_<version>_bench.html` (the exact copy of `5_App/emount-bench.html` at the tag), then wakes the org's site
+  `flash_args`, its three `.bin`, `flash.sh`, `flash.cmd`),
+  `basilisk_<version>_bench.html` (the exact copy of `5_App/emount-bench.html` at the tag) and
+  `Basilisk-v<board version>_fab.zip` (the files that the Files table of `1_Board/README.md` names, under the board's
+  version that their names carry, never the tag's: the org's guide, `<Product>-v<version>_fab.zip`), then wakes the org's site
   (secret `ZURP_SITE_DISPATCH`). The site copies the `manifest.json` and the image of the latest release and shows the
   install button (ESP Web Tools) on the product page, https://zurp-astronomics.github.io/basilisk/. This
   button writes the image at 0x0 and therefore resets the mark to zero (accepted by the human). The bench of the same release, the
