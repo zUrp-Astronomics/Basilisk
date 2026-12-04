@@ -6,8 +6,8 @@ The ready-to-print files, taken from `2_Hardware/`.
 
 | File | Parts |
 |---|---|
-| `Basilisk_v1.0_enclosure.3mf` | the enclosure core: the top and the bottom |
-| `Basilisk_v1.0_USB.3mf` | the USB surround |
+| `Basilisk-v1.0_enclosure.3mf` | the enclosure core: the top and the bottom |
+| `Basilisk-v1.0_usb.3mf` | the USB surround |
 
 **Validation status**: to be validated. The author has not yet validated these two files at the final assembly.
 

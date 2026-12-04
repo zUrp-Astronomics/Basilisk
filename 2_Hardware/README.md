@@ -6,9 +6,9 @@ The mechanics outside the board.
 
 | File | Contents |
 |---|---|
-| `Basilisk_v1.0_enclosure.step` | the v1.0 enclosure: all its parts, in a single STEP file |
-| `Basilisk_v1.0_BoM.csv` | the bill of materials outside the board (below) |
-| `Basilisk_v1.0b_enclosure.png` | a capture of the v1.0b enclosure; no render of the v1.0 enclosure is provided |
+| `Basilisk-v1.0_enclosure.step` | the v1.0 enclosure: all its parts, in a single STEP file |
+| `Basilisk-v1.0_bom.csv` | the bill of materials outside the board (below) |
+| `Basilisk-v1.0b_enclosure.png` | a capture of the v1.0b enclosure; no render of the v1.0 enclosure is provided |
 
 The board has its own bill of materials, in `1_Board/`. The ready-to-print files are in `3_3D-Models/`.
 

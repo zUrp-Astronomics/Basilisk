@@ -23,13 +23,13 @@ What can stop you, each explained where it bites:
 | Part | Source |
 |---|---|
 | Basilisk v1.0 board and components | [Fabrication package](../../1_Board/README.md) |
-| Enclosure, upper and lower parts | [Enclosure 3MF](../../3_3D-Models/Basilisk_v1.0_enclosure.3mf) |
-| USB surround | [USB 3MF](../../3_3D-Models/Basilisk_v1.0_USB.3mf) |
+| Enclosure, upper and lower parts | [Enclosure 3MF](../../3_3D-Models/Basilisk-v1.0_enclosure.3mf) |
+| USB surround | [USB 3MF](../../3_3D-Models/Basilisk-v1.0_usb.3mf) |
 | Male metal barrel, screws and latch | Half of a Meike MK-S-AF3A 10/16 mm extension tube kit |
 | Camera mounting | Three M2.5×12 screws |
 | Camera | A model listed in [The beast](overview.en.md) |
 
-The [mechanical bill of materials](../../2_Hardware/Basilisk_v1.0_BoM.csv) is separate from the board's. The [STEP assembly](../../2_Hardware/Basilisk_v1.0_enclosure.step) contains the enclosure parts to adapt.
+The [mechanical bill of materials](../../2_Hardware/Basilisk-v1.0_bom.csv) is separate from the board's. The [STEP assembly](../../2_Hardware/Basilisk-v1.0_enclosure.step) contains the enclosure parts to adapt.
 
 ## Order the board
 

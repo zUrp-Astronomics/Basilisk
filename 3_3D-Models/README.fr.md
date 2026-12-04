@@ -6,8 +6,8 @@ Les fichiers prêts à imprimer, tirés de `2_Hardware/`.
 
 | Fichier | Pièces |
 |---|---|
-| `Basilisk_v1.0_enclosure.3mf` | le cœur du boîtier : le dessus et le dessous |
-| `Basilisk_v1.0_USB.3mf` | le contour USB |
+| `Basilisk-v1.0_enclosure.3mf` | le cœur du boîtier : le dessus et le dessous |
+| `Basilisk-v1.0_usb.3mf` | le contour USB |
 
 **État de validation** : à valider. L'auteur n'a pas encore validé ces deux fichiers à l'assemblage final.
 

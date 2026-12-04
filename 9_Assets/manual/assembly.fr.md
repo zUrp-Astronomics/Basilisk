@@ -23,13 +23,13 @@ Ce qui peut arrêter, chacun expliqué là où il mord :
 | Pièce | Source |
 |---|---|
 | Carte Basilisk v1.0 et composants | [Dossier de fabrication](../../1_Board/README.fr.md) |
-| Boîtier, parties haute et basse | [3MF du boîtier](../../3_3D-Models/Basilisk_v1.0_enclosure.3mf) |
-| Entourage USB | [3MF USB](../../3_3D-Models/Basilisk_v1.0_USB.3mf) |
+| Boîtier, parties haute et basse | [3MF du boîtier](../../3_3D-Models/Basilisk-v1.0_enclosure.3mf) |
+| Entourage USB | [3MF USB](../../3_3D-Models/Basilisk-v1.0_usb.3mf) |
 | Fût métallique mâle, vis et loquet | Un demi-kit de bagues Meike MK-S-AF3A 10/16 mm |
 | Fixation de la caméra | Trois vis M2.5×12 |
 | Caméra | Un modèle indiqué dans [La bête](overview.en.md) |
 
-La [nomenclature mécanique](../../2_Hardware/Basilisk_v1.0_BoM.csv) est distincte de celle de la carte. L'[assemblage STEP](../../2_Hardware/Basilisk_v1.0_enclosure.step) contient les pièces du boîtier à adapter.
+La [nomenclature mécanique](../../2_Hardware/Basilisk-v1.0_bom.csv) est distincte de celle de la carte. L'[assemblage STEP](../../2_Hardware/Basilisk-v1.0_enclosure.step) contient les pièces du boîtier à adapter.
 
 ## Commander la carte
 

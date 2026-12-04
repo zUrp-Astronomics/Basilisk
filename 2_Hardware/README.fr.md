@@ -6,9 +6,9 @@ La mécanique hors carte.
 
 | Fichier | Contenu |
 |---|---|
-| `Basilisk_v1.0_enclosure.step` | le boîtier v1.0 : toutes ses pièces, dans un seul fichier STEP |
-| `Basilisk_v1.0_BoM.csv` | la nomenclature du matériel hors carte (ci-dessous) |
-| `Basilisk_v1.0b_enclosure.png` | une capture du boîtier v1.0b ; aucun rendu du boîtier v1.0 n'est fourni |
+| `Basilisk-v1.0_enclosure.step` | le boîtier v1.0 : toutes ses pièces, dans un seul fichier STEP |
+| `Basilisk-v1.0_bom.csv` | la nomenclature du matériel hors carte (ci-dessous) |
+| `Basilisk-v1.0b_enclosure.png` | une capture du boîtier v1.0b ; aucun rendu du boîtier v1.0 n'est fourni |
 
 La carte a sa propre nomenclature, dans `1_Board/`. Les fichiers prêts à imprimer sont dans `3_3D-Models/`.
 

@@ -65,13 +65,13 @@ What can stop you, each explained where it bites:
 | Part | Source |
 |---|---|
 | Basilisk v1.0 PCB and components | [Board fabrication package](../1_Board/README.md) |
-| Enclosure, upper and lower halves | [Enclosure 3MF](../3_3D-Models/Basilisk_v1.0_enclosure.3mf) |
-| USB surround | [USB 3MF](../3_3D-Models/Basilisk_v1.0_USB.3mf) |
+| Enclosure, upper and lower halves | [Enclosure 3MF](../3_3D-Models/Basilisk-v1.0_enclosure.3mf) |
+| USB surround | [USB 3MF](../3_3D-Models/Basilisk-v1.0_usb.3mf) |
 | Male metal barrel, screws and latch | One half of a Meike MK-S-AF3A 10/16 mm extension-tube kit |
 | Camera fasteners | Three M2.5×12 screws |
 | Camera | A body listed in [What you build](#what-you-build) |
 
-The [mechanical bill of materials](../2_Hardware/Basilisk_v1.0_BoM.csv) is separate from the PCB BoM. The [STEP assembly](../2_Hardware/Basilisk_v1.0_enclosure.step) contains the enclosure parts for adaptation.
+The [mechanical bill of materials](../2_Hardware/Basilisk-v1.0_bom.csv) is separate from the PCB BoM. The [STEP assembly](../2_Hardware/Basilisk-v1.0_enclosure.step) contains the enclosure parts for adaptation.
 
 ### Order the board
 
@@ -266,7 +266,7 @@ Use the actual serial port. `AF`, `MF` and `AP` select autofocus, manual focus a
 
 ### Space and mechanics
 
-The E-mount register is 18 mm. The ring-shaped board is 50.87 × 36.3 mm, with components on one side. The printed parts position the electronics and camera around the metal mount and latch recovered from the Meike tube. The [STEP assembly](../2_Hardware/Basilisk_v1.0_enclosure.step) is the dimensional source; the supplied v1.0b illustration is not a drawing of the final v1.0 parts. No alternative camera fit is implied by a similar-looking front plate.
+The E-mount register is 18 mm. The ring-shaped board is 50.87 × 36.3 mm, with components on one side. The printed parts position the electronics and camera around the metal mount and latch recovered from the Meike tube. The [STEP assembly](../2_Hardware/Basilisk-v1.0_enclosure.step) is the dimensional source; the supplied v1.0b illustration is not a drawing of the final v1.0 parts. No alternative camera fit is implied by a similar-looking front plate.
 
 ### Power and signals
 
